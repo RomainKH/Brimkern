@@ -27,6 +27,7 @@ import hashlib
 import argparse
 import json
 import os
+import sys
 import re
 import time
 
@@ -205,6 +206,19 @@ def build(work, out, per_family):
     return changed, max(done) if done else None, len(rows)
 
 
+def site_model(champ, out):
+    """Champion → les fichiers que lit la page /chess : export.py (safetensors + GGUF Q8_0) puis
+    build-chess-brik.cjs. Rend {nom dans le bucket: octets}."""
+    import subprocess
+    here = os.path.dirname(os.path.abspath(__file__))
+    os.makedirs(out, exist_ok=True)
+    subprocess.run([sys.executable, os.path.join(here, "export.py"), "--ckpt", champ, "--out", out, "--name", "kern0"],
+                   check=True, capture_output=True, timeout=300)
+    subprocess.run(["node", os.path.join(here, "build-chess-brik.cjs"), os.path.join(out, "kern0.safetensors"), "q8", "kern0"],
+                   check=True, capture_output=True, timeout=300, env=dict(os.environ, CHESS_BRIK_OUT=out))
+    return {n: open(os.path.join(out, n), "rb").read() for n in ("kern0-q8.brik", "kern0-q8_0.gguf")}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", required=True)
@@ -215,6 +229,9 @@ def main():
     ap.add_argument("--per-family", type=int, default=25)
     ap.add_argument("--on-champion", help="commande lancée avec le chemin du champion à chaque nouveau champion "
                                           "(ex. server/push-champion-gcp.sh : le pousser sur le serveur du robot Lichess)")
+    ap.add_argument("--site-model", action="store_true",
+                    help="à chaque nouveau champion : export + .brik/.gguf, envoyés dans le bucket (kern0-q8.brik, "
+                         "kern0-q8_0.gguf) — la page /chess les lit là, sans redéploiement du site")
     ap.add_argument("--dry-run", action="store_true", help="construit <work>/publish, n'envoie rien, s'arrête")
     a = ap.parse_args()
     work = os.path.abspath(a.work)
@@ -232,6 +249,7 @@ def main():
     live = os.path.join(work, "live.json")
     sent_mtime = next_live = last_check = last_cur = last_err = 0.0
     published_gen, sent_cur, sent_champ, pushed_champ, next_push = None, None, None, None, 0.0
+    site_champ, next_site = None, 0.0
     print(f"direct → huggingface.co/buckets/{a.bucket} · archive → huggingface.co/datasets/{a.dataset}", flush=True)
     while True:
         now = time.time()
@@ -275,6 +293,15 @@ def main():
                     api.batch_bucket_files(a.bucket, add=[(data, "champion.pt"), (meta, "champion.json")])
                     sent_champ = digest
                     print(f"champion publié ({len(data)} octets, {digest[:12]})", flush=True)
+                if a.site_model and digest != site_champ and now >= next_site and time.time() - os.path.getmtime(champ) > 5:
+                    try:
+                        files = site_model(champ, os.path.join(work, "site"))
+                        api.batch_bucket_files(a.bucket, add=[(b, n) for n, b in files.items()])
+                        site_champ = digest
+                        print(f"modèle du site publié ({', '.join(f'{n} {len(b)} octets' for n, b in files.items())}, {digest[:12]})", flush=True)
+                    except Exception as e:  # node absent, export cassé : le site garde son fichier, on réessaie dans 10 min
+                        next_site = now + 600
+                        print(f"modèle du site non publié : {str(getattr(e, 'stderr', b'') or e)[-300:]}", flush=True)
                 if a.on_champion and digest != pushed_champ and now >= next_push and time.time() - os.path.getmtime(champ) > 5:
                     import subprocess
                     r = subprocess.run([a.on_champion, champ], capture_output=True, text=True, timeout=600)

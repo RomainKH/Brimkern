@@ -68,7 +68,7 @@ const manifest = {
 	chess: cfg,
 };
 const out = serializeBrik(manifest, [{ file: 'chess.bin', bytes: buffer }]);
-const outDir = path.join(__dirname, '..', '..', 'public', 'models', 'chess');
+const outDir = process.env.CHESS_BRIK_OUT || path.join(__dirname, '..', '..', 'public', 'models', 'chess');  // CHESS_BRIK_OUT : publish.py --site-model
 fs.mkdirSync(outDir, { recursive: true });
 const outPath = path.join(outDir, `${process.argv[4] || 'brimkern-chess'}-${tier}.brik`);  // 3e argument : nom du fichier (kern0-nano, kern0-max)
 fs.writeFileSync(outPath, out);

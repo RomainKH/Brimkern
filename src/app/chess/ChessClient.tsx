@@ -24,11 +24,15 @@ import s from './chess.module.css';
 
 // Trois tailles du même modèle (un bloc bouclé) : Nano pour toute machine, Kern 0 (celui que la boucle
 // d'apprentissage fait progresser), Max le plus fort par position examinée — et le plus lent.
-interface Version { id: string; name: string; brik: string; gguf: string; en: string; fr: string }
+// `live` : fichiers du champion en cours, republiés dans le bucket à chaque nouveau champion
+// (scripts/chess/publish.py --site-model) ; le fichier du site sert de repli si le bucket ne répond pas.
+interface Version { id: string; name: string; brik: string; gguf: string; en: string; fr: string; live?: { brik: string; gguf: string } }
+const BUCKET = 'https://huggingface.co/buckets/romainkh14/brimkern-chess-live/resolve';
 const VERSIONS: Version[] = [
 	{ id: 'nano', name: 'Kern 0 Nano', brik: '/models/chess/kern0-nano-q8.brik', gguf: '/models/chess/kern0-nano-q8_0.gguf',
 		en: 'The lightest: 69,000 parameters, for any machine.', fr: 'Le plus léger : 69 000 paramètres, pour toute machine.' },
 	{ id: 'kern0', name: 'Kern 0', brik: '/models/chess/brimkern-chess-q8.brik', gguf: '/models/chess/brimkern-chess-q8_0.gguf',
+		live: { brik: `${BUCKET}/kern0-q8.brik`, gguf: `${BUCKET}/kern0-q8_0.gguf` },
 		en: 'The one that keeps learning: 244,000 parameters.', fr: 'Celui qui continue d’apprendre : 244 000 paramètres.' },
 	{ id: 'max', name: 'Kern 0 Max', brik: '/models/chess/kern0-max-q8.brik', gguf: '/models/chess/kern0-max-q8_0.gguf',
 		en: 'The strongest per position examined, and the slowest: 912,000 parameters.', fr: 'Le plus fort par position examinée, et le plus lent : 912 000 paramètres.' },
@@ -99,6 +103,7 @@ export default function ChessClient() {
 	const [orientation, setOrientation] = useState<Color>('w');
 	const [strengthId, setStrengthId] = useState('full');
 	const [versionId, setVersionId] = useState('kern0');
+	const [fromLive, setFromLive] = useState(false);
 	const engineRef = useRef<Promise<import('@/lib/webgpu/kernels').WebGpuEngine | null> | null>(null);
 	const [analysisId, setAnalysisId] = useState('deep');
 	const [status, setStatus] = useState<Status>('idle');
@@ -148,7 +153,14 @@ export default function ChessClient() {
 			setLoadMsg(t('Loading the model…', 'Chargement du modèle…'));
 			try {
 				const { ChessModel } = await import('@/lib/chess/model');
-				const m = await ChessModel.load(version.brik, engine);
+				let m: ChessModel | null = null;
+				if (version.live) {
+					try { m = await ChessModel.load(version.live.brik, engine); }
+					catch (err) { console.warn('[chess] champion en ligne indisponible, fichier du site :', err); }
+				}
+				if (!alive) { m?.dispose(); return; }
+				setFromLive(!!m);
+				m ??= await ChessModel.load(version.brik, engine);
 				if (!alive) { m.dispose(); return; }
 				loaded = m;
 				setModel(m);
@@ -546,7 +558,7 @@ export default function ChessClient() {
 								{t('Right-click a square to highlight it, right-drag to draw an arrow.', 'Clic droit sur une case pour la surligner, glisser au clic droit pour une flèche.')}
 								<br />
 								{t('Open weights: ', 'Poids ouverts : ')}
-								<a href={version.brik} download>.brik</a>{' · '}<a href={version.gguf} download>.gguf</a>
+								<a href={(fromLive && version.live?.brik) || version.brik} download>.brik</a>{' · '}<a href={(fromLive && version.live?.gguf) || version.gguf} download>.gguf</a>
 								<br />
 								{t('Stockfish 19 (GPLv3) runs as a separate program in a worker: ', 'Stockfish 19 (GPLv3) tourne comme un programme séparé, dans un worker : ')}
 								<a href="/engines/stockfish/COPYING.txt">{t('license', 'licence')}</a>{' · '}<a href="/engines/stockfish/README.txt">{t('source', 'sources')}</a>
