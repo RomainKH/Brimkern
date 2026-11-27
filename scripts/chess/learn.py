@@ -171,11 +171,12 @@ def score_for(result, as_white):
     return 1.0 if (result == "1-0") == as_white else 0.0
 
 
-def annotate(fens, depth, out_path, played=None, mistake=0.10, weight=3, threads=1, progress=None):
+def annotate(fens, depth, out_path, played=None, mistake=0.10, weight=3, threads=1, progress=None, held=None, held_path=None):
     """FEN → enregistrements annotés par Stockfish (pleine force), ajoutés à out_path.
     played : {fen: coup joué par brimkern}. Un coup qui perd ≥ `mistake` de probabilité de gain
     (point de vue du trait, formule de Lichess) est une erreur : son enregistrement est écrit
     `weight` fois. Rend (enregistrements écrits, {FEN : perte de probabilité du coup de brimkern}).
+    held / held_path : ces FEN-là vont, UNE fois, dans le jeu FIGÉ (held_path) et jamais dans le tampon.
     progress(k) : appelé toutes les 50 positions (le suivi en direct montre l'avancement au lieu d'un
     échiquier figé pendant 30 à 60 min)."""
     played = played or {}
@@ -212,6 +213,10 @@ def annotate(fens, depth, out_path, played=None, mistake=0.10, weight=3, threads
                 losses[fen] = loss
                 if loss >= mistake:
                     copies = weight
+            if held and fen in held:
+                with open(held_path, "ab") as hf:
+                    hf.write(rec)
+                continue
             for _ in range(copies):
                 f.write(rec)
             n += copies
@@ -246,6 +251,34 @@ def lichess_games(user, since_ms, out_dir):
         with open(os.path.join(out_dir, f"{time.strftime('%Y%m%d-%H%M%S')}.ndjson"), "w") as f:
             f.writelines(json.dumps(g) + "\n" for g in rows)
     return fens, played, len(rows), last
+
+
+def frozen_loss(ckpt, path, n=20000):
+    """Jeu FIGÉ (positions de ses propres parties, jamais vues à l'entraînement) : perte moyenne de
+    probabilité de gain du coup que le réseau SEUL choisit, d'après les candidats notés par Stockfish.
+    Un coup hors des candidats compte comme le pire candidat (borne basse) ; `outside` en donne la part.
+    Contrairement au « coup de Stockfish trouvé », cette mesure pèse chaque écart par ce qu'il coûte."""
+    import torch
+    from model import ChessNet
+    from train import load, to_batch
+    ck = torch.load(ckpt, map_location="cpu")
+    m = ChessNet(**ck["cfg"])
+    m.load_state_dict(ck["state"])
+    m.set_ternary(bool(ck.get("ternary")))
+    m.eval()
+    val = load(path)[-n:]
+    loss = out = 0.0
+    with torch.no_grad():
+        for i in range(0, len(val), 512):
+            p, c, e, _, idx, wp, valid, _, _ = to_batch(val[i:i + 512], "cpu", False)
+            logits, _ = m(p, c, e, int(ck.get("loops", 6)))
+            pred = logits.argmax(1, keepdim=True)
+            hit = (idx == pred) & valid
+            worst = torch.where(valid, wp, torch.ones_like(wp) * 9).min(1).values
+            chosen = torch.where(hit.any(1), (wp * hit).sum(1), worst)
+            loss += (wp[:, 0] - chosen).clamp(min=0).sum().item()
+            out += (~hit.any(1)).sum().item()
+    return dict(positions=len(val), wp_loss=round(loss / len(val), 4), outside=round(out / len(val), 3))
 
 
 def sprt_llr(pairs, elo0, elo1):
@@ -328,6 +361,8 @@ def main():
     ap.add_argument("--extra-frac", type=float, default=0.5)
     ap.add_argument("--gate-games", type=int, default=20)
     ap.add_argument("--gate", type=float, default=0.55)
+    ap.add_argument("--frozen", action="store_true", help="met de côté la dernière paire de parties de chaque génération "
+                                                          "(<work>/frozen.bin) et y note champion et candidat (cf. frozen_loss)")
     ap.add_argument("--gate-sprt", help="« elo0,elo1 » : départage SÉQUENTIEL (SPRT, α = β = 0,05) au lieu d'un seuil fixe — "
                                         "20 parties à 55 %% laissent passer un candidat égal une fois sur trois ; arrêt dès que "
                                         "la preuve suffit, --gate-games devient le plafond (rejet s'il est atteint)")
@@ -384,7 +419,7 @@ def main():
         net = Net(champ, aggression=a.play_aggression)
         li = (gen - start_gen + offset) % len(ladders)
         ladder, rung = ladders[li], rungs[li]
-        results, records, mine_fens = [], [], []
+        results, records, mine_fens, game_fens = [], [], [], []
         date = time.strftime("%Y-%m-%d")
         rng = random.Random(a.seed * 100_003 + gen)  # ouvertures différentes à chaque génération, rejouables
         starts = pair_openings(op, rng, a.games, a.iconic_pairs, book_lo, book_hi, a.iconic_plies)
@@ -407,6 +442,7 @@ def main():
                 results.append({"white": names[0], "black": names[1], "result": res, "points": score_for(res, w)})
                 live.set(results=results, score=score)
                 fens += f
+                game_fens.append(f)
                 # Coups de Kern 0 hors ouverture imposée (ou tirée au sort : 4 demi-coups) : ceux qu'on note.
                 n_open = len(line) if line is not None else 4
                 mine = []
@@ -458,8 +494,15 @@ def main():
         uniq = list(dict.fromkeys(fens))
         t1 = time.time()
         live.set(phase="annotate", positions=len(uniq), analysed=0, opening=None)
+        # Jeu figé : les positions de la DERNIÈRE paire de parties de l'échelle (hors celles vues ailleurs,
+        # ouvertures communes) ne vont pas au tampon — c'est sur elles qu'on note champion et candidat.
+        frozen = os.path.join(a.work, "frozen.bin")
+        held = set()
+        if a.frozen and len(mine_fens) >= 4:
+            tail = set(game_fens[-1]) | set(game_fens[-2])
+            held = tail - {x for g in game_fens[:-2] for x in g}
         added, losses = annotate(uniq, a.depth, buf, played, a.mistake, a.mistake_weight,
-                                 progress=lambda k: live.set(analysed=k))
+                                 progress=lambda k: live.set(analysed=k), held=held, held_path=frozen)
         buffer_size = os.path.getsize(buf) // 82
         # Statistiques de l'ÉCHELLE sur ses seuls coups (les parties Lichess à part : autres adversaires, autre cadence).
         lad = [l for fen, l in losses.items() if fen not in li_fens]
@@ -526,13 +569,22 @@ def main():
                 break
         gate = gscore / played_gate
         accepted = bool(verdict) if sprt else gate >= a.gate
+        fz = None  # avant le remplacement : `champ` est encore le champion de cette génération
+        if a.frozen and os.path.exists(frozen) and os.path.getsize(frozen) >= 82 * 50:
+            try:
+                fc, fk = frozen_loss(champ, frozen), frozen_loss(cand, frozen)
+                fz = dict(positions=fk["positions"], champion=fc["wp_loss"], candidate=fk["wp_loss"],
+                          champion_outside=fc["outside"], candidate_outside=fk["outside"])
+                print(f"[gen {gen}] jeu figé ({fk['positions']} positions) : champion {fc['wp_loss']} · candidat {fk['wp_loss']}", flush=True)
+            except Exception as e:
+                print(f"[gen {gen}] jeu figé : {e}", flush=True)
         if accepted:
             shutil.copy(cand, champ)
         gd, glo, ghi = elo_from_score(gate, played_gate)
         ginfo = dict(games=played_gate, score=gscore, elo_diff=gd, elo_ci95=[glo, ghi], nodes=gn)
         if sprt:
             ginfo.update(sprt=sprt, llr=round(llr, 2), bound=round(bound, 2))
-        rec = dict(gen=gen, vs_opponent=vs_sf, positions_added=added, buffer=buffer_size, gate=ginfo, accepted=accepted,
+        rec = dict(gen=gen, vs_opponent=vs_sf, positions_added=added, buffer=buffer_size, gate=ginfo, accepted=accepted, frozen=fz,
                    minutes=round((time.time() - t0) / 60, 1))
         # Les parties AVANT la ligne d'historique : publish.py publie une génération quand sa ligne apparaît.
         write_jsonl(os.path.join(gdir, "games.jsonl"), records)
