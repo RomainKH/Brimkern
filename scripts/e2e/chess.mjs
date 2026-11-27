@@ -6,6 +6,7 @@
 //   PORT=3619 node scripts/e2e/chess.mjs --analysis=max30 --playnow=3  # Maximum, « Jouer maintenant » à 3 s
 //   PORT=3619 node scripts/e2e/chess.mjs --strength=beginner --analysis=deep  # tirage après recherche
 //   PORT=3619 node scripts/e2e/chess.mjs --moves=3 --shot=/tmp/chess.png
+//   PORT=3619 node scripts/e2e/chess.mjs --version=max --analysis=quick       # Kern 0 Nano / Max
 //   PORT=3619 node scripts/e2e/chess.mjs --match=1320 --analysis=none --games=1   # match contre Stockfish
 //   PORT=3619 node scripts/e2e/chess.mjs --match=max --moves=4                     # Stockfish pleine force
 //
@@ -24,6 +25,7 @@ const PLAYNOW = Number(arg('playnow', '0'));
 const MOVES = Number(arg('moves', '2'));
 const SHOT = arg('shot', '');
 const LANG = arg('lang', '');
+const VERSION = arg('version', '');   // nano | kern0 | max (défaut de la page : kern0)
 const MATCH = arg('match', '');     // réglage UCI_Elo de Stockfish (1320…3000) ou « max »
 const GAMES = Number(arg('games', '0'));
 
@@ -42,6 +44,11 @@ await page.waitForFunction(() => {
 	return b && !b.disabled;
 }, null, { timeout: 180_000, polling: 250 });
 console.log(`modèle prêt en ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+if (VERSION) {
+	await page.selectOption('#chess-version', VERSION);
+	await page.waitForFunction(() => /KB, one shared|Ko, un seul/.test(document.body.textContent || '') && !document.querySelector('#chess-version').disabled, null, { timeout: 120_000, polling: 250 });
+	console.log('version :', await page.evaluate(() => (document.body.textContent.match(/(Model|Modèle) ?: [^.]+\./) || [''])[0]));
+}
 await page.selectOption('#chess-strength', STRENGTH);
 await page.selectOption('#chess-analysis', ANALYSIS);
 

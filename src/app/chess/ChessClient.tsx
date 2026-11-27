@@ -22,8 +22,17 @@ import GithubStarsLink from '../GithubStarsLink';
 import Board, { type LastMove, type Premove } from './Board';
 import s from './chess.module.css';
 
-const MODEL_URL = '/models/chess/brimkern-chess-q8.brik';
-const GGUF_URL = '/models/chess/brimkern-chess-q8_0.gguf';
+// Trois tailles du même modèle (un bloc bouclé) : Nano pour toute machine, Kern 0 (celui que la boucle
+// d'apprentissage fait progresser), Max le plus fort par position examinée — et le plus lent.
+interface Version { id: string; name: string; brik: string; gguf: string; en: string; fr: string }
+const VERSIONS: Version[] = [
+	{ id: 'nano', name: 'Kern 0 Nano', brik: '/models/chess/kern0-nano-q8.brik', gguf: '/models/chess/kern0-nano-q8_0.gguf',
+		en: 'The lightest: 69,000 parameters, for any machine.', fr: 'Le plus léger : 69 000 paramètres, pour toute machine.' },
+	{ id: 'kern0', name: 'Kern 0', brik: '/models/chess/brimkern-chess-q8.brik', gguf: '/models/chess/brimkern-chess-q8_0.gguf',
+		en: 'The one that keeps learning: 244,000 parameters.', fr: 'Celui qui continue d’apprendre : 244 000 paramètres.' },
+	{ id: 'max', name: 'Kern 0 Max', brik: '/models/chess/kern0-max-q8.brik', gguf: '/models/chess/kern0-max-q8_0.gguf',
+		en: 'The strongest per position examined, and the slowest: 912,000 parameters.', fr: 'Le plus fort par position examinée, et le plus lent : 912 000 paramètres.' },
+];
 
 type Color = 'w' | 'b';
 type Status = 'idle' | 'loading' | 'ready' | 'error';
@@ -89,6 +98,8 @@ export default function ChessClient() {
 	const [human, setHuman] = useState<Color>('w');
 	const [orientation, setOrientation] = useState<Color>('w');
 	const [strengthId, setStrengthId] = useState('full');
+	const [versionId, setVersionId] = useState('kern0');
+	const engineRef = useRef<Promise<import('@/lib/webgpu/kernels').WebGpuEngine | null> | null>(null);
 	const [analysisId, setAnalysisId] = useState('deep');
 	const [status, setStatus] = useState<Status>('idle');
 	const [loadMsg, setLoadMsg] = useState('');
@@ -104,7 +115,8 @@ export default function ChessClient() {
 	const pgnsRef = useRef<string[]>([]);   // parties terminées du match en cours
 	const strength = STRENGTHS.find((x) => x.id === strengthId) ?? STRENGTHS[3];
 	const analysis = ANALYSES.find((x) => x.id === analysisId) ?? ANALYSES[2];
-	const bkLabel = (sg: Strength, an: Analysis) => `Kern 0 (${sg.en}, ${an.en})`;
+	const version = VERSIONS.find((x) => x.id === versionId) ?? VERSIONS[1];
+	const bkLabel = (sg: Strength, an: Analysis) => `${version.name} (${sg.en}, ${an.en})`;
 	// Options de recherche d'un réglage (force × analyse), style fixé.
 	const searchOpts = (sg: Strength, an: Analysis) => ({
 		nodes: an.nodes, timeMs: an.timeMs, temperature: sg.temperature || undefined,
@@ -122,17 +134,21 @@ export default function ChessClient() {
 		(async () => {
 			setStatus('loading');
 			setLoadMsg(t('Starting the GPU engine…', 'Démarrage du moteur GPU…'));
-			let engine = null;
-			try {
-				const { WebGpuEngine } = await import('@/lib/webgpu/kernels');
-				const e = new WebGpuEngine();
-				if (await e.init()) { await e.selfValidate(); engine = e; }
-			} catch (err) { console.warn('[chess] WebGPU indisponible, modèle sur le CPU :', err); }
+			// Le moteur GPU est démarré une fois et partagé par les versions du modèle.
+			engineRef.current ??= (async () => {
+				try {
+					const { WebGpuEngine } = await import('@/lib/webgpu/kernels');
+					const e = new WebGpuEngine();
+					if (await e.init()) { await e.selfValidate(); return e; }
+				} catch (err) { console.warn('[chess] WebGPU indisponible, modèle sur le CPU :', err); }
+				return null;
+			})();
+			const engine = await engineRef.current;
 			if (!alive) return;
 			setLoadMsg(t('Loading the model…', 'Chargement du modèle…'));
 			try {
 				const { ChessModel } = await import('@/lib/chess/model');
-				const m = await ChessModel.load(MODEL_URL, engine);
+				const m = await ChessModel.load(version.brik, engine);
 				if (!alive) { m.dispose(); return; }
 				loaded = m;
 				setModel(m);
@@ -149,7 +165,7 @@ export default function ChessClient() {
 			loaded?.dispose();
 		};
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, []);
+	}, [versionId]);
 
 	const sync = () => setFen(game.fen());
 
@@ -432,6 +448,11 @@ export default function ChessClient() {
 							</div>
 
 							<div className={s.card}>
+								<label className={s.label} htmlFor="chess-version">{t('Version', 'Version')}</label>
+								<select id="chess-version" className={s.select} value={versionId} disabled={!!match?.on || thinking || status === 'loading'} onChange={(e) => setVersionId(e.target.value)}>
+									{VERSIONS.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+								</select>
+								<div className={s.sub} style={{ marginBottom: 12 }}>{fr ? version.fr : version.en}</div>
 								<label className={s.label} htmlFor="chess-strength">{t('Strength', 'Force')}</label>
 								<select id="chess-strength" className={s.select} value={strengthId} disabled={!!match?.on} onChange={(e) => setStrengthId(e.target.value)}>
 									{STRENGTHS.map((x) => <option key={x.id} value={x.id}>{fr ? x.fr : x.en}</option>)}
@@ -525,7 +546,7 @@ export default function ChessClient() {
 								{t('Right-click a square to highlight it, right-drag to draw an arrow.', 'Clic droit sur une case pour la surligner, glisser au clic droit pour une flèche.')}
 								<br />
 								{t('Open weights: ', 'Poids ouverts : ')}
-								<a href={MODEL_URL} download>.brik</a>{' · '}<a href={GGUF_URL} download>.gguf</a>
+								<a href={version.brik} download>.brik</a>{' · '}<a href={version.gguf} download>.gguf</a>
 								<br />
 								{t('Stockfish 19 (GPLv3) runs as a separate program in a worker: ', 'Stockfish 19 (GPLv3) tourne comme un programme séparé, dans un worker : ')}
 								<a href="/engines/stockfish/COPYING.txt">{t('license', 'licence')}</a>{' · '}<a href="/engines/stockfish/README.txt">{t('source', 'sources')}</a>

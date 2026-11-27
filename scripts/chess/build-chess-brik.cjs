@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // safetensors du modèle d'échecs (scripts/chess/export.py) → .brik servi par le site.
 //
-//   npm run build:chess-brik -- <export>/brimkern-chess.safetensors [q8|f16]
+//   npm run build:chess-brik -- <export>/brimkern-chess.safetensors [q8|f16] [nom du fichier]
 //
 // Tier q8 : matrices du bloc en q8 (codec q8web du dépôt, comme les BRIK image), tout le reste en
 // f16 (plongements, biais relatif, normes, têtes — ~30 K paramètres lus par le CPU). Tier f16 : tout
@@ -70,6 +70,6 @@ const manifest = {
 const out = serializeBrik(manifest, [{ file: 'chess.bin', bytes: buffer }]);
 const outDir = path.join(__dirname, '..', '..', 'public', 'models', 'chess');
 fs.mkdirSync(outDir, { recursive: true });
-const outPath = path.join(outDir, `brimkern-chess-${tier}.brik`);
+const outPath = path.join(outDir, `${process.argv[4] || 'brimkern-chess'}-${tier}.brik`);  // 3e argument : nom du fichier (kern0-nano, kern0-max)
 fs.writeFileSync(outPath, out);
 console.log(`${outPath}\n  ${(out.length / 1024).toFixed(0)} Ko (q8 ${(q8 / 1024).toFixed(0)} Ko · f16 ${(f16 / 1024).toFixed(0)} Ko) · config ${JSON.stringify(cfg)}`);

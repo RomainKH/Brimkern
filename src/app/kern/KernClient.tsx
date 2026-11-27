@@ -276,9 +276,16 @@ export default function KernClient() {
     { name: 'Stockfish 19', what: t('the program with its built-in networks', 'le programme avec ses réseaux intégrés'), size: t('100 MB', '100 Mo') },
   ];
 
+  const versions: { name: string; what: string; params: string; size: string }[] = [
+    { name: 'Kern 0 Nano', what: t('the lightest, for any machine; one block read four times', 'le plus léger, pour toute machine ; un bloc relu quatre fois'), params: t('69,000', '69 000'), size: t('90 KB', '90 Ko') },
+    { name: 'Kern 0', what: t('the one the learning loop improves, and the one playing on Lichess', 'celui que la boucle d’apprentissage fait progresser, et celui qui joue sur Lichess'), params: t('244,000', '244 000'), size: t('290 KB', '290 Ko') },
+    { name: 'Kern 0 Max', what: t('the strongest per position examined, and the slowest', 'le plus fort par position examinée, et le plus lent'), params: t('912,000', '912 000'), size: t('1.0 MB', '1,0 Mo') },
+  ];
+
   const toc = [
     { id: 'live', label: t('Playing right now', 'En ce moment') },
     { id: 'different', label: t('What makes it different', 'Ce qui le distingue') },
+    { id: 'versions', label: t('Three versions', 'Trois versions') },
     { id: 'size', label: t('Size, measured', 'La taille, mesurée') },
     { id: 'learns', label: t('How it learns', 'Comment il apprend') },
     { id: 'results', label: t('Results', 'Résultats') },
@@ -339,6 +346,35 @@ export default function KernClient() {
         </div>
       </div>
 
+      <h2 id="versions" style={h2}>{t('Three versions', 'Trois versions')}</h2>
+      <p style={p}>{t('The same design at three sizes. All three run in your tab: pick one on the play page.',
+                      'La même conception en trois tailles. Les trois tournent dans votre onglet : choisissez sur la page de jeu.')}</p>
+      <div style={{ overflowX: 'auto' }} role="region" tabIndex={0} aria-label={t('Versions of Kern 0', 'Versions de Kern 0')}>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14, minWidth: 460 }}>
+          <thead>
+            <tr style={{ borderBottom: '1px solid var(--border-color)', color: 'var(--text-muted)', fontSize: 12.5 }}>
+              <th scope="col" style={{ textAlign: 'left', padding: '8px 10px 8px 0', fontWeight: 600 }}>{t('Version', 'Version')}</th>
+              <th scope="col" style={{ textAlign: 'right', padding: '8px 10px', fontWeight: 600 }}>{t('Parameters', 'Paramètres')}</th>
+              <th scope="col" style={{ textAlign: 'right', padding: '8px 0', fontWeight: 600 }}>{t('File (.brik)', 'Fichier (.brik)')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {versions.map((r) => (
+              <tr key={r.name} style={{ borderBottom: '1px solid var(--border-color)' }}>
+                <th scope="row" style={{ textAlign: 'left', padding: '11px 10px 11px 0', fontWeight: 700, color: 'var(--text-primary)' }}>
+                  {r.name}
+                  <span style={{ display: 'block', fontWeight: 400, color: 'var(--text-muted)', fontSize: 12.5, marginTop: 2 }}>{r.what}</span>
+                </th>
+                <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--font-mono)', fontSize: 14, color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>{r.params}</td>
+                <td style={{ padding: '11px 0', textAlign: 'right', fontFamily: 'var(--font-mono)', fontSize: 14, color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>{r.size}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p style={{ ...p, marginTop: 14 }}>{t('Measured on 2026-11-27, 48 positions examined per move on each side: Max scored 35 points out of 48 games against Kern 0 (30 wins, 10 draws, 8 losses), and took 1.9 times longer per move.',
+                                         'Mesuré le 27/11/2026, 48 positions examinées par coup de chaque côté : Max a marqué 35 points en 48 parties contre Kern 0 (30 victoires, 10 nulles, 8 défaites), en mettant 1,9 fois plus de temps par coup.')}</p>
+
       <h2 id="size" style={h2}>{t('Size, measured', 'La taille, mesurée')}</h2>
       <p style={p}>{t('Files on disk, measured on 2026-11-26.', 'Fichiers sur disque, mesurés le 26/11/2026.')}</p>
       <div style={{ overflowX: 'auto' }} role="region" tabIndex={0} aria-label={t('File sizes', 'Tailles des fichiers')}>
@@ -365,8 +401,8 @@ export default function KernClient() {
           ' chaque position, à pleine puissance. Les erreurs de Kern 0, les coups qui lui coûtent au moins 10 % de ses chances de gain, comptent trois fois.')}</li>
         <li><strong style={{ color: 'var(--text-primary)' }}>{t('It retrains', 'Il se réentraîne')}</strong>{t(' on its own corrected games, mixed with the positions it learned first, so it does not forget.',
           ' sur ses propres parties corrigées, mêlées aux positions apprises au départ, pour ne rien oublier.')}</li>
-        <li><strong style={{ color: 'var(--text-primary)' }}>{t('The new version must win', 'La nouvelle version doit gagner')}</strong>{t(': it plays 20 games against the champion and replaces it only with at least 55% of the points.',
-          ' : elle joue 20 parties contre le champion et ne le remplace qu’avec au moins 55 % des points.')}</li>
+        <li><strong style={{ color: 'var(--text-primary)' }}>{t('The new version must win', 'La nouvelle version doit gagner')}</strong>{t(': it plays the champion in pairs of games, up to 400, and replaces it only once the score proves it is stronger.',
+          ' : elle affronte le champion par paires de parties, jusqu’à 400, et ne le remplace que si le score prouve qu’elle est plus forte.')}</li>
       </ol>
       <p style={{ ...p, marginTop: 14 }}>{t('Each pair of games starts from the same opening, once with Kern 0 as white and once as black. In critical moments, when it thinks it is better but hesitates, it searches four times longer: on seven moves where it had thrown away a winning position, a search four times longer finds a sound move in six instead of one.',
         'Chaque paire de parties part de la même ouverture, une fois avec Kern 0 aux Blancs, une fois aux Noirs. Dans les moments critiques, quand il se croit mieux mais hésite, il cherche quatre fois plus longtemps : sur sept coups où il avait gâché une position gagnante, une recherche quatre fois plus longue trouve un bon coup dans six cas au lieu d’un.')}</p>
