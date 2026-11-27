@@ -99,9 +99,18 @@ class Block(nn.Module):
 
 
 class ChessNet(nn.Module):
-    def __init__(self, d=128, heads=8, ff=384, dp=64):
+    def __init__(self, d=128, heads=8, ff=384, dp=64, recall=False, qhead=False):
         super().__init__()
         self.cfg = dict(d=d, heads=heads, ff=ff, dp=dp)
+        # recall : l'entrée est rajoutée à l'état avant chaque tour après le premier (Bansal et al., « Deep
+        # Thinking » : sans ce rappel, boucler plus longtemps fait oublier la position). qhead : tête de
+        # valeur PAR COUP (de→vers), apprise sur le multi-PV, jetée au jeu. Absents du cfg quand éteints :
+        # les anciens checkpoints et l'export ne changent pas.
+        if recall:
+            self.cfg["recall"] = True
+        if qhead:
+            self.cfg["qhead"] = True
+        self.recall = recall
         self.piece = nn.Embedding(13, d)
         self.square = nn.Parameter(torch.randn(64, d) * 0.02)
         self.ep = nn.Parameter(torch.zeros(d))
@@ -116,6 +125,9 @@ class ChessNet(nn.Module):
         self.pq = nn.Linear(d, dp, bias=False)
         self.pk = nn.Linear(d, dp, bias=False)
         self.value = nn.Linear(d, 1)
+        if qhead:
+            self.qq = nn.Linear(d, dp, bias=False)
+            self.qk = nn.Linear(d, dp, bias=False)
         self.dp, self.n_heads = dp, heads
         for m in self.modules():
             if isinstance(m, (nn.Linear, nn.Embedding)):
@@ -143,11 +155,20 @@ class ChessNet(nn.Module):
         x = x + epmask * self.ep
         return torch.cat([x, self.castle(castle).unsqueeze(1)], dim=1)
 
-    def trunk(self, x, loops):
+    def iterate(self, h, x0, n, started=False):
+        """n tours du bloc à partir de l'état h (x0 = plongements d'entrée ; started = h a déjà tourné)."""
         bias = self.attn_bias()
-        for _ in range(loops):
-            x = self.block(x, bias)
-        return self.norm(x)
+        for i in range(n):
+            h = self.block(h + x0 if self.recall and (started or i) else h, bias)
+        return h
+
+    def trunk(self, x, loops):
+        return self.norm(self.iterate(x, x, loops))
+
+    def q_logits(self, h):
+        """Logit de la probabilité de gain APRÈS chaque coup de→vers, [B, 4096] (h = sortie de trunk)."""
+        sq = h[:, :64]
+        return (torch.einsum("bfd,btd->bft", self.qq(sq), self.qk(sq)) / math.sqrt(self.dp)).reshape(h.shape[0], 4096)
 
     def heads(self, h):
         sq = h[:, :64]

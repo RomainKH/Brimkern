@@ -135,6 +135,13 @@ def main():
     ap.add_argument("--start-step", type=int, default=0, help="resume: the learning-rate schedule continues from this step (with --init)")
     ap.add_argument("--tag", default="", help="free label written in the checkpoint")
     ap.add_argument("--aggression", type=float, default=0.0, help="aggressive style bonus in policy targets (see aggression_bonus)")
+    ap.add_argument("--recall", action="store_true", help="input re-added before every loop after the first (model.py)")
+    ap.add_argument("--qhead", action="store_true", help="per-move value head trained on the multi-PV win probabilities (dropped at play)")
+    ap.add_argument("--q-weight", type=float, default=0.5)
+    ap.add_argument("--progressive", type=float, default=0.0, help="share of the loss computed after n loops WITHOUT gradient then k with (Bansal et al.)")
+    ap.add_argument("--ema", type=float, default=0.0, help="decay of the weight moving average that gets evaluated and saved (0 = off)")
+    ap.add_argument("--teacher", help="checkpoint of a bigger model: its move distribution and value become soft targets (distillation)")
+    ap.add_argument("--distill", type=float, default=0.5, help="share of the loss taken from the teacher (the rest stays on Stockfish)")
     a = ap.parse_args()
 
     dev = "mps" if torch.backends.mps.is_available() else "cpu"
@@ -146,14 +153,31 @@ def main():
     extra = load(os.path.join(a.extra, "train.bin")) if a.extra else None
     n_extra = int(round(a.batch * a.extra_frac)) if extra is not None and len(extra) else 0
 
-    model = ChessNet(d=a.d, heads=a.heads, ff=a.ff, dp=a.dp)
+    model = ChessNet(d=a.d, heads=a.heads, ff=a.ff, dp=a.dp, recall=a.recall, qhead=a.qhead)
     start_step = a.start_step
+    ema = None
     if a.init:
         ck = torch.load(a.init, map_location="cpu")
         model = ChessNet(**ck["cfg"])
-        model.load_state_dict(ck["state"])
+        model.load_state_dict(ck.get("raw", ck["state"]))  # raw = poids hors moyenne glissante (reprise)
+    if a.ema:
+        ema = ChessNet(**model.cfg)
+        ema.load_state_dict(ck["state"] if a.init else model.state_dict())
+        ema.to(dev).eval()
+        for q in ema.parameters():
+            q.requires_grad_(False)
+    qhead = bool(model.cfg.get("qhead"))
     model.set_ternary(a.ternary)
     model.to(dev)
+    teacher = None
+    if a.teacher:
+        tk = torch.load(a.teacher, map_location="cpu")
+        teacher = ChessNet(**tk["cfg"])
+        teacher.load_state_dict(tk["state"])
+        teacher.to(dev).eval()
+        t_loops = tk.get("loops", 6)
+        for q in teacher.parameters():
+            q.requires_grad_(False)
     decay = [p for p in model.parameters() if p.dim() >= 2]
     no_decay = [p for p in model.parameters() if p.dim() < 2]
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.01}, {"params": no_decay, "weight_decay": 0.0}], lr=a.lr)
@@ -186,16 +210,47 @@ def main():
         if n_extra:
             rec = np.concatenate([np.asarray(rec), np.asarray(extra[np.sort(np.random.randint(0, len(extra), n_extra))])])
         p, c, e, v, mv, wp, valid, frm, to = to_batch(rec, dev, True)
-        logits, vl = model(p, c, e, loops)
-        logp = F.log_softmax(logits, dim=1)
         tgt = policy_targets(wp, valid, a.tau, aggression_bonus(p, frm, to, valid, a.aggression) if a.aggression else None)
-        loss_p = -(tgt * logp.gather(1, mv)).sum(1).mean()
-        loss_v = F.binary_cross_entropy_with_logits(vl, v)
-        loss = loss_p + a.value_weight * loss_v
+
+        def losses(h):
+            logits, vl = model.heads(h)
+            logp = F.log_softmax(logits, dim=1)
+            loss = -(tgt * logp.gather(1, mv)).sum(1).mean() + a.value_weight * F.binary_cross_entropy_with_logits(vl, v)
+            if qhead:  # valeur de chaque candidat noté par Stockfish (mats : bornés à 1)
+                ql = model.q_logits(h).gather(1, mv)
+                lq = F.binary_cross_entropy_with_logits(ql, wp.clamp(0, 1), reduction="none")
+                loss = loss + a.q_weight * (lq * valid).sum() / valid.sum()
+            return loss, logp, vl
+
+        x0 = model.embed(p, c, e)
+        loss, logp, vl = losses(model.trunk(x0, loops))
+        if a.progressive:
+            # Perte progressive : n tours sans gradient puis k avec — le bloc apprend à AMÉLIORER n'importe
+            # quel état intermédiaire, pas à compter ses tours.
+            n = int(np.random.randint(0, a.loops_max))
+            k = int(np.random.randint(1, a.loops_max - n + 1))
+            with torch.no_grad():
+                h = model.iterate(x0, x0, n)
+            lp = losses(model.norm(model.iterate(h, x0, k, started=n > 0)))[0]
+            loss = (1 - a.progressive) * loss + a.progressive * lp
+        if teacher is not None:
+            # Distillation : le maître donne une distribution sur TOUS les coups (Stockfish n'en note que 5)
+            # et sa valeur ; même position, mêmes retournements.
+            with torch.no_grad():
+                t_logits, t_vl = teacher(p, c, e, t_loops)
+                t_p = torch.softmax(t_logits, dim=1)
+            kd_p = -(t_p * logp).sum(1).mean()
+            kd_v = F.binary_cross_entropy_with_logits(vl, torch.sigmoid(t_vl))
+            loss = (1 - a.distill) * loss + a.distill * (kd_p + a.value_weight * kd_v)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
+        if ema is not None:
+            dk = min(a.ema, (1 + s - start_step) / (10 + s - start_step))
+            with torch.no_grad():
+                for pe, pm in zip(ema.parameters(), model.parameters()):
+                    pe.lerp_(pm, 1 - dk)
         if dev == "mps":
             torch.mps.synchronize()
         dt = time.time() - t0
@@ -210,20 +265,28 @@ def main():
             print(f"step {s} · loss {run_loss / run_n:.3f} · lr {lr_at(s):.2e} · {rate:.0f} pos/s (duty included)", flush=True)
             run_loss = run_n = 0
         if s % a.eval_every == 0:
-            m = evaluate(model, val, dev, a.loops_max)
-            m_long = evaluate(model, val, dev, a.loops_max * 2, n=5000)
+            best_model = ema or model
+            m = evaluate(best_model, val, dev, a.loops_max)
+            m_long = evaluate(best_model, val, dev, a.loops_max * 2, n=5000)
+            m_short = evaluate(best_model, val, dev, a.loops_min, n=5000)
+            if ema is not None:
+                m["top1_raw"] = evaluate(model, val, dev, a.loops_max, n=5000)["top1"]
             rec = dict(step=s, seen=s * a.batch, minutes=round((time.time() - t_start) / 60, 1), **m,
-                       top1_2x_loops=m_long["top1"],
+                       top1_2x_loops=m_long["top1"], top1_min_loops=m_short["top1"],
                        mem_mb=round(torch.mps.driver_allocated_memory() / 1e6) if dev == "mps" else None)
             print("eval", json.dumps(rec), flush=True)
             log.write(json.dumps(rec) + "\n"); log.flush()
-            ck = dict(cfg=cfg, state=model.state_dict(), step=s, ternary=a.ternary, loops=a.loops_max, metrics=m, tag=a.tag)
+            ck = dict(cfg=cfg, state=best_model.state_dict(), step=s, ternary=a.ternary, loops=a.loops_max, metrics=m, tag=a.tag)
+            if ema is not None:
+                ck["raw"] = model.state_dict()
             torch.save(ck, os.path.join(a.out, "last.pt"))
             if m["top1"] > best:
                 best = m["top1"]
                 torch.save(ck, os.path.join(a.out, "best.pt"))
-    m = evaluate(model, val, dev, a.loops_max)
-    ck = dict(cfg=cfg, state=model.state_dict(), step=s, ternary=a.ternary, loops=a.loops_max, metrics=m, tag=a.tag)
+    m = evaluate(ema or model, val, dev, a.loops_max)
+    ck = dict(cfg=cfg, state=(ema or model).state_dict(), step=s, ternary=a.ternary, loops=a.loops_max, metrics=m, tag=a.tag)
+    if ema is not None:
+        ck["raw"] = model.state_dict()
     torch.save(ck, os.path.join(a.out, "last.pt"))
     print("final", json.dumps(dict(step=s, **m)), flush=True)
 
