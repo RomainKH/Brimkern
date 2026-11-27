@@ -34,6 +34,7 @@ Doux pour la machine : modèle sur 2 fils CPU, Stockfish sur 1 fil, entraînemen
 import argparse
 import collections
 import json
+import math
 import os
 import random
 import shutil
@@ -247,6 +248,20 @@ def lichess_games(user, since_ms, out_dir):
     return fens, played, len(rows), last
 
 
+def sprt_llr(pairs, elo0, elo1):
+    """Rapport de vraisemblance (GSPRT, approximation normale) sur les PAIRES de parties — même
+    ouverture, couleurs inversées, score moyen de la paire ∈ {0, ¼, ½, ¾, 1} : c'est la statistique
+    « pentanomiale » des tests de moteurs (Fishtest), qui retire le tirage de l'ouverture du bruit.
+    H0 : le candidat vaut elo0 de plus que le champion ; H1 : elo1."""
+    n = len(pairs)
+    if n < 2:
+        return 0.0
+    s0, s1 = (1 / (1 + 10 ** (-e / 400)) for e in (elo0, elo1))
+    mean = sum(pairs) / n
+    var = max(sum((x - mean) ** 2 for x in pairs) / n, 1e-4)
+    return n * (s1 - s0) * (2 * mean - s0 - s1) / (2 * var)
+
+
 def spec_of(row):
     """Étiquette d'adversaire d'une ligne d'historique (spec écrite depuis la gen 10, sinon le nom affiché)."""
     o = row["vs_opponent"]
@@ -313,6 +328,10 @@ def main():
     ap.add_argument("--extra-frac", type=float, default=0.5)
     ap.add_argument("--gate-games", type=int, default=20)
     ap.add_argument("--gate", type=float, default=0.55)
+    ap.add_argument("--gate-sprt", help="« elo0,elo1 » : départage SÉQUENTIEL (SPRT, α = β = 0,05) au lieu d'un seuil fixe — "
+                                        "20 parties à 55 %% laissent passer un candidat égal une fois sur trois ; arrêt dès que "
+                                        "la preuve suffit, --gate-games devient le plafond (rejet s'il est atteint)")
+    ap.add_argument("--gate-nodes", type=int, help="nœuds par coup au départage (peu de nœuds = beaucoup plus de parties) ; défaut --nodes")
     ap.add_argument("--duty", type=float, default=0.7)
     ap.add_argument("--aggression", type=float, default=0.0, help="style agressif dans les cibles de réentraînement (train.py)")
     ap.add_argument("--play-aggression", type=float, default=0.0, help="bonus d'a priori des prises/échecs en recherche")
@@ -474,10 +493,15 @@ def main():
 
         # 4. Départager : candidat contre champion.
         cnet = Net(cand, aggression=a.play_aggression)
-        cm = lambda b: model_move(cnet, b, a.nodes, a.contempt, a.think, a.think_q, a.think_share)  # noqa: E731
-        pm = lambda b: model_move(net, b, a.nodes, a.contempt, a.think, a.think_q, a.think_share)  # noqa: E731
+        gn = a.gate_nodes or a.nodes
+        gthink = a.think if gn >= a.nodes else 1
+        cm = lambda b: model_move(cnet, b, gn, a.contempt, gthink, a.think_q, a.think_share)  # noqa: E731
+        pm = lambda b: model_move(net, b, gn, a.contempt, gthink, a.think_q, a.think_share)  # noqa: E731
         gscore = 0.0
         gresults = []
+        sprt = [float(x) for x in a.gate_sprt.split(",")] if a.gate_sprt else None
+        bound = math.log(0.95 / 0.05)
+        pairs, llr, played_gate, verdict = [], 0.0, 0, None
         gstarts = pair_openings(op, rng, a.gate_games, 0, book_lo, book_hi, a.iconic_plies)
         live.set(phase="gate", results=gresults, games=a.gate_games, score=0.0, opponent=f"champion gen {gen}")
         for g in range(a.gate_games):
@@ -490,14 +514,25 @@ def main():
             write_jsonl(os.path.join(gdir, "games.partial.jsonl"), records)
             gscore += score_for(res, w)
             gresults.append({"white": names[0], "black": names[1], "result": res, "points": score_for(res, w)})
-            live.set(results=gresults, score=gscore)
-        gate = gscore / a.gate_games
-        accepted = gate >= a.gate
+            played_gate = g + 1
+            if sprt and g % 2 == 1:  # une paire complète : même ouverture, couleurs inversées
+                pairs.append((gresults[-2]["points"] + gresults[-1]["points"]) / 2)
+                llr = sprt_llr(pairs, *sprt)
+                # Pas de verdict avant 16 paires : sur quelques paires la variance estimée est trop petite
+                # (simulé : un candidat ÉGAL passait 12 % du temps sans ce plancher).
+                verdict = None if len(pairs) < 16 else True if llr >= bound else False if llr <= -bound else None
+            live.set(results=gresults[-60:], score=gscore, games=a.gate_games, llr=round(llr, 2) if sprt else None)
+            if verdict is not None:
+                break
+        gate = gscore / played_gate
+        accepted = bool(verdict) if sprt else gate >= a.gate
         if accepted:
             shutil.copy(cand, champ)
-        gd, glo, ghi = elo_from_score(gate, a.gate_games)
-        rec = dict(gen=gen, vs_opponent=vs_sf, positions_added=added, buffer=buffer_size,
-                   gate=dict(games=a.gate_games, score=gscore, elo_diff=gd, elo_ci95=[glo, ghi]), accepted=accepted,
+        gd, glo, ghi = elo_from_score(gate, played_gate)
+        ginfo = dict(games=played_gate, score=gscore, elo_diff=gd, elo_ci95=[glo, ghi], nodes=gn)
+        if sprt:
+            ginfo.update(sprt=sprt, llr=round(llr, 2), bound=round(bound, 2))
+        rec = dict(gen=gen, vs_opponent=vs_sf, positions_added=added, buffer=buffer_size, gate=ginfo, accepted=accepted,
                    minutes=round((time.time() - t0) / 60, 1))
         # Les parties AVANT la ligne d'historique : publish.py publie une génération quand sa ligne apparaît.
         write_jsonl(os.path.join(gdir, "games.jsonl"), records)
