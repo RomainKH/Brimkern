@@ -11,6 +11,14 @@ import { encodePosition, moveIndex, type Encoded } from './encode';
 import type { ChessModel } from './model';
 
 const C_PUCT = 1.5, FPU = 0.2;
+const EVAL_CACHE_MAX = 4096;
+const evalCaches = new WeakMap<ChessModel, Map<string, { pr: Float32Array; raw: number }>>();
+
+function getEvalCache(model: ChessModel): Map<string, { pr: Float32Array; raw: number }> {
+	let c = evalCaches.get(model);
+	if (!c) { c = new Map(); evalCaches.set(model, c); }
+	return c;
+}
 
 class Node {
 	N = 0; W = 0;
@@ -155,16 +163,64 @@ export async function search(model: ChessModel, root: Chess, opts: SearchOptions
 	for (const m of root.history({ verbose: true })) seen.set(key(m.before), (seen.get(key(m.before)) ?? 0) + 1);
 	const bump = (k: string, d: number) => seen.set(k, (seen.get(k) ?? 0) + d);
 
+	const cache = getEvalCache(model);
 	const expand = async (positions: { game: Chess; legal: Move[] }[]) => {
-		const enc: Encoded[] = positions.map((p) => encodePosition(p.game, p.legal));
-		const ev = await model.evaluate(enc);
-		// Style agressif tant que la partie n'est PAS gagnée (|v| < 0,9) : une fois gagnée, les échecs
-		// « pour le style » faisaient tourner la dame en rond (partie du 2026-11-25, 68 coups d'échecs).
-		return ev.map((e, i) => {
-			const raw = 2 * e.value - 1;
-			const aggr = Math.abs(raw) < 0.9 ? opts.aggression ?? 0 : 0;
-			return { pr: priors(e.logits, positions[i].legal, enc[i].flip, aggr), v: progressValue(positions[i].game, raw) };
-		});
+		const out: ({ pr: Float32Array; v: number } | null)[] = new Array(positions.length).fill(null);
+		const missIdx: number[] = [];
+		const missEnc: Encoded[] = [];
+		const missKeys: string[] = [];
+		for (let i = 0; i < positions.length; i++) {
+			const g = positions[i].game;
+			const fk = key(g.fen());
+			const hit = cache.get(fk);
+			if (hit && hit.pr.length === positions[i].legal.length) {
+				// Re-applique progressValue avec le halfmove_clock courant (la règle des 50 coups varie).
+				const aggr = Math.abs(hit.raw) < 0.9 ? opts.aggression ?? 0 : 0;
+				let pr = hit.pr;
+				if (aggr > 0) {
+					pr = new Float32Array(hit.pr.length);
+					let sum = 0;
+					for (let j = 0; j < pr.length; j++) {
+						const m = positions[i].legal[j];
+						pr[j] = hit.pr[j] * (m.captured || /[+#]/.test(m.san) ? 1 + aggr : 1);
+						sum += pr[j];
+					}
+					for (let j = 0; j < pr.length; j++) pr[j] /= sum;
+				}
+				out[i] = { pr, v: progressValue(g, hit.raw) };
+			} else {
+				missIdx.push(i);
+				missEnc.push(encodePosition(g, positions[i].legal));
+				missKeys.push(fk);
+			}
+		}
+		if (missEnc.length) {
+			const ev = await model.evaluate(missEnc);
+			for (let k = 0; k < missIdx.length; k++) {
+				const i = missIdx[k];
+				const raw = 2 * ev[k].value - 1;
+				const basePr = priors(ev[k].logits, positions[i].legal, missEnc[k].flip, 0);
+				if (cache.size >= EVAL_CACHE_MAX) {
+					const oldest = cache.keys().next().value;
+					if (oldest !== undefined) cache.delete(oldest);
+				}
+				cache.set(missKeys[k], { pr: basePr, raw });
+				const aggr = Math.abs(raw) < 0.9 ? opts.aggression ?? 0 : 0;
+				let pr = basePr;
+				if (aggr > 0) {
+					pr = new Float32Array(basePr.length);
+					let sum = 0;
+					for (let j = 0; j < pr.length; j++) {
+						const m = positions[i].legal[j];
+						pr[j] = basePr[j] * (m.captured || /[+#]/.test(m.san) ? 1 + aggr : 1);
+						sum += pr[j];
+					}
+					for (let j = 0; j < pr.length; j++) pr[j] /= sum;
+				}
+				out[i] = { pr, v: progressValue(positions[i].game, raw) };
+			}
+		}
+		return out as { pr: Float32Array; v: number }[];
 	};
 
 	// Un mat forcé court se joue sans chercher plus loin.

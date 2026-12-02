@@ -88,7 +88,8 @@ def main():
                 continue
             n = nodes_for(tok[1:], board, speed, max_nodes)
             t = time.perf_counter()
-            mv = model_move(net, board, n, 0.2)
+            # Réflexion adaptative (think=4 sur coup incertain, ROADMAP § 31) quand le budget le permet
+            mv = model_move(net, board, n, 0.2, think=4 if n * 4 <= max_nodes else 1)
             dt = time.perf_counter() - t
             out(f"info nodes {n} time {int(dt * 1000)} nps {int(n / max(dt, 1e-6))}")
             if n >= 64:  # la vitesse réelle (machine chargée, gros arbres) remplace peu à peu celle du démarrage

@@ -136,6 +136,7 @@ class Net:
     # aggr_all : ancien comportement (bonus même en position gagnée) — bras témoin du banc de conversion.
     def __init__(self, ckpt, loops=None, threads=2, aggression=0.0, endgame=True, aggr_all=False):
         self.aggression, self.endgame, self.aggr_all = aggression, endgame, aggr_all
+        self._cache = {}  # (loops, fen4) -> (moves, base_pr, raw_value), borné à 4096 entrées
         torch.set_num_threads(threads)
         ck = torch.load(ckpt, map_location="cpu")
         self.model = ChessNet(**ck["cfg"])
@@ -144,34 +145,54 @@ class Net:
         self.model.eval()
         self.loops = loops or ck.get("loops", 6)
 
+    @staticmethod
+    def _fen_key(board):
+        # 4 premiers champs FEN (pièces, trait, roques, en-passant) : détermine la sortie du réseau.
+        return " ".join(board.fen().split(" ", 4)[:4])
+
+    def _finish_eval(self, b, moves, base_pr, value):
+        pr = base_pr
+        if self.aggression > 0 and (self.aggr_all or abs(value) < 0.9):
+            pr = base_pr * np.array([1 + self.aggression if (b.is_capture(m) or b.gives_check(m)) else 1.0 for m in moves])
+            pr /= pr.sum()
+        if self.endgame:
+            value = progress_value(b, value)
+        return (moves, pr, value)
+
     @torch.no_grad()
     def evaluate(self, boards):
         """→ [(coups légaux, a priori), valeur ∈ [−1, 1] du point de vue du trait] par position."""
-        enc = [encode_board(b) for b in boards]
-        p = torch.from_numpy(np.stack([e[0] for e in enc]))
-        c = torch.tensor([e[1] for e in enc])
-        e = torch.tensor([x[2] for x in enc])
-        logits, v = self.model(p, c, e, self.loops)
-        out = []
+        out = [None] * len(boards)
+        miss = []
         for i, b in enumerate(boards):
-            flip = enc[i][3]
-            moves = list(b.legal_moves)
-            idx = [((m.from_square ^ flip) * 64 + (m.to_square ^ flip)) for m in moves]
-            lg = logits[i, idx].numpy().astype(np.float64)
-            # Sous-promotions : même case d'arrivée que la dame, a priori quasi nul.
-            for j, m in enumerate(moves):
-                if m.promotion and m.promotion != chess.QUEEN:
-                    lg[j] -= 6.0
-            pr = np.exp(lg - lg.max())
-            value = float(2 * torch.sigmoid(v[i]) - 1)
-            # Style agressif tant que la partie n'est PAS gagnée : une fois gagnée (|v| ≥ 0,9), les échecs
-            # « pour le style » faisaient tourner la dame en rond (partie de Romain, 68 coups d'échecs).
-            if self.aggression > 0 and (self.aggr_all or abs(value) < 0.9):
-                pr *= np.array([1 + self.aggression if (b.is_capture(m) or b.gives_check(m)) else 1.0 for m in moves])
-            pr /= pr.sum()
-            if self.endgame:
-                value = progress_value(b, value)
-            out.append((moves, pr, value))
+            k = (self.loops, self._fen_key(b))
+            hit = self._cache.get(k)
+            if hit is not None:
+                moves, base_pr, raw_val = hit
+                out[i] = self._finish_eval(b, moves, base_pr, raw_val)
+            else:
+                miss.append((i, b, k))
+        if miss:
+            enc = [encode_board(b) for _, b, _ in miss]
+            p = torch.from_numpy(np.stack([e[0] for e in enc]))
+            c = torch.tensor([e[1] for e in enc])
+            e = torch.tensor([x[2] for x in enc])
+            logits, v = self.model(p, c, e, self.loops)
+            for j, (i, b, k) in enumerate(miss):
+                flip = enc[j][3]
+                moves = list(b.legal_moves)
+                idx = [((m.from_square ^ flip) * 64 + (m.to_square ^ flip)) for m in moves]
+                lg = logits[j, idx].numpy().astype(np.float64)
+                for m_i, m in enumerate(moves):
+                    if m.promotion and m.promotion != chess.QUEEN:
+                        lg[m_i] -= 6.0
+                base_pr = np.exp(lg - lg.max())
+                base_pr /= base_pr.sum()
+                raw_val = float(2 * torch.sigmoid(v[j]) - 1)
+                if len(self._cache) >= 4096:
+                    self._cache.pop(next(iter(self._cache)))
+                self._cache[k] = (moves, base_pr, raw_val)
+                out[i] = self._finish_eval(b, moves, base_pr, raw_val)
         return out
 
 

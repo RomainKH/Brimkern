@@ -23,7 +23,7 @@ import type { Encoded } from './encode';
 type Buf = any;
 const L = 65;
 
-export interface ChessCfg { d: number; heads: number; ff: number; dp: number; loops: number; rms_eps: number; ternary?: boolean; step?: number }
+export interface ChessCfg { d: number; heads: number; ff: number; dp: number; loops: number; rms_eps: number; ternary?: boolean; recall?: boolean; step?: number }
 export interface Evaluation { logits: Float32Array; value: number } // value = P(gain) du trait
 
 const BLOCK = ['block.n1', 'block.q', 'block.k', 'block.v', 'block.o', 'block.n2', 'block.wi0', 'block.wi1', 'block.wo', 'norm'] as const;
@@ -139,8 +139,9 @@ export class ChessModel {
 
 	// ── Référence CPU : le tronc entier (bloc × loops + norme finale) → [65, d]. ─────────────────────
 	trunkCpu(x: Encoded): Float32Array {
-		const { d, heads: H, ff, rms_eps: eps } = this.cfg, w = this.w, dk = d / H;
-		const h = this.embed(x);
+		const { d, heads: H, ff, rms_eps: eps, recall } = this.cfg, w = this.w, dk = d / H;
+		const x0 = this.embed(x);
+		const h = new Float32Array(x0);
 		const rms = (a: Float32Array, g: Float32Array) => {
 			const o = new Float32Array(a.length);
 			for (let r = 0; r < L; r++) {
@@ -160,6 +161,7 @@ export class ChessModel {
 			return o;
 		};
 		for (let t = 0; t < this.loops; t++) {
+			if (recall && t > 0) for (let i = 0; i < h.length; i++) h[i] += x0[i];
 			let a = rms(h, w['block.n1']);
 			const q = mm(a, w['block.q'], d, d), k = mm(a, w['block.k'], d, d), v = mm(a, w['block.v'], d, d);
 			const att = new Float32Array(L * d), sc = new Float32Array(L);
@@ -192,7 +194,7 @@ export class ChessModel {
 
 	// ── Tronc GPU, en lot : B positions → B sorties [65, d]. ─────────────────────────────────────────
 	private async trunkGpu(xs: Encoded[]): Promise<Float32Array[]> {
-		const e = this.engine!, W = this.gpuW!, { d, heads: H, ff, rms_eps: eps } = this.cfg;
+		const e = this.engine!, W = this.gpuW!, { d, heads: H, ff, rms_eps: eps, recall } = this.cfg;
 		const B = xs.length, R = B * L, seq = L * d * 4;
 		const x0 = new Float32Array(R * d);
 		xs.forEach((x, b) => x0.set(this.embed(x), b * L * d));
@@ -200,7 +202,8 @@ export class ChessModel {
 		const s = e.recordingSession();
 		let h: Buf = x0buf;
 		for (let t = 0; t < this.loops; t++) {
-			let a = s.rmsnorm(h, W['block.n1'], R, d, eps);
+			const blkIn: Buf = recall && t > 0 ? s.add(h, x0buf, R * d) : h;
+			let a = s.rmsnorm(blkIn, W['block.n1'], R, d, eps);
 			const q = s.matmulT(a, W['block.q'], R, d, d), k = s.matmulT(a, W['block.k'], R, d, d), v = s.matmulT(a, W['block.v'], R, d, d);
 			let att: Buf;
 			if (B === 1) att = s.attentionBias(q, k, v, this.gpuBias, L, H, d / H);
@@ -212,7 +215,7 @@ export class ChessModel {
 					s.copy(att, b * seq, s.attentionBias(qb, kb, vb, this.gpuBias, L, H, d / H), 0, seq);
 				}
 			}
-			const h2 = s.add(h, s.matmulT(att, W['block.o'], R, d, d), R * d);
+			const h2 = s.add(blkIn, s.matmulT(att, W['block.o'], R, d, d), R * d);
 			a = s.rmsnorm(h2, W['block.n2'], R, d, eps);
 			const g = s.matmulT(a, W['block.wi0'], R, d, ff), u = s.matmulT(a, W['block.wi1'], R, d, ff);
 			h = s.add(h2, s.matmulT(s.geglu(g, u, R * ff), W['block.wo'], R, ff, d), R * d);
