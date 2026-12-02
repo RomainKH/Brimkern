@@ -7,7 +7,7 @@
 import { anchorElement, extractResults, searchQuery } from './serp';
 import { ENSURE, OPEN_OPTIONS, OPT_AUTO_ANSWER, PORT_NAME, type AskRequest, type ChatTurn, type EngineEvent, type SerpResult } from './protocol';
 import { fmtModelSize } from '../../../src/lib/modelCatalog';
-import { TIER_MODELS } from './tier';
+import { TIER_MODELS, type Tier } from './tier';
 
 const HOST_ID = 'brimkern-answer';
 const fr = /^fr\b/i.test(document.documentElement.lang || navigator.language || '');
@@ -43,8 +43,13 @@ button.ghost{background:transparent;color:var(--fg);border-color:var(--line)}
 button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid var(--link);outline-offset:2px}
 .answer{margin:10px 0 0;white-space:pre-wrap;font-size:15px;line-height:1.6;overflow-wrap:anywhere}
 .answer:empty{display:none}
-.status{margin:10px 0 0;color:var(--muted);font-size:13px}
+.status{margin:10px 0 0;color:var(--muted);font-size:13px;display:flex;align-items:center;gap:8px}
 .status:empty{display:none}
+.dots{display:inline-flex;align-items:center;gap:3px;flex:none}
+.dots i{display:block;width:5px;height:5px;border-radius:50%;background:currentColor;opacity:.3;animation:bk-pulse 1.2s ease-in-out infinite}
+.dots i:nth-child(2){animation-delay:.2s}
+.dots i:nth-child(3){animation-delay:.4s}
+@keyframes bk-pulse{0%,80%,100%{opacity:.25;transform:scale(.85)}40%{opacity:1;transform:scale(1)}}
 .bar{height:3px;background:var(--line);border-radius:3px;margin-top:6px;overflow:hidden}
 .bar>i{display:block;height:100%;width:0;background:var(--bar);transition:width .2s}
 ol{margin:10px 0 0;padding-left:22px;font-size:13px;overflow-wrap:anywhere}
@@ -80,7 +85,7 @@ a:hover{text-decoration:underline}
   .followup input{font-size:16px;padding:9px 12px}
   .followup button{min-height:40px;padding:8px 12px}
 }
-@media (prefers-reduced-motion:reduce){.bar>i{transition:none}}
+@media (prefers-reduced-motion:reduce){.bar>i{transition:none}.dots i{animation:none;opacity:.65}}
 `;
 
 // La puce de la marque (src/app/icon.svg), en trait seul, à la couleur du texte secondaire.
@@ -247,8 +252,31 @@ function mount(query: string, results: SerpResult[]) {
     }));
   };
 
+  const setStatus = (text: string, busy = false) => {
+    if (!text) { status.replaceChildren(); return; }
+    if (!busy) { status.textContent = text; return; }
+    const dots = el('span', 'dots');
+    dots.setAttribute('aria-hidden', 'true');
+    dots.append(el('i'), el('i'), el('i'));
+    status.replaceChildren(dots, document.createTextNode(text));
+  };
+
+  const showProgress = (e: Extract<EngineEvent, { type: 'progress' }>) => {
+    let label = (PHASES[e.phase] || (() => e.phase))();
+    const pct = e.total ? Math.min(100, (100 * (e.loaded || 0)) / e.total) : 0;
+    const showBar = (e.phase === 'download' || e.phase === 'gpu') && !!e.total;
+    bar.hidden = !showBar;
+    fill.style.width = `${pct.toFixed(1)}%`;
+    if (e.phase === 'download' && e.total) {
+      label += ` ${fmtModelSize(e.loaded || 0, fr)} / ${fmtModelSize(e.total, fr)}`;
+    } else if (e.phase === 'gpu' && e.total) {
+      label += ` ${Math.round(pct)} %`;
+    }
+    setStatus(label, true);
+  };
+
   let attempt = 0;
-  const ask = async (consent: boolean) => {
+  const ask = async (consent: boolean, chosenTier?: Tier) => {
     row.replaceChildren();
     note.textContent = '';
     foot.textContent = '';
@@ -257,7 +285,7 @@ function mount(query: string, results: SerpResult[]) {
     thread.replaceChildren();
     history.length = 0;
     followupForm.hidden = true;
-    status.textContent = PHASES.init();
+    setStatus(PHASES.init(), true);
     let port: chrome.runtime.Port;
     try {
       const r = await chrome.runtime.sendMessage({ type: ENSURE });
@@ -272,55 +300,82 @@ function mount(query: string, results: SerpResult[]) {
       if (activePort === port) activePort = null;
       if (settled) return;
       // Le moteur s'est fermé (inactivité) au moment où on s'y connectait : un seul nouvel essai.
-      if (attempt++ < 1) ask(consent);
+      if (attempt++ < 1) ask(consent, chosenTier);
       else fail(t('the engine stopped responding.', 'le moteur ne répond plus.'));
     });
     port.onMessage.addListener((e: EngineEvent) => {
       switch (e.type) {
         case 'unsupported':
           settled = true;
-          status.textContent = e.reason === 'no-webgpu'
+          bar.hidden = true;
+          setStatus(e.reason === 'no-webgpu'
             ? t('This browser cannot run the local model (WebGPU unavailable).', 'Ce navigateur ne peut pas faire tourner le modèle local (WebGPU indisponible).')
-            : t('No graphics card is available to WebGPU: a local answer would run on the processor, very slowly.', 'Aucune carte graphique accessible à WebGPU : une réponse locale tournerait sur le processeur, très lentement.');
+            : t('No graphics card is available to WebGPU: a local answer would run on the processor, very slowly.', 'Aucune carte graphique accessible à WebGPU : une réponse locale tournerait sur le processeur, très lentement.'));
           closePort(port);
           break;
         case 'need-consent': {
           settled = true;
           closePort(port);
-          status.textContent = '';
-          const what = `${modelName(e.model)}, ${fmtModelSize(e.bytes, fr)}`;
-          note.textContent = t(
-            `First use: the model (${what}) is downloaded once from Hugging Face and stays on this computer.`,
-            `Premier usage : le modèle (${what}) est téléchargé une seule fois depuis Hugging Face et reste sur cet ordinateur.`,
-          );
-          buttons(
-            { label: t('Download and answer', 'Télécharger et répondre'), run: () => ask(true) },
-            { label: t('Not now', 'Pas maintenant'), ghost: true, run: idle },
-          );
-          break;
-        }
-        case 'progress': {
-          status.textContent = (PHASES[e.phase] || (() => e.phase))();
-          const pct = e.total ? Math.min(100, (100 * (e.loaded || 0)) / e.total) : 0;
-          bar.hidden = !(e.phase === 'download' && e.total);
-          fill.style.width = `${pct.toFixed(1)}%`;
-          if (e.phase === 'download' && e.total) {
-            status.textContent += ` ${fmtModelSize(e.loaded || 0, fr)} / ${fmtModelSize(e.total, fr)}`;
+          bar.hidden = true;
+          setStatus('');
+          const sizeStr = fmtModelSize(e.bytes, fr);
+          const what = `${modelName(e.model)}, ${sizeStr}`;
+          if (e.canChoose) {
+            const altTier: Tier = e.tier === 'standard' ? 'light' : 'standard';
+            const alt = TIER_MODELS[altTier];
+            const altSize = fmtModelSize(alt.bytes, fr);
+            const altTrait = altTier === 'light'
+              ? t('faster download', 'plus rapide à télécharger')
+              : t('more accurate', 'plus précis');
+            note.textContent = t(
+              `First use: the model (${what}) is downloaded once from Hugging Face and stays on this computer — or pick ${alt.label} (${altSize}, ${altTrait}).`,
+              `Premier usage : le modèle (${what}) est téléchargé une seule fois depuis Hugging Face et reste sur cet ordinateur — ou choisissez ${alt.label} (${altSize}, ${altTrait}).`,
+            );
+            buttons(
+              { label: t(`Download and answer (${sizeStr})`, `Télécharger et répondre (${sizeStr})`), run: () => ask(true, e.tier) },
+              {
+                label: altTier === 'light'
+                  ? t(`Light model (${altSize})`, `Modèle léger (${altSize})`)
+                  : t(`Standard model (${altSize})`, `Modèle standard (${altSize})`),
+                ghost: true,
+                run: () => ask(true, altTier),
+              },
+              { label: t('Not now', 'Pas maintenant'), ghost: true, run: idle },
+            );
+          } else {
+            note.textContent = t(
+              `First use: the model (${what}) is downloaded once from Hugging Face and stays on this computer.`,
+              `Premier usage : le modèle (${what}) est téléchargé une seule fois depuis Hugging Face et reste sur cet ordinateur.`,
+            );
+            buttons(
+              { label: t('Download and answer', 'Télécharger et répondre'), run: () => ask(true, e.tier) },
+              { label: t('Not now', 'Pas maintenant'), ghost: true, run: idle },
+            );
           }
           break;
         }
+        case 'progress':
+          showProgress(e);
+          break;
+        case 'thinking':
+          bar.hidden = true;
+          setStatus(t('Thinking…', 'Réflexion…'), true);
+          break;
         case 'sources':
           bar.hidden = true;
-          status.textContent = t('Reading the results…', 'Lecture des résultats…');
+          setStatus(t('Reading the results…', 'Lecture des résultats…'), true);
           showSources(e.docs);
           break;
         case 'token':
-          status.textContent = '';
+          bar.hidden = true;
+          setStatus('');
           answer.setAttribute('aria-busy', 'true');
           renderRichText(answer, e.text, citedSources);
           break;
         case 'done': {
           settled = true;
+          bar.hidden = true;
+          setStatus('');
           answer.removeAttribute('aria-busy');
           renderRichText(answer, e.text, citedSources);
           history.splice(0, history.length, { role: 'assistant', content: e.text });
@@ -340,14 +395,14 @@ function mount(query: string, results: SerpResult[]) {
           break;
       }
     });
-    const req: AskRequest = { type: 'ask', query, results, lang: fr ? 'fr' : 'en', consent };
+    const req: AskRequest = { type: 'ask', query, results, lang: fr ? 'fr' : 'en', consent, chosenTier };
     port.postMessage(req);
   };
 
   let followUpAttempt = 0;
   const sendFollowUp = async (question: string, turnEl: HTMLElement, turnAnswer: HTMLElement, consent: boolean) => {
     row.replaceChildren();
-    status.textContent = t('Thinking…', 'Réflexion…');
+    setStatus(t('Thinking…', 'Réflexion…'), true);
     setFollowupBusy(true);
     let port: chrome.runtime.Port;
     try {
@@ -365,7 +420,7 @@ function mount(query: string, results: SerpResult[]) {
       cancelActive = null;
       closePort(port);
       bar.hidden = true;
-      status.textContent = '';
+      setStatus('');
       turnAnswer.removeAttribute('aria-busy');
       if (!turnAnswer.textContent) {
         turnEl.remove();
@@ -398,32 +453,29 @@ function mount(query: string, results: SerpResult[]) {
           settled = true;
           cancelActive = null;
           closePort(port);
-          status.textContent = '';
+          bar.hidden = true;
           setFollowupBusy(false);
           const what = `${modelName(e.model)}, ${fmtModelSize(e.bytes, fr)}`;
-          status.textContent = t(
+          setStatus(t(
             `The model (${what}) needs to be downloaded again from Hugging Face.`,
             `Le modèle (${what}) doit être téléchargé à nouveau depuis Hugging Face.`,
-          );
+          ));
           buttons(
             { label: t('Download and answer', 'Télécharger et répondre'), run: () => { followUpAttempt = 0; sendFollowUp(question, turnEl, turnAnswer, true); } },
-            { label: t('Cancel', 'Annuler'), ghost: true, run: () => { row.replaceChildren(); status.textContent = ''; turnEl.remove(); followupInput.value = question; } },
+            { label: t('Cancel', 'Annuler'), ghost: true, run: () => { row.replaceChildren(); setStatus(''); turnEl.remove(); followupInput.value = question; } },
           );
           break;
         }
-        case 'progress': {
-          status.textContent = (PHASES[e.phase] || (() => e.phase))();
-          const pct = e.total ? Math.min(100, (100 * (e.loaded || 0)) / e.total) : 0;
-          bar.hidden = !(e.phase === 'download' && e.total);
-          fill.style.width = `${pct.toFixed(1)}%`;
-          if (e.phase === 'download' && e.total) {
-            status.textContent += ` ${fmtModelSize(e.loaded || 0, fr)} / ${fmtModelSize(e.total, fr)}`;
-          }
+        case 'progress':
+          showProgress(e);
           break;
-        }
+        case 'thinking':
+          bar.hidden = true;
+          setStatus(t('Thinking…', 'Réflexion…'), true);
+          break;
         case 'token':
           bar.hidden = true;
-          status.textContent = '';
+          setStatus('');
           turnAnswer.setAttribute('aria-busy', 'true');
           renderRichText(turnAnswer, e.text, citedSources);
           break;
@@ -431,7 +483,7 @@ function mount(query: string, results: SerpResult[]) {
           settled = true;
           cancelActive = null;
           bar.hidden = true;
-          status.textContent = '';
+          setStatus('');
           turnAnswer.removeAttribute('aria-busy');
           renderRichText(turnAnswer, e.text, citedSources);
           history.push({ role: 'user', content: question }, { role: 'assistant', content: e.text });

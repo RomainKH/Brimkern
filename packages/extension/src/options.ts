@@ -120,7 +120,9 @@ chrome.storage.local.get([OPT_AUTO_ANSWER, OPT_UDM14, OPT_TIER]).then((data) => 
   autoToggle.checked = Boolean(data?.[OPT_AUTO_ANSWER]);
   udmToggle.checked = data?.[OPT_UDM14] !== false;
   const pref = data?.[OPT_TIER];
-  tierSelect.value = pref === 'light' || pref === 'standard' ? pref : 'auto';
+  const resolved: TierPref = pref === 'light' || pref === 'standard' ? pref : 'auto';
+  tierSelect.value = resolved;
+  try { localStorage.setItem(OPT_TIER, resolved); } catch {}
 }).catch(() => {});
 refreshCacheInfo();
 
@@ -149,6 +151,7 @@ udmToggle.addEventListener('change', () => {
 
 tierSelect.addEventListener('change', () => {
   const val = tierSelect.value as TierPref;
+  try { localStorage.setItem(OPT_TIER, val); } catch {}
   chrome.storage.local.set({ [OPT_TIER]: val }).then(() => {
     flash(t('Saved — model preference updated.', 'Enregistré — préférence de modèle mise à jour.'));
   }).catch(() => {});

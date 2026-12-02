@@ -15,7 +15,7 @@ import { SparkModel } from '../lib/webgpu/sparkModel';
 import { K2hModel } from '../lib/webgpu/k2hModel';
 import { Qwen35Model } from '../lib/webgpu/qwen35Model';
 import { gemma4TokenizerFromGguf } from '../lib/gemma4Tokenizer';
-import { loadBrikStream, loadGgufStream, prefetchGguf, fetchFullCached, fetchRange } from '../lib/webgpu/source';
+import { loadBrikStream, loadGgufStream, prefetchBrik, prefetchGguf, fetchFullCached, fetchRange } from '../lib/webgpu/source';
 import { spanRawTensor } from '../lib/webgpu/layerSpans';
 import { formatPrompt, declaredStopIds, TURN_MARKERS, sansReflexion, masquerReflexion } from '../lib/chatFormat';
 import { BpeTokenizer } from '../lib/bpeTokenizer';
@@ -374,7 +374,6 @@ async function buildModel(url: string, onProgress: (s: LoadPhase, p?: LoadProgre
     models.delete(url);
   };
   await engine.selfValidate();
-  onProgress('download');
 
   // Sonde des premiers octets pour détecter le format du fichier (BRIK vs GGUF)
   const probe = await fetchRange(url, 0, 12).catch(() => null);
@@ -383,8 +382,13 @@ async function buildModel(url: string, onProgress: (s: LoadPhase, p?: LoadProgre
 
   if (isGguf) {
     // ── Chemin GGUF streamé (Qwen 2.5 Coder, Llama, etc.) ──────────────────────
+    // N'émet la phase 'download' QUE s'il manque réellement des octets en cache : quand toutes les
+    // plages sont déjà sur le disque (rechargement VRAM après veille), l'UI ne doit pas afficher
+    // « Téléchargement du modèle… ».
+    let downloading = false;
     await prefetchGguf(url, (p) => {
-      onProgress('download', { loaded: p.doneBytes, total: p.totalBytes });
+      if (p.doneBytes < p.totalBytes) downloading = true;
+      if (downloading) onProgress('download', { loaded: p.doneBytes, total: p.totalBytes });
     }).catch((e) => {
       console.warn('[gguf] préchargement par plages indisponible :', e);
     });
@@ -462,6 +466,17 @@ async function buildModel(url: string, onProgress: (s: LoadPhase, p?: LoadProgre
   const kind: 'lfm2' | 'rwkv7' | 'transformer' = m?.config?.lfm2 ? 'lfm2' : m?.config?.rwkv ? 'rwkv7' : 'transformer';
 
   if (kind === 'transformer') {
+    if (probe?.ranged) {
+      // Préchargement parallèle des plages manquantes (comme GGUF) : donne une vraie progression
+      // d'octets au 1er téléchargement, et zéro événement 'download' quand le .brik est déjà en cache.
+      let downloading = false;
+      await prefetchBrik(url, (p) => {
+        if (p.doneBytes < p.totalBytes) downloading = true;
+        if (downloading) onProgress('download', { loaded: p.doneBytes, total: p.totalBytes });
+      }).catch((e) => {
+        console.warn('[brik] préchargement par plages indisponible :', e);
+      });
+    }
     onProgress('tokenizer');
     let tok: { encode(s: string): number[]; decode(ids: number[]): string };
     if (loadable.tokenizer?.json) {

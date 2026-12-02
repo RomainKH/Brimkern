@@ -21,6 +21,9 @@ const { cleanAnswer, buildAnswer, buildFollowUp, buildPageAnswer } = await impor
 const outS = path.join(tmp, 'serp.mjs');
 await esbuild.build({ entryPoints: [path.join(ROOT, 'packages/extension/src/serp.ts')], bundle: true, format: 'esm', platform: 'node', outfile: outS, logLevel: 'error' });
 const { detectEngine, searchQuery } = await import(pathToFileURL(outS).href);
+const outM = path.join(tmp, 'markdown.mjs');
+await esbuild.build({ entryPoints: [path.join(ROOT, 'packages/extension/src/markdown.ts')], bundle: true, format: 'esm', platform: 'node', outfile: outM, logLevel: 'error' });
+const { parseMarkdown, parseInline } = await import(pathToFileURL(outM).href);
 rmSync(tmp, { recursive: true, force: true });
 
 let n = 0;
@@ -163,5 +166,39 @@ test('page d’accueil : inchangée', () => assert.equal(apply('https://www.goog
 test('autre domaine : inchangé', () => assert.equal(apply('https://www.bing.com/search?q=x'), 'https://www.bing.com/search?q=x'));
 test('priorités : autorisation au-dessus de la redirection', () => assert.ok(rules[0].action.type === 'allow' && rules[0].priority > rules[1].priority));
 test('les deux règles ne visent que la page principale', () => assert.ok(rules.every((r) => r.condition.resourceTypes.join() === 'main_frame')));
+
+console.log('markdown.ts (rendu panneau latéral)');
+test('paragraphes + liste à puces multi-espaces + gras', () => {
+  const sample = [
+    'C\'est un site de **mini-golf en ligne**.',
+    '',
+    'Voici les points clés :',
+    '*   **Jeu :** Vous devez réussir à mettre des chips.',
+    '*   **Objectif :** Récupérer des points.',
+  ].join('\n');
+  const blocks = parseMarkdown(sample);
+  assert.deepEqual(blocks.map((b) => b.type), ['p', 'p', 'ul']);
+  assert.equal(blocks[2].items.length, 2);
+  assert.deepEqual(parseInline(blocks[2].items[0]), [
+    { type: 'strong', text: 'Jeu :' },
+    { type: 'text', text: ' Vous devez réussir à mettre des chips.' },
+  ]);
+});
+test('liste numérotée, titres, code et italique sans casser les multiplications', () => {
+  const blocks = parseMarkdown('### Résumé\n1. Premier\n2. Second\n\n```\nconst x = 1;\n```');
+  assert.deepEqual(blocks.map((b) => b.type), ['h', 'ol', 'code']);
+  assert.deepEqual(parseInline('2 * 3 * 4 et *italique* et `code`'), [
+    { type: 'text', text: '2 * 3 * 4 et ' },
+    { type: 'em', text: 'italique' },
+    { type: 'text', text: ' et ' },
+    { type: 'code', text: 'code' },
+  ]);
+});
+test('liens : http/https acceptés, javascript: laissé en texte brut', () => {
+  assert.deepEqual(parseInline('[ok](https://brimkern.com) [non](javascript:alert(1))'), [
+    { type: 'link', text: 'ok', href: 'https://brimkern.com' },
+    { type: 'text', text: ' [non](javascript:alert(1))' },
+  ]);
+});
 
 console.log(`\n${n} tests OK`);

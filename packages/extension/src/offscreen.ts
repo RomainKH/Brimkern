@@ -8,10 +8,10 @@
 // Le document se ferme de lui-même après IDLE_MS sans question (cf. protocol.ts).
 
 import { createSession } from '../../../src/sdk/index';
-import { MODELS } from '../../../src/sdk/engineCore';
-import { brikCacheComplete, ggufCacheComplete } from '../../../src/lib/webgpu/source';
+import { MODELS, models } from '../../../src/sdk/engineCore';
+import { brikCacheComplete, ggufCacheComplete, hasLocalCache } from '../../../src/lib/webgpu/source';
 import { chooseTier, TIER_MODELS, type Probe, type Tier } from './tier';
-import { PORT_NAME, IDLE, IDLE_MS, OPT_TIER, type EngineRequest, type EngineEvent, type TierPref } from './protocol';
+import { PORT_NAME, GET_TIER, SET_TIER, OPT_TIER, IDLE, IDLE_MS, type EngineRequest, type EngineEvent, type TierPref } from './protocol';
 import { buildAnswer, buildFollowUp, buildPageAnswer, cleanAnswer } from './answer';
 
 // Un modèle se note « téléchargé » quand il a été chargé une fois en entier. Sans cette marque, la
@@ -42,30 +42,56 @@ const cacheComplete = (url: string) => (/\.gguf(\?|$)/i.test(url) ? ggufCacheCom
 
 // Le modèle à utiliser : si l'utilisateur a choisi un palier explicite dans les options, on le
 // respecte ; en mode 'auto', un modèle déjà en cache gagne toujours (aucun retéléchargement).
+// Dans Manifest V3, chrome.storage n'est pas exposé aux documents offscreen : lecture via le SW.
 async function readTierPref(): Promise<TierPref> {
   try {
-    const data = await chrome.storage?.local?.get(OPT_TIER);
-    const v = data?.[OPT_TIER];
-    if (v === 'light' || v === 'standard') return v;
+    const ls = localStorage.getItem(OPT_TIER);
+    if (ls === 'light' || ls === 'standard') return ls;
+  } catch {}
+  try {
+    const r = await chrome.runtime.sendMessage({ type: GET_TIER });
+    if (r?.tier === 'light' || r?.tier === 'standard') return r.tier;
   } catch {}
   return 'auto';
 }
 
-async function pickModel(p: Probe): Promise<{ tier: Tier; cached: boolean } | EngineEvent> {
+// Vérifie si un modèle est déjà disponible localement sans JAMAIS faire de requête réseau avant
+// consentement : 1) déjà monté en VRAM dans ce document, 2) en-tête local ou marque présent puis
+// vérification intégrale des plages dans le Cache API (auto-répare la marque si elle manquait).
+async function isModelCached(modelKey: string): Promise<boolean> {
+  const url = MODELS[modelKey] ?? modelKey;
+  if (models.get(url)?.state === 'ready') return true;
+  if (!marked(modelKey) && !(await hasLocalCache(url))) return false;
+  const ok = await cacheComplete(url);
+  if (ok) mark(modelKey);
+  return ok;
+}
+
+async function pickModel(
+  p: Probe,
+  chosenTier?: Tier,
+): Promise<{ tier: Tier; cached: boolean; canChoose: boolean } | EngineEvent> {
   const choice = chooseTier(p);
   if (choice.tier === null) return { type: 'unsupported', reason: choice.reason };
   const pref = await readTierPref();
+  if (chosenTier === 'light' || chosenTier === 'standard') {
+    if (pref !== 'auto' && pref !== chosenTier) {
+      try { localStorage.setItem(OPT_TIER, chosenTier); } catch {}
+      chrome.runtime.sendMessage({ type: SET_TIER, tier: chosenTier }).catch(() => {});
+    }
+    const m = TIER_MODELS[chosenTier].model;
+    return { tier: chosenTier, cached: await isModelCached(m), canChoose: pref === 'auto' };
+  }
   if (pref !== 'auto') {
     const m = TIER_MODELS[pref].model;
-    const cached = marked(m) && await cacheComplete(MODELS[m] ?? m);
-    return { tier: pref, cached };
+    return { tier: pref, cached: await isModelCached(m), canChoose: false };
   }
   const order: Tier[] = choice.tier === 'standard' ? ['standard', 'light'] : ['light', 'standard'];
   for (const t of order) {
     const m = TIER_MODELS[t].model;
-    if (marked(m) && await cacheComplete(MODELS[m] ?? m)) return { tier: t, cached: true };
+    if (await isModelCached(m)) return { tier: t, cached: true, canChoose: true };
   }
-  return { tier: choice.tier, cached: false };
+  return { tier: choice.tier, cached: false, canChoose: true };
 }
 
 // Une génération à la fois : deux onglets qui demandent ensemble se partagent le même GPU, le
@@ -81,11 +107,11 @@ armIdle();
 
 async function answer(req: EngineRequest, send: (e: EngineEvent) => void, signal: AbortSignal) {
   const p = await probe();
-  const picked = await pickModel(p);
+  const picked = await pickModel(p, req.chosenTier);
   if ('type' in picked) return send(picked);
   const { model, bytes } = TIER_MODELS[picked.tier];
   if (!picked.cached && !req.consent) {
-    return send({ type: 'need-consent', model, bytes });
+    return send({ type: 'need-consent', tier: picked.tier, model, bytes, canChoose: picked.canChoose });
   }
   const a = req.type === 'ask-page'
     ? buildPageAnswer(model, req.title, req.url, req.pageText, req.question, req.history ?? [], req.lang)
@@ -98,7 +124,11 @@ async function answer(req: EngineRequest, send: (e: EngineEvent) => void, signal
   // téléchargement du premier usage (mesuré : 136,5 s affichées pour ~2 s de calcul).
   let t0 = performance.now();
   session.on('ready', () => {
+    // Marquer dès que le modèle est chargé (pas seulement après la 1re réponse complète) :
+    // arrêter ou fermer l'onglet pendant la génération ne redemandera plus de retélécharger.
+    mark(model);
     t0 = performance.now();
+    send({ type: 'thinking' });
     // Format 'web'/'search' (1er tour) : les sources sont les N premiers résultats, connues
     // d'avance — annoncées quand le modèle est prêt, pas pendant le téléchargement.
     if (a.docs) send({ type: 'sources', docs: a.docs });
@@ -107,7 +137,11 @@ async function answer(req: EngineRequest, send: (e: EngineEvent) => void, signal
     const text = await session.ask(a.text, {
       signal,
       onSources: a.docs || req.type === 'ask-page' || req.followUp ? undefined : (s) => send({ type: 'sources', docs: s.map((x) => x.doc) }),
-      onToken: (t) => send({ type: 'token', text: cleanAnswer(t) }),
+      onToken: (t) => {
+        const cleaned = cleanAnswer(t);
+        // Ne pas effacer l'indicateur de réflexion tant que seuls des tokens <think> masqués sortent.
+        if (cleaned) send({ type: 'token', text: cleaned });
+      },
     });
     mark(model);
     if (!signal.aborted) send({ type: 'done', text: cleanAnswer(text), ms: Math.round(performance.now() - t0) });

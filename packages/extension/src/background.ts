@@ -2,7 +2,7 @@
 // en a besoin, et le ferme quand le moteur signale qu'il est inactif. La règle udm=14, elle, est
 // déclarative (rules/udm14.json) : elle s'applique même quand ce worker dort.
 
-import { ENSURE, IDLE, OPEN_OPTIONS, OPEN_SIDEPANEL, OPT_UDM14, PENDING_PAGE_SELECTION } from './protocol';
+import { ENSURE, GET_TIER, IDLE, OPEN_OPTIONS, OPEN_SIDEPANEL, OPT_TIER, OPT_UDM14, PENDING_PAGE_SELECTION, SET_TIER } from './protocol';
 
 const MENU_ID = 'bk-ask-page';
 
@@ -59,6 +59,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
       (e) => reply({ ok: false, error: String(e?.message || e) }),
     );
     return true; // réponse asynchrone
+  }
+  if (msg?.type === GET_TIER) {
+    chrome.storage.local.get(OPT_TIER).then(
+      (d) => reply({ tier: d?.[OPT_TIER] ?? 'auto' }),
+      () => reply({ tier: 'auto' }),
+    );
+    return true;
+  }
+  if (msg?.type === SET_TIER && (msg.tier === 'auto' || msg.tier === 'light' || msg.tier === 'standard')) {
+    chrome.storage.local.set({ [OPT_TIER]: msg.tier }).then(
+      () => reply({ ok: true }),
+      () => reply({ ok: false }),
+    );
+    return true;
   }
   if (msg?.type === IDLE) {
     chrome.offscreen.closeDocument().catch(() => {});

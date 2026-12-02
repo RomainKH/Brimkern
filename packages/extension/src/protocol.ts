@@ -2,6 +2,8 @@
 // offscreen, origine de l'extension). Un seul port par question : sa fermeture (onglet fermé,
 // navigation) annule la génération côté moteur.
 
+import type { Tier } from './tier';
+
 export const PORT_NAME = 'bk-answer';
 
 /** Un résultat de la page, tel que le panneau l'a lu dans le DOM. */
@@ -25,6 +27,8 @@ export interface AskRequest {
   lang: 'fr' | 'en';
   /** L'utilisateur a accepté le téléchargement du modèle (premier usage seulement). */
   consent: boolean;
+  /** Palier explicitement choisi à l'écran de consentement ('light' ou 'standard'). */
+  chosenTier?: Tier;
   /** Question de suivi dans la conversation en cours (absente pour la première réponse). */
   followUp?: string;
   /** Historique des tours précédents : réponse initiale, puis paires user/assistant de suivi. */
@@ -40,6 +44,7 @@ export interface PageAskRequest {
   question: string;
   lang: 'fr' | 'en';
   consent: boolean;
+  chosenTier?: Tier;
   history?: ChatTurn[];
 }
 
@@ -49,8 +54,10 @@ export type TierPref = 'auto' | 'light' | 'standard';
 
 export type EngineEvent =
   | { type: 'unsupported'; reason: 'no-webgpu' | 'software-gpu' }
-  | { type: 'need-consent'; model: string; bytes: number }
+  | { type: 'need-consent'; tier: Tier; model: string; bytes: number; canChoose: boolean }
   | { type: 'progress'; phase: string; loaded?: number; total?: number }
+  /** Le modèle est prêt sur le GPU et calcule la réponse (prefill / réflexion avant le 1er mot). */
+  | { type: 'thinking' }
   | { type: 'sources'; docs: number[] }
   | { type: 'token'; text: string }
   /** `ms` : de « modèle prêt » à la fin de la réponse — le téléchargement n'est pas du calcul. */
@@ -65,6 +72,9 @@ export const IDLE = 'bk:idle';
 export const OPEN_OPTIONS = 'bk:options';
 /** Options → service worker : ouvrir le panneau latéral sur l'onglet actif. */
 export const OPEN_SIDEPANEL = 'bk:sidepanel';
+/** Document offscreen → service worker : lire/écrire OPT_TIER (chrome.storage est absent d'offscreen). */
+export const GET_TIER = 'bk:get-tier';
+export const SET_TIER = 'bk:set-tier';
 /** Clés chrome.storage.local. */
 export const OPT_AUTO_ANSWER = 'autoAnswer';
 export const OPT_TIER = 'tierPref';

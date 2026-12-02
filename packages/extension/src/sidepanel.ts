@@ -2,7 +2,8 @@
 // Réutilise le même document offscreen et le même modèle WebGPU que les réponses de recherche.
 
 import { ENSURE, PENDING_PAGE_SELECTION, PORT_NAME, type ChatTurn, type EngineEvent, type PageAskRequest } from './protocol';
-import { TIER_MODELS } from './tier';
+import { TIER_MODELS, type Tier } from './tier';
+import { renderMarkdown } from './markdown';
 import { fmtModelSize } from '../../../src/lib/modelCatalog';
 
 const uiLang = (typeof chrome !== 'undefined' && chrome.i18n?.getUILanguage?.()) || navigator.language || 'en';
@@ -56,6 +57,20 @@ const closePort = (p: chrome.runtime.Port) => {
   p.disconnect();
 };
 
+const makeDots = () => {
+  const s = document.createElement('span');
+  s.className = 'dots';
+  s.setAttribute('aria-hidden', 'true');
+  s.append(document.createElement('i'), document.createElement('i'), document.createElement('i'));
+  return s;
+};
+
+const setStatus = (text: string, busy = false) => {
+  if (!text) { status.replaceChildren(); return; }
+  if (!busy) { status.textContent = text; return; }
+  status.replaceChildren(makeDots(), document.createTextNode(text));
+};
+
 const setBusy = (busy: boolean) => {
   input.disabled = busy;
   sumBtn.disabled = busy;
@@ -107,7 +122,7 @@ async function readActiveTab() {
   }
 }
 
-async function askPage(question: string, consent: boolean) {
+async function askPage(question: string, consent: boolean, chosenTier?: Tier) {
   if (!ctxPage.text) await readActiveTab();
   if (!ctxPage.text) {
     status.textContent = t('Open a web page first, then ask your question.', 'Ouvrez d’abord une page web avant de poser une question.');
@@ -118,11 +133,12 @@ async function askPage(question: string, consent: boolean) {
   userEl.className = 'msg-u';
   userEl.textContent = question;
   const botEl = document.createElement('div');
-  botEl.className = 'msg-a';
+  botEl.className = 'msg-a thinking';
+  botEl.append(makeDots());
   thread.append(userEl, botEl);
   thread.scrollTop = thread.scrollHeight;
 
-  status.textContent = PHASES.init();
+  setStatus(PHASES.init(), true);
   setBusy(true);
   let port: chrome.runtime.Port;
   try {
@@ -132,20 +148,21 @@ async function askPage(question: string, consent: boolean) {
   } catch (e: any) {
     userEl.remove();
     botEl.remove();
-    status.textContent = String(e?.message || e);
+    setStatus(String(e?.message || e));
     setBusy(false);
     return;
   }
   activePort = port;
   let settled = false;
+  let hasAnswer = false;
   cancelActive = () => {
     if (settled) return;
     settled = true;
     cancelActive = null;
     closePort(port);
     bar.hidden = true;
-    status.textContent = '';
-    if (!botEl.textContent) { userEl.remove(); botEl.remove(); input.value = question; }
+    setStatus('');
+    if (!hasAnswer) { userEl.remove(); botEl.remove(); input.value = question; }
     setBusy(false);
     input.focus();
   };
@@ -154,7 +171,8 @@ async function askPage(question: string, consent: boolean) {
     if (settled) return;
     cancelActive = null;
     bar.hidden = true;
-    status.textContent = t('The engine stopped responding.', 'Le moteur ne répond plus.');
+    if (!hasAnswer) { userEl.remove(); botEl.remove(); }
+    setStatus(t('The engine stopped responding.', 'Le moteur ne répond plus.'));
     setBusy(false);
   });
   port.onMessage.addListener((e: EngineEvent) => {
@@ -165,9 +183,9 @@ async function askPage(question: string, consent: boolean) {
         closePort(port);
         userEl.remove();
         botEl.remove();
-        status.textContent = e.reason === 'no-webgpu'
+        setStatus(e.reason === 'no-webgpu'
           ? t('WebGPU unavailable in this browser.', 'WebGPU indisponible dans ce navigateur.')
-          : t('No hardware GPU available to WebGPU.', 'Aucune carte graphique disponible pour WebGPU.');
+          : t('No hardware GPU available to WebGPU.', 'Aucune carte graphique disponible pour WebGPU.'));
         setBusy(false);
         break;
       case 'need-consent': {
@@ -176,47 +194,90 @@ async function askPage(question: string, consent: boolean) {
         closePort(port);
         userEl.remove();
         botEl.remove();
-        const what = `${modelName(e.model)}, ${fmtModelSize(e.bytes, fr)}`;
-        status.textContent = t(
-          `First use: the model (${what}) is downloaded once from Hugging Face and stays on this computer.`,
-          `Premier usage : le modèle (${what}) est téléchargé une seule fois depuis Hugging Face et reste sur cet ordinateur.`,
-        );
-        const ok = document.createElement('button');
-        ok.type = 'button';
-        ok.textContent = t('Download and answer', 'Télécharger et répondre');
-        ok.addEventListener('click', () => askPage(question, true));
-        const no = document.createElement('button');
-        no.type = 'button';
-        no.className = 'ghost';
-        no.textContent = t('Cancel', 'Annuler');
-        no.addEventListener('click', () => { consentRow.replaceChildren(); status.textContent = ''; });
-        consentRow.replaceChildren(ok, no);
+        const sizeStr = fmtModelSize(e.bytes, fr);
+        const what = `${modelName(e.model)}, ${sizeStr}`;
+        const mkBtn = (label: string, ghost: boolean, onClick: () => void) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          if (ghost) b.className = 'ghost';
+          b.textContent = label;
+          b.addEventListener('click', onClick);
+          return b;
+        };
+        if (e.canChoose) {
+          const altTier: Tier = e.tier === 'standard' ? 'light' : 'standard';
+          const alt = TIER_MODELS[altTier];
+          const altSize = fmtModelSize(alt.bytes, fr);
+          const altTrait = altTier === 'light'
+            ? t('faster download', 'plus rapide à télécharger')
+            : t('more accurate', 'plus précis');
+          setStatus(t(
+            `First use: the model (${what}) is downloaded once from Hugging Face and stays on this computer — or pick ${alt.label} (${altSize}, ${altTrait}).`,
+            `Premier usage : le modèle (${what}) est téléchargé une seule fois depuis Hugging Face et reste sur cet ordinateur — ou choisissez ${alt.label} (${altSize}, ${altTrait}).`,
+          ));
+          consentRow.replaceChildren(
+            mkBtn(t(`Download and answer (${sizeStr})`, `Télécharger et répondre (${sizeStr})`), false, () => askPage(question, true, e.tier)),
+            mkBtn(
+              altTier === 'light'
+                ? t(`Light model (${altSize})`, `Modèle léger (${altSize})`)
+                : t(`Standard model (${altSize})`, `Modèle standard (${altSize})`),
+              true,
+              () => askPage(question, true, altTier),
+            ),
+            mkBtn(t('Cancel', 'Annuler'), true, () => { consentRow.replaceChildren(); setStatus(''); }),
+          );
+        } else {
+          setStatus(t(
+            `First use: the model (${what}) is downloaded once from Hugging Face and stays on this computer.`,
+            `Premier usage : le modèle (${what}) est téléchargé une seule fois depuis Hugging Face et reste sur cet ordinateur.`,
+          ));
+          consentRow.replaceChildren(
+            mkBtn(t('Download and answer', 'Télécharger et répondre'), false, () => askPage(question, true, e.tier)),
+            mkBtn(t('Cancel', 'Annuler'), true, () => { consentRow.replaceChildren(); setStatus(''); }),
+          );
+        }
         setBusy(false);
         break;
       }
       case 'progress': {
-        status.textContent = (PHASES[e.phase] || (() => e.phase))();
+        let label = (PHASES[e.phase] || (() => e.phase))();
         const pct = e.total ? Math.min(100, (100 * (e.loaded || 0)) / e.total) : 0;
-        bar.hidden = !(e.phase === 'download' && e.total);
+        bar.hidden = !((e.phase === 'download' || e.phase === 'gpu') && e.total);
         fill.style.width = `${pct.toFixed(1)}%`;
         if (e.phase === 'download' && e.total) {
-          status.textContent += ` ${fmtModelSize(e.loaded || 0, fr)} / ${fmtModelSize(e.total, fr)}`;
+          label += ` ${fmtModelSize(e.loaded || 0, fr)} / ${fmtModelSize(e.total, fr)}`;
+        } else if (e.phase === 'gpu' && e.total) {
+          label += ` ${Math.round(pct)} %`;
         }
+        setStatus(label, true);
         break;
       }
-      case 'token':
+      case 'thinking':
         bar.hidden = true;
-        status.textContent = '';
-        botEl.textContent = e.text;
+        setStatus(
+          history.length
+            ? t('Thinking…', 'Réflexion…')
+            : t('Reading the page and thinking…', 'Analyse de la page et réflexion…'),
+          true,
+        );
+        break;
+      case 'token':
+        hasAnswer = true;
+        botEl.className = 'msg-a';
+        bar.hidden = true;
+        setStatus('');
+        renderMarkdown(botEl, e.text);
         thread.scrollTop = thread.scrollHeight;
         break;
       case 'done':
         settled = true;
+        hasAnswer = true;
         cancelActive = null;
+        botEl.className = 'msg-a';
         bar.hidden = true;
-        botEl.textContent = e.text;
+        renderMarkdown(botEl, e.text);
         history.push({ role: 'user', content: question }, { role: 'assistant', content: e.text });
-        status.textContent = t(`Computed locally in ${fmtSeconds(e.ms)} s.`, `Calculé en local en ${fmtSeconds(e.ms)} s.`);
+        setStatus(t(`Computed locally in ${fmtSeconds(e.ms)} s.`, `Calculé en local en ${fmtSeconds(e.ms)} s.`));
         setBusy(false);
         input.focus();
         closePort(port);
@@ -226,8 +287,8 @@ async function askPage(question: string, consent: boolean) {
         cancelActive = null;
         bar.hidden = true;
         closePort(port);
-        if (!botEl.textContent) { userEl.remove(); botEl.remove(); }
-        status.textContent = e.message;
+        if (!hasAnswer) { userEl.remove(); botEl.remove(); }
+        setStatus(e.message);
         setBusy(false);
         break;
     }
@@ -240,6 +301,7 @@ async function askPage(question: string, consent: boolean) {
     question,
     lang: fr ? 'fr' : 'en',
     consent,
+    chosenTier,
     history: history.slice(),
   };
   port.postMessage(req);

@@ -525,12 +525,23 @@ async function planGgufRanges(url: string, signal?: AbortSignal): Promise<{ cach
 	return { cache, ranges: planTensorRanges(await parseGgufHeaderRanged(url, signal), 0) };
 }
 
+// Vérification 100 % locale (zéro réseau) : indique si au moins l'en-tête ou le fichier complet
+// existe déjà dans le Cache API. Permet d'éviter toute requête réseau avant consentement tout en
+// retrouvant un cache complet même si un drapeau localStorage a été manqué.
+export async function hasLocalCache(url: string): Promise<boolean> {
+	if (await ggufFullCached(url)) return true;
+	const cache = await openCache();
+	if (!cache) return false;
+	return !!(await cache.match(rangeKey(url, 0, 11)));
+}
+
 // Le fichier est-il INTÉGRALEMENT en cache ? (aucun téléchargement — que des cache.match, plus les
 // 2 petites requêtes d'en-tête, servies du cache si déjà vues). Gate de l'auto-chargement à la
 // reprise de conversation : un cache partiel doit rester au préchargement d'arrière-plan, pas
 // déclencher un streaming au premier plan dès l'ouverture de l'app.
 export async function brikCacheComplete(url: string): Promise<boolean> {
 	try {
+		if (await ggufFullCached(url)) return true;
 		const plan = await planBrikRanges(url);
 		if (!plan) return false;
 		// cache.match en parallèle : en série, ~25 lookups ajoutaient ~1 s de latence à chaque
@@ -562,6 +573,7 @@ export async function prefetchGguf(
 // Le GGUF est-il INTÉGRALEMENT en cache ? (que des cache.match — miroir de brikCacheComplete.)
 export async function ggufCacheComplete(url: string): Promise<boolean> {
 	try {
+		if (await ggufFullCached(url)) return true;
 		const plan = await planGgufRanges(url);
 		if (!plan) return false;
 		const hits = await Promise.all(plan.ranges.map((r) => plan.cache.match(rangeKey(url, r.off, r.off + r.len - 1))));
