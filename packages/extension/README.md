@@ -8,8 +8,9 @@ décisions : `docs/ROADMAP.md` § 30.
 ```bash
 npm run build:extension                      # → dist/ (à charger « non empaquetée ») + brimkern-extension-<version>.zip
                                              #   + public/brimkern-extension-<version>.zip (la bêta servie par /extension)
-npm run test:extension                       # paliers + règle udm=14, sans navigateur
+npm run test:extension                       # paliers + règle udm=14 + markdown, sans navigateur
 node scripts/e2e/extension-google.mjs        # bout en bout dans Chrome (page synthétique)
+node scripts/e2e/bench-extension-energy.mjs  # énergie matérielle (IOReport, bras alternés)
 node scripts/e2e/serp-quality.mjs            # banc qualité (après serp-capture.mjs)
 ```
 
@@ -58,18 +59,23 @@ passe par le tableau de bord développeur, avec le compte de Romain.
 - Catégorie : Productivité ; langues : anglais, français.
 
 ### 4. Onglet *Privacy practices*
-- **Objet unique** : « Answers the user's Google search on their own device, on request, from the
-  results shown on the page; and does not request Google's AI Overview. »
+- **Objet unique** : « Answers the user's web searches and open pages on their own device, on
+  request, using WebGPU; and stops requesting Google's AI Overview. »
 - **Justification des permissions** :
   - `offscreen` : runs the on-device language model (WebGPU) in a hidden extension page, so the
     model stays loaded between searches and its weights are cached under the extension, not
-    under google.com.
+    under any website.
   - `declarativeNetRequest` : adds Google's own `udm=14` ("Web") parameter to web searches, so the
     results page is served without an AI Overview. Explicit tabs (Images, News…) are untouched.
-  - `unlimitedStorage` : keeps the downloaded model (300 MB to 1.3 GB depending on the device) in
-    the browser cache so it is not downloaded again.
-  - Hôtes `https://www.google.<tld>/*` : the content script reads the results page to build the
-    answer and shows the answer panel there; the rule above needs host access to redirect.
+  - `unlimitedStorage` : keeps the downloaded model (304 MB or 1.28 GB) in the browser cache so it
+    is not downloaded again.
+  - `storage` : stores user preferences (manual vs auto-answer, `udm=14` toggle, preferred model tier).
+  - `sidePanel`, `activeTab`, `contextMenus`, `scripting` : lets the user explicitly summarize or
+    ask questions about the active tab (via the Side Panel button or the "Ask Brimkern (local)"
+    context menu item) completely on-device.
+  - Hôtes `https://www.google.<tld>/*` (+ content scripts sur DuckDuckGo, Brave Search, Startpage,
+    Ecosia) : the content script reads the search results page to build the answer and mounts the
+    answer panel there; the `udm=14` redirect rule needs Google host access.
 - **Code distant** : « No, I am not using remote code. » (les poids du modèle sont des données, pas
   du code ; le repli transformers.js est retiré au build).
 - **Données** : cocher *Website content* (l'extension lit les titres et extraits des résultats),

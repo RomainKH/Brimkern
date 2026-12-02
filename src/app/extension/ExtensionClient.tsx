@@ -4,8 +4,8 @@
 // /agents. C'est une BÊTA : l'extension n'est pas publiée sur le Chrome Web Store, la page le dit
 // en tête, sert le zip du build (public/brimkern-extension-<version>.zip, copié par
 // scripts/build-extension.mjs) et n'annonce que ce qui existe et a été mesuré (règle 4 du dépôt). Pas d'allégation
-// écologique générique : des faits (aperçu IA non demandé, calcul au clic seulement) et, pour
-// l'énergie, l'annonce qu'un chiffre sera MESURÉ avant d'être publié (ROADMAP § 30).
+// écologique générique : uniquement des faits précis et les mesures matérielles rejouables
+// (scripts/e2e/bench-extension-energy.mjs, ROADMAP § 30).
 //
 // Les tailles de modèle viennent de packages/extension/src/tier.ts — la même source que le
 // consentement affiché par l'extension.
@@ -111,15 +111,15 @@ export default function ExtensionClient() {
       <div className={s.points}>
         <div className={s.point}>
           <p className={s.pointTitle}>{t('The AI Overview is not requested', 'L’aperçu IA n’est pas demandé')}</p>
-          <p className={s.pointText}>{t('Every web search goes out with Google’s own “Web” filter (udm=14), whose results page has no AI Overview. Hiding it would not be enough: by the time a page shows, Google has already generated it.', 'Chaque recherche web part avec le filtre « Web » de Google lui-même (udm=14), dont la page de résultats n’a pas d’aperçu IA. Le masquer ne suffirait pas : quand la page s’affiche, Google l’a déjà généré.')}</p>
+          <p className={s.pointText}>{t('On Google, every web search goes out with Google’s own “Web” filter (udm=14), whose results page has no AI Overview (hiding it would not save anything: by the time a page shows, Google has already generated it). The panel also works on DuckDuckGo, Brave Search, Startpage and Ecosia.', 'Sur Google, chaque recherche web part avec le filtre « Web » de Google lui-même (udm=14), dont la page de résultats n’a pas d’aperçu IA (le masquer n’économiserait rien : quand la page s’affiche, Google l’a déjà généré). Le panneau fonctionne aussi sur DuckDuckGo, Brave Search, Startpage et Ecosia.')}</p>
         </div>
         <div className={s.point}>
           <p className={s.pointTitle}>{t('An answer only when you ask', 'Une réponse seulement si vous la demandez')}</p>
-          <p className={s.pointText}>{t('Until you click, the extension makes no request and does not touch the GPU. Images, News and the other tabs work as usual.', 'Tant que vous ne cliquez pas, l’extension ne fait aucune requête et ne touche pas au GPU. Images, Actualités et les autres onglets fonctionnent comme d’habitude.')}</p>
+          <p className={s.pointText}>{t('Until you click, the extension makes no request and does not touch the GPU. Follow-up questions and a local Side Panel (to summarize or query any open tab) share the same on-device model.', 'Tant que vous ne cliquez pas, l’extension ne fait aucune requête et ne touche pas au GPU. Les questions de suivi et le panneau latéral (pour résumer ou questionner l’onglet ouvert) partagent le même modèle local.')}</p>
         </div>
         <div className={s.point}>
           <p className={s.pointTitle}>{t('Sources, always', 'Des sources, toujours')}</p>
-          <p className={s.pointText}>{t('Each answer lists the results it was built from, so you can check it in one click.', 'Chaque réponse liste les résultats dont elle est tirée : on la vérifie en un clic.')}</p>
+          <p className={s.pointText}>{t('Each search answer includes clickable [1], [2] inline citations and lists the results it was built from, so you can check it in one click.', 'Chaque réponse de recherche inclut des citations [1], [2] cliquables et liste les résultats dont elle est tirée : on la vérifie en un clic.')}</p>
         </div>
       </div>
 
@@ -139,8 +139,8 @@ export default function ExtensionClient() {
       <H2 id="how" n="02">{t('How it works', 'Comment ça marche')}</H2>
       <P>
         {t(
-          'The model reads the titles and snippets of the results Google shows you, nothing else. It runs in a hidden page of the extension, so its weights are cached under the extension, not under google.com, and it closes itself after ten idle minutes to give the GPU memory back.',
-          'Le modèle lit les titres et extraits des résultats que Google vous affiche, rien d’autre. Il tourne dans une page cachée de l’extension : ses poids sont mis en cache sous l’extension, pas sous google.com, et elle se ferme d’elle-même après dix minutes d’inactivité pour rendre la mémoire du GPU.'
+          'On a search page, the model reads the titles and snippets already shown to you, nothing else. It runs in a hidden page of the extension, so its weights are cached under the extension, not under any website, and it closes itself after ten idle minutes to give the GPU memory back.',
+          'Sur une page de recherche, le modèle lit les titres et extraits déjà affichés à l’écran, rien d’autre. Il tourne dans une page cachée de l’extension : ses poids sont mis en cache sous l’extension, pas sous un site web, et elle se ferme d’elle-même après dix minutes d’inactivité pour rendre la mémoire du GPU.'
         )}
       </P>
       <Screen title={t('one search', 'une recherche')}>
@@ -196,8 +196,8 @@ export default function ExtensionClient() {
       </div>
       <P>
         {t(
-          'The first download is never silent: the panel shows the model, its exact size and where it comes from (Hugging Face), and waits for your click.',
-          'Le premier téléchargement n’est jamais silencieux : le panneau affiche le modèle, sa taille exacte et sa provenance (Hugging Face), et attend votre clic.'
+          'The first download is never silent: the panel shows the recommended model, its exact size and where it comes from (Hugging Face), lets you pick either model right away (304 MB for a quick download or 1.28 GB for higher accuracy), and waits for your click. You can also switch models anytime in Options.',
+          'Le premier téléchargement n’est jamais silencieux : le panneau affiche le modèle recommandé, sa taille exacte et sa provenance (Hugging Face), permet de choisir l’un ou l’autre modèle dès le premier clic (304 Mo pour télécharger vite ou 1,28 Go pour plus de précision), et attend votre accord. Vous pouvez aussi changer de modèle à tout moment dans les options.'
         )}
       </P>
 
@@ -209,22 +209,22 @@ export default function ExtensionClient() {
           <p className={s.pointText}>{t(`${TIER_MODELS.standard.label}, on 24 real Google results pages (14 in French, 10 in English), each answered twice. The other 4 were partly right: vague, or a detail off.`, `${TIER_MODELS.standard.label}, sur 24 vraies pages de résultats Google (14 en français, 10 en anglais), chacune deux fois. Les 4 autres étaient en partie justes : vagues, ou un détail inexact.`)}</p>
         </div>
         <div className={s.point}>
-          <p className={s.pointTitle}>{t('First use: about 7 min 40 s', 'Premier usage : 7 min 40 s environ')}</p>
-          <p className={s.pointText}>{t(`Click to answer, including the ${standard} download; it depends on your connection.`, `Du clic à la réponse, téléchargement de ${standard} compris ; cela dépend de votre connexion.`)}</p>
+          <p className={s.pointTitle}>{t('7.4 to 16.5 mWh per answer', '7,4 à 16,5 mWh par réponse')}</p>
+          <p className={s.pointText}>{t(`Net SoC energy above idle on an Apple M4: 7.4 mWh (10.1 mWh gross, 2.8 s) with ${TIER_MODELS.light.label}, 16.5 mWh (18.6 mWh gross, 4.6 s) with ${TIER_MODELS.standard.label} — about 60 to 135 answers per watt-hour, and 0 GPU compute when you do not click.`, `Surcoût net du SoC au-dessus du repos sur Apple M4 : 7,4 mWh (10,1 mWh bruts, 2,8 s) avec ${TIER_MODELS.light.label}, 16,5 mWh (18,6 mWh bruts, 4,6 s) avec ${TIER_MODELS.standard.label} — soit environ 60 à 135 réponses par wattheure, et 0 calcul GPU sans clic.`)}</p>
         </div>
         <div className={s.point}>
-          <p className={s.pointTitle}>{t('After a browser restart: 16 to 22 s', 'Après un redémarrage du navigateur : 16 à 22 s')}</p>
-          <p className={s.pointText}>{t('The first answer of a session moves the model from disk to the GPU.', 'La première réponse d’une session fait passer le modèle du disque au GPU.')}</p>
+          <p className={s.pointTitle}>{t('After a browser restart: 10 to 22 s', 'Après un redémarrage du navigateur : 10 à 22 s')}</p>
+          <p className={s.pointText}>{t(`The first answer of a session moves the cached weights from disk to the GPU (~10 s on ${TIER_MODELS.light.label}, 13 to 22 s on ${TIER_MODELS.standard.label}).`, `La première réponse d’une session fait passer les poids en cache du disque au GPU (~10 s sur ${TIER_MODELS.light.label}, 13 à 22 s sur ${TIER_MODELS.standard.label}).`)}</p>
         </div>
         <div className={s.point}>
-          <p className={s.pointTitle}>{t('Then: 5.3 to 5.9 s', 'Ensuite : 5,3 à 5,9 s')}</p>
-          <p className={s.pointText}>{t('Per answer, of which 4.2 to 4.6 s of computation.', 'Par réponse, dont 4,2 à 4,6 s de calcul.')}</p>
+          <p className={s.pointTitle}>{t('Warm GPU: 2.8 to 5.9 s', 'GPU chaud : 2,8 à 5,9 s')}</p>
+          <p className={s.pointText}>{t(`Per answer once loaded (${TIER_MODELS.light.label}: ~2.8 s; ${TIER_MODELS.standard.label}: 4.6 to 5.9 s). First-use download time depends on your connection (${light} or ${standard}).`, `Par réponse une fois le modèle chargé (${TIER_MODELS.light.label} : ~2,8 s ; ${TIER_MODELS.standard.label} : 4,6 à 5,9 s). Au tout premier usage, la durée dépend de votre connexion (${light} ou ${standard}).`)}</p>
         </div>
       </div>
       <p className={s.caption}>
         {t(
-          'Measured on 2026-11-15 on an M-series Mac in Chrome. Quality: pages captured from Google, answers read one by one (scripts/e2e/serp-quality.mjs). Times: the extension bench, on a fresh profile for the first use (scripts/e2e/extension-google.mjs).',
-          'Mesuré le 15/11/2026 sur un Mac série M dans Chrome. Qualité : pages capturées sur Google, réponses lues une à une (scripts/e2e/serp-quality.mjs). Temps : le banc de l’extension, sur un profil neuf pour le premier usage (scripts/e2e/extension-google.mjs).'
+          'Quality & times measured on 2026-11-15 in Chrome (scripts/e2e/serp-quality.mjs, scripts/e2e/extension-google.mjs). Energy measured on 2026-12-02 on an Apple M4 in Chrome across 6 alternating idle/answer pairs per tier via macOS IOReport hardware counters (scripts/e2e/bench-extension-energy.mjs; covers CPU, GPU and DRAM on the SoC, excluding screen backlight and charger losses).',
+          'Qualité et temps mesurés le 15/11/2026 dans Chrome (scripts/e2e/serp-quality.mjs, scripts/e2e/extension-google.mjs). Énergie mesurée le 02/12/2026 sur Apple M4 dans Chrome sur 6 paires alternées repos/réponse par modèle via les compteurs matériels macOS IOReport (scripts/e2e/bench-extension-energy.mjs ; couvre CPU, GPU et DRAM du SoC, hors rétroéclairage d’écran et pertes du chargeur).'
         )}
       </p>
 
@@ -232,8 +232,8 @@ export default function ExtensionClient() {
       <H2 id="privacy" n="05">{t('Privacy and energy', 'Confidentialité et énergie')}</H2>
       <P>
         {t(
-          'The answer is built from what is already on your screen: the extension sends no extra request, except the one-time model download from Hugging Face. Google still receives your search; that is what a Google search is.',
-          'La réponse est construite à partir de ce qui est déjà à l’écran : l’extension n’envoie aucune requête de plus, hormis le téléchargement unique du modèle depuis Hugging Face. Google reçoit toujours votre recherche ; c’est ce qu’est une recherche Google.'
+          'The answer is built from what is already on your screen: the extension sends no extra request, except the one-time model download from Hugging Face. Your chosen search engine still receives your search; that is what a web search is.',
+          'La réponse est construite à partir de ce qui est déjà à l’écran : l’extension n’envoie aucune requête de plus, hormis le téléchargement unique du modèle depuis Hugging Face. Votre moteur de recherche reçoit toujours votre requête ; c’est ce qu’est une recherche web.'
         )}
       </P>
       {/* Cette liste sert de POLITIQUE DE CONFIDENTIALITÉ de la fiche Chrome Web Store
@@ -242,7 +242,7 @@ export default function ExtensionClient() {
       <div className={s.points}>
         <div className={s.point}>
           <p className={s.pointTitle}>{t('What it reads', 'Ce qu’elle lit')}</p>
-          <p className={s.pointText}>{t('On Google results pages only: your search and the titles, addresses and snippets of the results. Nothing on any other site.', 'Sur les pages de résultats Google seulement : votre recherche et les titres, adresses et extraits des résultats. Rien sur aucun autre site.')}</p>
+          <p className={s.pointText}>{t('On Google, DuckDuckGo, Brave Search, Startpage and Ecosia results pages: your search and the titles, addresses and snippets of the results. On other pages: nothing unless you open the Side Panel or choose “Ask Brimkern (local)” in the right-click menu to read the active tab.', 'Sur les pages de résultats Google, DuckDuckGo, Brave Search, Startpage et Ecosia : votre recherche et les titres, adresses et extraits des résultats. Sur les autres sites : rien tant que vous n’ouvrez pas le panneau latéral ou le menu clic droit « Demander à Brimkern (local) » sur l’onglet actif.')}</p>
         </div>
         <div className={s.point}>
           <p className={s.pointTitle}>{t('Where it is processed', 'Où c’est traité')}</p>
@@ -250,7 +250,7 @@ export default function ExtensionClient() {
         </div>
         <div className={s.point}>
           <p className={s.pointTitle}>{t('What it stores', 'Ce qu’elle conserve')}</p>
-          <p className={s.pointText}>{t('The model weights, in the browser cache, so they are not downloaded twice. No search history, no answer, no account.', 'Les poids du modèle, dans le cache du navigateur, pour ne pas les retélécharger. Aucun historique de recherche, aucune réponse, aucun compte.')}</p>
+          <p className={s.pointText}>{t('The model weights in the browser cache (so they are not downloaded twice) and your extension toggles in local storage. No search history, no saved answers, no account.', 'Les poids du modèle dans le cache du navigateur (pour ne pas les retélécharger) et vos préférences d’options en stockage local. Aucun historique de recherche, aucune réponse enregistrée, aucun compte.')}</p>
         </div>
         <div className={s.point}>
           <p className={s.pointTitle}>{t('What it sends', 'Ce qu’elle envoie')}</p>
@@ -263,8 +263,8 @@ export default function ExtensionClient() {
       </p>
       <P>
         {t(
-          'On energy, two facts and one commitment. The AI Overview is not requested, and nothing is computed unless you click. What a local answer costs in watt-hours has not been measured yet; we will publish that figure once it is measured, not an estimate.',
-          'Sur l’énergie, deux faits et un engagement. L’aperçu IA n’est pas demandé, et rien n’est calculé sans votre clic. Ce que coûte une réponse locale en wattheures n’est pas encore mesuré ; nous publierons ce chiffre une fois mesuré, pas une estimation.'
+          'On energy, three measured facts. Google’s AI Overview is not requested (udm=14), nothing is computed on your machine unless you click (0.00 J on the GPU across idle searches), and when you do click, one warm local answer on an Apple M4 draws 7.4 mWh net above idle with Qwen3 0.6B (26.7 J over 2.8 s) or 16.5 mWh net with Qwen3.5 2B (59.3 J over 4.6 s) on the SoC — roughly 6 seconds of a 10 W LED bulb.',
+          'Sur l’énergie, trois faits mesurés. L’aperçu IA de Google n’est pas demandé (udm=14), rien n’est calculé sur votre machine sans clic (0,00 J GPU sur une recherche au repos), et lorsque vous cliquez, une réponse locale à chaud sur Apple M4 consomme 7,4 mWh nets au-dessus du repos avec Qwen3 0.6B (26,7 J sur 2,8 s) ou 16,5 mWh nets avec Qwen3.5 2B (59,3 J sur 4,6 s) sur le SoC — soit l’équivalent d’une ampoule LED de 10 W allumée pendant 6 secondes.'
         )}
       </P>
 

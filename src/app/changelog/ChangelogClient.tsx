@@ -20,6 +20,36 @@ interface Release {
 
 const RELEASES: Release[] = [
   {
+    date: { en: 'December 2, 2026', fr: '2 décembre 2026' },
+    tagline: {
+      en: 'Extension 0.1.2 (two-model choice at first consent, Side Panel Markdown rendering, offscreen tier fix, accurate progress bar) and measured hardware energy per local answer.',
+      fr: 'Extension 0.1.2 (choix entre les deux modèles dès le consentement, rendu Markdown du panneau latéral, correctif du palier en document offscreen, progression exacte) et mesure matérielle de l’énergie par réponse locale.',
+    },
+    groups: [
+      {
+        title: { en: 'Browser extension 0.1.2 & hardware energy benchmark', fr: 'Extension navigateur 0.1.2 & banc d’énergie matériel' },
+        items: [
+          {
+            en: 'First-use consent now offers both models upfront — Qwen3.5 2B (1.28 GB, higher accuracy) and Qwen3 0.6B (304 MB, 4× smaller download) — with the device-recommended tier highlighted, instead of forcing a 1.28 GB download on fast machines.',
+            fr: 'L’écran de consentement du premier clic propose désormais les deux modèles d’emblée — Qwen3.5 2B (1,28 Go, plus précis) et Qwen3 0.6B (304 Mo, 4× plus léger à télécharger) — avec le palier recommandé mis en avant.',
+          },
+          {
+            en: 'Fixed model tier selection in Options (`tierPref`): Manifest V3 offscreen documents do not expose `chrome.storage`, which previously left `offscreen.ts` stuck on `auto` whenever another model was already cached.',
+            fr: 'Correction du sélecteur de modèle des options (`tierPref`) : les documents offscreen Manifest V3 n’exposent pas `chrome.storage`, ce qui laissait auparavant `offscreen.ts` bloqué sur `auto` dès qu’un autre modèle était en cache.',
+          },
+          {
+            en: 'Safe zero-`innerHTML` Markdown rendering (headings, lists, code blocks, links) and pulsing thinking indicator in the Side Panel; cached reloads onto the GPU no longer flash a misleading “Downloading…” phase.',
+            fr: 'Rendu Markdown sûr sans `innerHTML` (titres, listes, blocs de code, liens) et indicateur de réflexion animé dans le panneau latéral ; un rechargement depuis le cache disque n’affiche plus de fausse phase « Téléchargement… ».',
+          },
+          {
+            en: 'Measured on-device energy per search answer on Apple M4 via macOS `IOReport` hardware counters across 6 alternating idle/answer pairs (`scripts/e2e/bench-extension-energy.mjs`): 7.4 mWh net above idle (10.1 mWh gross SoC, 2.8 s) on Qwen3 0.6B, 16.5 mWh net (18.6 mWh gross SoC, 4.6 s) on Qwen3.5 2B, and 0.00 J GPU when you do not click.',
+            fr: 'Mesure matérielle de l’énergie d’une réponse locale sur Apple M4 via les compteurs `IOReport` macOS sur 6 paires alternées repos/réponse (`scripts/e2e/bench-extension-energy.mjs`) : 7,4 mWh nets au-dessus du repos (10,1 mWh bruts SoC, 2,8 s) sur Qwen3 0.6B, 16,5 mWh nets (18,6 mWh bruts SoC, 4,6 s) sur Qwen3.5 2B, et 0,00 J GPU sans clic.',
+          },
+        ],
+      },
+    ],
+  },
+  {
     date: { en: 'November 23, 2026', fr: '23 novembre 2026' },
     tagline: {
       en: 'Extension 0.1.1 (follow-up chat, full options, clickable citations, 5 search engines, page side panel), SDK 0.8.3 (structured JSON, OpenAI & Vercel AI SDK adapters, live GPU playground), and CLI OpenAI-compatible HTTP server.',
