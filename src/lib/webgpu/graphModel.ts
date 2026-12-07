@@ -41,6 +41,10 @@ export abstract class GraphModel<Extra> extends CustomWebModel {
 	public setWeightPrecision(p: WeightPrecision): void {
 		if (p !== 'q8') throw new Error(`précision ${p} : fixée par le fichier pour ce modèle`);
 	}
+	// Le décodage GROUPÉ hérité (CustomWebModel.topKBatch) déroule les couches d'un transformeur
+	// standard : sur ces graphes il cherchait « blk.0.attn_q.weight » (absent de LFM3) et le SDK
+	// `askBatch` plantait. Indisponible → generateBatch retombe sur le décodage un par un.
+	get batchAvailable(): boolean { return false; }
 
 	// Ce qui tourne VRAIMENT, pour le bandeau : la règle de `mat()` appliquée aux matrices quantifiées
 	// du fichier (Q4_K et PQ2_0 gardés natifs, le reste en int8). Les tenseurs float (normes, conv,
