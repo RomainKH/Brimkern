@@ -12,6 +12,7 @@
 
 import { SHADERS, MATMUL_T_F16W } from "./shaders";
 import { GpuProfiler } from "./gpuProfile";
+import { installEncStat } from "./encStat";
 import { urlFlag } from "./urlFlags";
 // Ré-exportées : graphModel, gemma4Model et qwen35Model les importent depuis ./kernels.
 import { dequantQ4KCpu, dequantQ6KCpu, fwhtInPlace, hadamardRowsCpu, hadamardInverseRowCpu, bf16ToF32, dequantPQ2_0Cpu } from './cpuRef';
@@ -320,6 +321,9 @@ export class WebGpuEngine {
 	// session normale est bit à bit celle d'avant.
 	static profileOn = (() => { try { return urlFlag('gpuprofile') === '1'; } catch { return false; } })();
 	profiler: GpuProfiler | null = null;
+	// ?encstat=1 → part CPU de l'encodage par jeton, trame par trame (cf. ./encStat.ts). Même règle
+	// que ?gpuprofile=1 : sans le drapeau, rien n'est enveloppé ni demandé au device.
+	static encStatOn = (() => { try { return urlFlag('encstat') === '1'; } catch { return false; } })();
 
 	async init(): Promise<boolean> {
 		const gpu = (navigator as any).gpu;
@@ -349,6 +353,7 @@ export class WebGpuEngine {
 			catch { this.device = await adapter.requestDevice(); }
 		}
 		this.instrumentMemory();
+		if (WebGpuEngine.encStatOn) installEncStat(this.device);
 		this.maxStorageBufferBindingSize = this.device.limits?.maxStorageBufferBindingSize ?? 134217728;
 		this.hasF16 = !!this.device.features?.has?.('shader-f16');
 		this.hasSubgroups = !!this.device.features?.has?.('subgroups');

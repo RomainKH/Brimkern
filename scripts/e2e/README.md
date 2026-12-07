@@ -52,6 +52,24 @@ d'une passe l'isole, donc les passes **courtes et nombreuses** y sont surestimé
 choisir quoi regarder, trompeur pour annoncer un pourcentage — `top_k` y pesait 10,1 % et n'a rien
 rapporté une fois corrigé. Le juge reste `bench-decode.mjs`.
 
+### `encode-share.mjs` + `pass-overhead.mjs` — la part CPU d'un jeton, et ce qu'est l'attente
+
+`encode-share.mjs` charge le chat avec `?encstat=1` (`src/lib/webgpu/encStat.ts` : enveloppe le
+device, rien quand c'est éteint) et découpe chaque jeton : JS hors moteur, **enregistrement** des
+passes (dont bind groups, `getBindGroupLayout`, `writeBuffer`), appel `submit`, **attente** jusqu'à la
+relecture, trames annexes. `pass-overhead.mjs` mesure, sans calcul, ce que coûte la STRUCTURE de
+N dispatchs dépendants (une passe chacun ou une seule passe, bind group neuf ou réutilisé, uniforme
+écrit ou non) : la part de l'attente qui n'est pas du calcul, et la borne haute des « immediates ».
+
+```bash
+node scripts/e2e/encode-share.mjs --model=romainkh14/LFM2.5-230M_BRIK --shots=3
+node scripts/e2e/encode-share.mjs --model=Qwen/Qwen3-0.6B-GGUF --think=off
+node scripts/e2e/pass-overhead.mjs --n=194,482 --rounds=40
+```
+
+⚠️ Pas d'horodatage GPU dans `encStat` : une passe vide ajoutée en fin de trame ne touche aucun
+tampon, Metal l'exécute sans attendre les autres (rendait 0,05 ms pour un forward de 7 ms).
+
 ### `profile-prefill.mjs` — où part le temps GPU du PREFILL
 
 Même instrument que `profile-decode.mjs`, braqué sur l'autre phase : la « lecture du prompt », celle
