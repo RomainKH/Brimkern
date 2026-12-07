@@ -70,6 +70,22 @@ node scripts/e2e/pass-overhead.mjs --n=194,482 --rounds=40
 ⚠️ Pas d'horodatage GPU dans `encStat` : une passe vide ajoutée en fin de trame ne touche aucun
 tampon, Metal l'exécute sans attendre les autres (rendait 0,05 ms pour un forward de 7 ms).
 
+### `attn-decode.mjs` — l'attention de décodage seule, selon la longueur du contexte
+
+Fait tourner `attention_decode` (source lue dans `src/lib/webgpu/wgsl/attention.ts`) sur une chaîne
+de couches dépendantes, aux formes d'un modèle (`--heads --kv --hd --layers`), pour plusieurs
+longueurs (`--L=512,1024,…`), contre des prototypes split-K écrits dans le banc (`--chunks`). Chaque
+prototype est d'abord comparé au kernel du moteur (écart relatif). `--load=22` ajoute avant chaque
+attention une passe qui lit 22 Mo, pour un GPU chargé comme dans un vrai forward.
+
+```bash
+node scripts/e2e/attn-decode.mjs                         # Qwen3 0.6B : 16 têtes, 8 KV, 128, 28 couches
+node scripts/e2e/attn-decode.mjs --load=22 --chunks=128,256
+```
+
+Relevé du 2026-12-07 (M4) : le kernel du moteur plafonne à 12 Go/s à toute longueur ; split-K/128
+×3 à 512 positions, ×5 au-delà de 1 024 (ROADMAP § 34.7).
+
 ### `profile-prefill.mjs` — où part le temps GPU du PREFILL
 
 Même instrument que `profile-decode.mjs`, braqué sur l'autre phase : la « lecture du prompt », celle
