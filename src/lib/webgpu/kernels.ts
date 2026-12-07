@@ -2685,7 +2685,7 @@ export class WebGpuEngine {
 		trash.push(p, out);
 		return out;
 	}
-	// Rotation de Hadamard d'entrée d'un poids replié (cf. shaders.ts hadamard_rows) : [T, W] → [T, W].
+	// Rotation de Hadamard d'entrée d'un poids replié (cf. wgsl/quant.ts hadamard_rows) : [T, W] → [T, W].
 	// perm : réordonnancement « gdn_v_grouped » de ssm_out ({ hd, nk, rep }), sinon identité.
 	recHadamard(enc: GPUAny, trash: GPUAny[], x: GPUAny, T: number, W: number, signs: GPUAny, perm?: { hd: number; nk: number; rep: number }): GPUAny {
 		if (W % 1024 !== 0) throw new Error(`Hadamard : largeur ${W} non multiple de 1 024`);

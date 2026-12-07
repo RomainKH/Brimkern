@@ -8,7 +8,7 @@
 //
 // Quatre kernels sur la MÊME taille, du plancher au candidat :
 //   1. copy         — lecture + écriture, rien d'autre : le plancher de bande passante de la forme.
-//   2. silu         — le kernel ACTUEL, tel qu'il est dans shaders.ts (scalaire, workgroup 64).
+//   2. silu         — le kernel ACTUEL, tel qu’il est dans wgsl/diffusion.ts (scalaire, workgroup 64).
 //   3. silu_wg256   — le même, en workgroups de 256 : isole l'effet de la LARGEUR du groupe.
 //   4. silu_vec4    — 4 éléments par thread en vec4 : isole l'effet de la VECTORISATION.
 // Si `silu` colle à `copy`, il est déjà au plafond de sa forme et les 5,4 ms viennent d'ailleurs
@@ -58,7 +58,7 @@ const res = await page.evaluate(async () => {
       o[i] = x[i];
     }`;
 
-  // Le kernel ACTUEL, copié mot pour mot de src/lib/webgpu/shaders.ts.
+  // Le kernel ACTUEL, copié mot pour mot de src/lib/webgpu/wgsl/diffusion.ts.
   const SILU = `${IO}
     @compute @workgroup_size(64)
     fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {

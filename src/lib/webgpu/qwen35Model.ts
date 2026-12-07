@@ -54,7 +54,7 @@ interface MtpLayer {
 }
 
 // Rotation de Hadamard des Bonsai PrismML (métadonnées prism.hadamard.*, fork llama.cpp PrismML) :
-// un poids « replié » W_f = W·D·H se multiplie par H·(D·x) (cf. shaders.ts hadamard_rows) ;
+// un poids « replié » W_f = W·D·H se multiplie par H·(D·x) (cf. wgsl/quant.ts hadamard_rows) ;
 // l'embedding « latent » se relit h = s ⊙ (H·z). Signes par largeur d'entrée (5 120 / 6 144 / 17 408
 // sur le 27B) ; `perm` = réordonnancement gdn_v_grouped de l'entrée de ssm_out.
 interface Hadamard { rot: Set<string>; inv: Set<string>; signs: Map<number, Gpu>; signsCpu: Map<number, Float32Array>; perm: { hd: number; nk: number; rep: number } | null }

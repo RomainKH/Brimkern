@@ -7,18 +7,22 @@
 // (ni tsc, ni lint, ni le build Next : le fichier est valide, juste périmé). C'est une classe de
 // panne SILENCIEUSE, donc elle mérite un test.
 //
-// Règle : tout kernel WGSL déclaré dans src/lib/webgpu/shaders.ts doit se retrouver dans le bundle.
+// Règle : tout kernel WGSL déclaré dans src/lib/webgpu/shaders.ts et ses familles (wgsl/*.ts)
+// doit se retrouver dans le bundle.
 // Le test échoue en nommant les manquants et en rappelant la commande — `npm run build:sdk`.
 const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
-const src = fs.readFileSync(path.join(ROOT, 'src', 'lib', 'webgpu', 'shaders.ts'), 'utf8');
+// Les sources WGSL vivent par famille dans wgsl/ depuis le 2026-12-07 ; shaders.ts les réunit.
+const WEBGPU = path.join(ROOT, 'src', 'lib', 'webgpu');
+const src = [path.join(WEBGPU, 'shaders.ts'), ...fs.readdirSync(path.join(WEBGPU, 'wgsl')).filter((f) => f.endsWith('.ts')).sort().map((f) => path.join(WEBGPU, 'wgsl', f))]
+  .map((p) => fs.readFileSync(p, 'utf8')).join('\n');
 
 // Les kernels sont les clés de l'objet SHADERS : `  nom: ` suivi d'un backtick (source WGSL).
 const names = [...src.matchAll(/^\t([a-z0-9_]+):\s*`/gim)].map((m) => m[1]);
 if (names.length < 20) {
-  console.error(`✗ seulement ${names.length} kernels détectés dans shaders.ts — le motif de lecture a dû changer, ce test ne prouverait plus rien.`);
+  console.error(`✗ seulement ${names.length} kernels détectés dans shaders.ts + wgsl/ — le motif de lecture a dû changer, ce test ne prouverait plus rien.`);
   process.exit(1);
 }
 
