@@ -218,6 +218,12 @@ le ratio affiché est un MINORANT. Relevé du 2026-08-24 (LFM2.5 230M q4) : clas
   banc file alors avant même le prefill et sort un rapport sans la moindre passe de prefill — qu'on
   lit comme « ce kernel n'est jamais dispatché ». Compter les messages AVANT l'envoi, attendre le
   (n+1)-ième. (Coût de la leçon : 2026-08-16, un faux diagnostic sur `attention_prefill`.)
+- **… et « Total : » ne veut pas dire « fini ».** Les stats sont rendues dès le PREMIER rafraîchissement
+  du flux (~120 ms après le début du décodage) depuis qu'elles restent dans le DOM (2026-09-23). Un
+  banc qui sonde toutes les 2 s lit donc une génération longue à mi-course : débit des premiers
+  tokens, texte partiel, et la suite tombe dans la fenêtre du tir suivant. La fin, c'est le bouton
+  Stop disparu (`.claude-send-btn.stop`, le critère de `chat-replay`). Vu le 2026-12-07 sur Qwen3
+  0.6B (~15 s de génération lues à 2 s) ; corrigé dans les six bancs qui guettaient « Total : ».
 - **Adapter le prompt à la phase qu'on mesure.** `--long=1` sur `bench-decode.mjs` substitue un pavé
   de ~500 tokens : sur une question courte, la ligne « PREFILL » ne bouge pas quel que soit le
   kernel, et un banc court aurait classé « sans gain » un kernel qui divise le prefill par dix.

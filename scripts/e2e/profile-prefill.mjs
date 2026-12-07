@@ -64,7 +64,8 @@ async function envoyer(texte) {
     await page.waitForTimeout(1000);
     const done = await page.evaluate((n) => {
       const m = document.querySelectorAll('.message.assistant');
-      return m.length > n && /Total\s?:/.test(m[m.length - 1]?.textContent ?? '');
+      // « Total : » s'affiche dès le premier rafraîchissement du flux : la fin, c'est le bouton Stop disparu.
+      return m.length > n && /Total\s?:/.test(m[m.length - 1]?.textContent ?? '') && !document.querySelector('.claude-send-btn.stop');
     }, avant);
     if (done) return true;
   }

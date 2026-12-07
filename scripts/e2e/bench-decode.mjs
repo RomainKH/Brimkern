@@ -83,7 +83,11 @@ async function arm(label, extraQuery) {
     // seul <select> de la page qui propose à la fois « off » et « medium ».
     const sel = page.locator('select').filter({ has: page.locator('option[value="off"]') })
                     .filter({ has: page.locator('option[value="medium"]') });
-    if (await sel.count() === 0) { say(`   ✗ sélecteur de réflexion absent — modèle non « thinking » ? bras ${label} abandonné`); return null; }
+    // ATTENDRE le sélecteur : il n'est monté qu'une fois le modèle prêt, ce qui peut suivre de
+    // plusieurs secondes l'activation du champ. Le compter une seule fois a fait abandonner 5 bras
+    // sur 8 le 2026-12-07 (Qwen3 0.6B) — « modèle non thinking ? » alors qu'il l'était.
+    await sel.first().waitFor({ state: 'attached', timeout: 60_000 }).catch(() => {});
+    if (await sel.count() === 0) { say(`   ✗ sélecteur de réflexion absent après 60 s — modèle non « thinking » ? bras ${label} abandonné`); return null; }
     await sel.selectOption(THINK);
     // Vérifier la RELECTURE, jamais le clic : un commutateur qui ne commute rien ferait mesurer
     // l'inverse de ce qu'on croit mesurer, sans rien dire.
@@ -104,9 +108,13 @@ async function arm(label, extraQuery) {
       const s = await page.evaluate((n) => {
         const msgs = document.querySelectorAll('.message.assistant');
         const last = msgs[msgs.length - 1];
-        return { n: msgs.length, grew: msgs.length > n, total: /Total\s?:/.test(last?.textContent ?? ''), tail: (last?.textContent ?? '').slice(-60) };
+        return { n: msgs.length, grew: msgs.length > n, total: /Total\s?:/.test(last?.textContent ?? ''), gen: !!document.querySelector('.claude-send-btn.stop'), tail: (last?.textContent ?? '').slice(-60) };
       }, before);
-      done = s.grew && s.total;
+      // Fin = plus de bouton Stop (critère de chat-replay). « Total : » seul ne suffit PAS : depuis
+      // que les stats restent dans le DOM (2026-09-23), elles s'affichent dès le premier
+      // rafraîchissement du flux. Vu le 07/12 sur Qwen3 0.6B : tir lu après 2 s sur ~15 s de
+      // génération, débit des 100 premiers tokens seulement, suite du tir dans la fenêtre du suivant.
+      done = s.grew && s.total && !s.gen;
       if (w === 14) console.log(`   … tir ${i} lent : ${JSON.stringify(s)}`);
     }
     if (!done) { console.log(`   ✗ tir ${i} abandonné (aucune réponse)`); continue; }

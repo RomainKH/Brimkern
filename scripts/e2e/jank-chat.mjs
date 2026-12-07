@@ -149,7 +149,9 @@ for (let i = 0; i < PROMPTS.length; i++) {
         const last = msgs[msgs.length - 1];
         const ta = document.querySelector('textarea');
         return {
-          grew: msgs.length > n, total: /Total\s?:/.test(last?.textContent ?? ''),
+          // « Total : » s'affiche dès le premier rafraîchissement du flux (vu le 07/12) : la fin, c'est le
+          // bouton Stop disparu — l'« app encore occupée après le Total » plus haut, c'était la génération.
+          grew: msgs.length > n, total: /Total\s?:/.test(last?.textContent ?? '') && !document.querySelector('.claude-send-btn.stop'),
           tail: (last?.textContent ?? '').slice(-80), taDisabled: !!ta?.disabled, taValue: (ta?.value ?? '').slice(0, 40),
         };
       }, before);

@@ -37,7 +37,8 @@ for (const question of [
     await page.waitForTimeout(2000);
     const done = await page.evaluate(() => {
       const m = document.querySelectorAll('.message.assistant');
-      return /Total\s?:/.test(m[m.length - 1]?.textContent ?? '');
+      // « Total : » s'affiche dès le premier rafraîchissement du flux : la fin, c'est le bouton Stop disparu.
+      return /Total\s?:/.test(m[m.length - 1]?.textContent ?? '') && !document.querySelector('.claude-send-btn.stop');
     });
     if (done) break;
   }

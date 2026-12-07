@@ -79,7 +79,8 @@ for (const [i, turn] of TURNS.entries()) {
       const msgs = document.querySelectorAll('.message.assistant');
       const last = msgs[msgs.length - 1];
       const txt = last?.textContent ?? '';
-      return { grew: msgs.length > n, done: /Total\s?:/.test(txt), txt };
+      // Fin = « Total : » ET plus de bouton Stop : les stats s'affichent dès le premier rafraîchissement du flux.
+      return { grew: msgs.length > n, done: /Total\s?:/.test(txt) && !document.querySelector('.claude-send-btn.stop'), txt };
     }, before);
     if (s.grew && s.done) break;
   }

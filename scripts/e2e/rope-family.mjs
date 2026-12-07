@@ -51,7 +51,9 @@ for (const m of MODELS) {
     const s = await page.evaluate(() => {
       const msgs = document.querySelectorAll('.message.assistant');
       const last = msgs[msgs.length - 1];
-      return { total: /Total\s?:/.test(last?.textContent ?? ''), text: last?.textContent ?? '' };
+      // Fin = plus de bouton Stop : « Total : » s'affiche dès le premier rafraîchissement du flux, et
+      // juger le texte avant la fin, c'est juger une réponse partielle (vu le 07/12).
+      return { total: /Total\s?:/.test(last?.textContent ?? '') && !document.querySelector('.claude-send-btn.stop'), text: last?.textContent ?? '' };
     });
     done = s.total; txt = s.text;
   }

@@ -10,6 +10,7 @@
 //   node scripts/e2e/chat-replay.mjs new.jsonl            # sur le build modifié
 //   node scripts/e2e/chat-replay.mjs --compare ref.jsonl,ref2.jsonl new.jsonl
 //   node scripts/e2e/chat-replay.mjs out.jsonl A,F        # sous-ensemble de scénarios
+//   REPLAY_QUERY=embedcpu=0 node scripts/e2e/chat-replay.mjs ref.jsonl   # bras témoin d'un kill-switch
 //
 // ⚠️ La graine change aussi les entrées ALÉATOIRES de selfValidate au chargement : avec la graine 1,
 // le gate non bloquant « GEMV 4 colonnes » tombe à chaque chargement (q4 m=1 k=2560 n=33) — la
@@ -67,7 +68,10 @@ page.on('console', (m) => { if (m.type() === 'error' && !/404|Failed to load res
 
 async function open(query) {
   errors = [];
-  await page.goto(`http://localhost:${PORT}/chat?${query}&v=${Date.now()}`, { waitUntil: 'domcontentloaded' });
+  // REPLAY_QUERY=embedcpu=0 : drapeaux ajoutés à chaque URL — le bras témoin d'un kill-switch sur le
+  // MÊME build (référence = ancien chemin, nouveau = défaut), sans reconstruire HEAD.
+  const extra = process.env.REPLAY_QUERY ? `&${process.env.REPLAY_QUERY}` : '';
+  await page.goto(`http://localhost:${PORT}/chat?${query}${extra}&v=${Date.now()}`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => { const ta = document.querySelector('textarea'); return ta && !ta.disabled && document.querySelector('.message.assistant') && window.__tokTest; }, null, { timeout: 300_000, polling: 1000 });
   await page.waitForTimeout(1500);
 }
