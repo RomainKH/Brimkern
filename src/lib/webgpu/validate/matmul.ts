@@ -2,8 +2,8 @@
 // Sections appelées DANS L'ORDRE par ../selfValidate.ts ; `false` = échec bloquant déjà consigné par
 // kit.fail (le corps de chaque section est celui de l'ancienne fonction unique, déplacé tel quel).
 
-import { quantizeQ4, dequantizeQ4 } from '../../brik/q4web';
-import { quantizeQ8, dequantizeQ8 } from '../../brik/q8web';
+import { quantizeQ4, dequantizeQ4, type Q4Tensor } from '../../brik/q4web';
+import { quantizeQ8, dequantizeQ8, type Q8Tensor } from '../../brik/q8web';
 import { quantizeQ3, dequantizeQ3 } from '../../brik/q3web';
 import { f32ToF16 } from '../cpuRef';
 import { dequantQ4KCpu } from '../cpuRef';
@@ -120,14 +120,16 @@ export async function checkMatmul(eng: WebGpuEngine, kit: Kit): Promise<boolean>
 		nibBuf.destroy?.(); scBuf.destroy?.(); mnBuf.destroy?.();
 		if (!close(got, ref)) return fail('matmulQ4');
 
-		// GPU-side q4 quantize (quantize_q4): quantize W on the GPU, matmul, compare to the same
-		// CPU dequant. Tolerance allows the rare ±1 nibble from GPU vs CPU rounding ties.
+		// GPU-side q4 quantize (quantize_q4): quantize W on the GPU, then (1) its codes must be the CPU
+		// codec's to ±1 (cf. sameQuant), (2) the matmul must equal a · dequant(GPU codes)ᵀ exactly.
 		const wf32 = eng.uploadGpu(W);
 		const qg = eng.f32ToQ4Gpu(wf32, n * k);
 		const gotG = await eng.matmulQ4(a, qg.nib, qg.sc, qg.mn, m, k, n);
+		const gq = await readQ4(eng, qg, n * k);
 		wf32.destroy?.(); qg.nib.destroy?.(); qg.sc.destroy?.(); qg.mn.destroy?.();
-		const okG = gotG.length === ref.length && gotG.every((v, i) => Math.abs(v - ref[i]) <= 0.06 * (1 + Math.abs(ref[i])) + 0.02);
-		if (!okG) return fail('quantize_q4');
+		const WdG = dequantizeQ4(gq), refG = new Float32Array(m * n);
+		for (let c = 0; c < n; c++) { let s = 0; for (let i = 0; i < k; i++) s += a[i] * WdG[c * k + i]; refG[c] = s; }
+		if (!sameQuant(q4Codes(gq), q4Codes(q), [gq.scales, gq.mins], [q.scales, q.mins]) || !close(gotG, refG)) return fail('quantize_q4');
 	}
 
 	// Fused q3web int3 matmul: quantize a random weight to q3, run matmul_t_q3, and check it equals
@@ -201,13 +203,19 @@ export async function checkMatmul(eng: WebGpuEngine, kit: Kit): Promise<boolean>
 		codesBuf.destroy?.(); scBuf.destroy?.();
 		if (!close(got, ref)) return fail('matmulQ8');
 
-		// GPU-side q8 quantize (quantize_q8): quantize W on the GPU, then matmul, and check it
-		// matches a · dequant(CPU-quantize(W))ᵀ. Gates the no-CPU-loop quantization path.
+		// GPU-side q8 quantize (quantize_q8): quantize W on the GPU, then (1) its codes must be the CPU
+		// codec's to ±1 (cf. sameQuant), (2) the matmul must equal a · dequant(GPU codes)ᵀ exactly.
+		// Gates the no-CPU-loop quantization path. Comparer le matmul à dequant(CPU) faisait tomber
+		// ce gate BLOQUANT au hasard du tirage (modèle refusé au chargement) : un seul code voisin
+		// coûte ~0,008 × une activation, la tolérance est de 1e-3 (graine 1, ROADMAP § 34.5).
 		const wf32 = eng.uploadGpu(W);
 		const qg = eng.f32ToQ8Gpu(wf32, n * k);
 		const gotG = await eng.matmulQ8(a, qg.codes, qg.sc, m, k, n);
+		const gq = await readQ8(eng, qg, n * k);
 		wf32.destroy?.(); qg.codes.destroy?.(); qg.sc.destroy?.();
-		if (!close(gotG, ref)) return fail('quantize_q8');
+		const WdG = dequantizeQ8(gq), refG = new Float32Array(m * n);
+		for (let c = 0; c < n; c++) { let s = 0; for (let i = 0; i < k; i++) s += a[i] * WdG[c * k + i]; refG[c] = s; }
+		if (!sameQuant(gq.codes, q.codes, [gq.scales], [q.scales]) || !close(gotG, refG)) return fail('quantize_q8');
 	}
 
 	// Prefill q8 matmul (matmul_t_q8_tiled): 4 token rows per invocation. m=5 (a full 4-row tile +
@@ -348,7 +356,11 @@ export async function checkGemvMulti(eng: WebGpuEngine, kit: Kit): Promise<boole
 					const f = eng.uploadGpu(wf);
 					w = eng.f32ToQ4Gpu(f, n * k);
 					f.destroy?.();
-					wf = dequantizeQ4(quantizeQ4(wf));
+					// Référence sur les poids que le GPU a RÉELLEMENT quantifiés (relus), pas sur ceux du
+					// codec CPU : sur une quasi-égalité les deux choisissent deux codes voisins, et un seul
+					// écart vaut un pas int4 (~0,13) × une activation, au-dessus de la tolérance (~0,04).
+					// Le quantificateur GPU a son propre gate (quantize_q4) ; celui-ci juge le GEMV.
+					wf = dequantizeQ4(await readQ4(eng, w, n * k));
 				} else if (kind === 'q8') {
 					wf = rand(n * k);
 					const f = eng.uploadGpu(wf);
@@ -386,6 +398,43 @@ export async function checkGemvMulti(eng: WebGpuEngine, kit: Kit): Promise<boole
 		else console.log('[selfValidate] GEMV 4 colonnes OK (int8, q4, Q4_K natif, m = 1 à 8)');
 	}
 	return true;
+}
+
+// Ce que quantize_q4 / quantize_q8 ont RÉELLEMENT écrit, relu dans la forme du codec CPU (mêmes
+// dispositions : quartets bas = indices pairs, codes int8 dans l'ordre, une f16 par groupe de 32).
+async function readQ4(eng: WebGpuEngine, q: { nib: GPUAny; sc: GPUAny; mn: GPUAny }, nElems: number): Promise<Q4Tensor> {
+	const groups = nElems / 32, sz = Math.ceil(groups / 2) * 4;
+	const [nib, sc, mn] = await Promise.all([readBytes(eng, q.nib, nElems / 2), readBytes(eng, q.sc, sz), readBytes(eng, q.mn, sz)]);
+	return { nibbles: new Uint8Array(nib), scales: new Uint16Array(sc, 0, groups), mins: new Uint16Array(mn, 0, groups), nElems };
+}
+async function readQ8(eng: WebGpuEngine, q: { codes: GPUAny; sc: GPUAny }, nElems: number): Promise<Q8Tensor> {
+	const groups = nElems / 32;
+	const [codes, sc] = await Promise.all([readBytes(eng, q.codes, nElems), readBytes(eng, q.sc, Math.ceil(groups / 2) * 4)]);
+	return { codes: new Int8Array(codes), scales: new Uint16Array(sc, 0, groups), nElems };
+}
+const q4Codes = (q: Q4Tensor): Uint8Array => Uint8Array.from({ length: q.nElems }, (_, i) => (i & 1) ? q.nibbles[i >> 1] >> 4 : q.nibbles[i >> 1] & 0xf);
+
+// Quantificateur GPU contre codec CPU : le GPU multiplie par 1/s en f32 et arrondit les demis au
+// pair (round WGSL), le CPU divise en f64 et arrondit les demis vers le haut (Math.round). Sur une
+// quasi-égalité ils prennent deux codes VOISINS, tous deux justes ; l'échelle f16 peut aussi tomber
+// à 1 ulp (arrondi de pack2x16float). Au-delà de ±1, le quantificateur est faux.
+function sameQuant(gpu: ArrayLike<number>, cpu: ArrayLike<number>, gpuF16: Uint16Array[], cpuF16: Uint16Array[]): boolean {
+	if (gpu.length !== cpu.length) return false;
+	for (let i = 0; i < gpu.length; i++) if (Math.abs(gpu[i] - cpu[i]) > 1) return false;
+	return gpuF16.every((g, j) => g.length === cpuF16[j].length && g.every((b, i) => Math.abs(b - cpuF16[j][i]) <= 1));
+}
+
+// Copie d'un buffer GPU (STORAGE_USAGE porte COPY_SRC) relue côté CPU.
+async function readBytes(eng: WebGpuEngine, buf: GPUAny, size: number): Promise<ArrayBuffer> {
+	const G = globalThis as any;
+	const r = eng.device.createBuffer({ size, usage: G.GPUBufferUsage.COPY_DST | G.GPUBufferUsage.MAP_READ });
+	const enc = eng.device.createCommandEncoder();
+	enc.copyBufferToBuffer(buf, 0, r, 0, size);
+	eng.device.queue.submit([enc.finish()]);
+	await r.mapAsync(G.GPUMapMode.READ);
+	const out = r.getMappedRange().slice(0);
+	r.unmap(); r.destroy();
+	return out;
 }
 
 // Libère un handle de poids GPU quelle que soit sa forme (buffer, {codes,sc}, {nib,sc,mn}, {kq,buf}).
