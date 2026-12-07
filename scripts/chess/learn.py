@@ -253,6 +253,46 @@ def lichess_games(user, since_ms, out_dir):
     return fens, played, len(rows), last
 
 
+def pgn_dir_games(user, since_ms, pgn_dir, max_games):
+    """Même rendu que lichess_games, depuis les PGN que lichess-bot écrit sur la VM (rapatriés par
+    server/pull-games-gcp.sh) : l'export public par compte répond 404 depuis début décembre 2026.
+    Parties TERMINÉES, standard, commencées après since_ms (UTCDate/UTCTime), les plus anciennes
+    d'abord et au plus max_games : un arriéré (dix jours de boucle arrêtée, ~800 parties) se vide sur
+    plusieurs générations au lieu de noyer un seul tampon et une seule annotation."""
+    import calendar
+    rows = []
+    for name in os.listdir(pgn_dir):
+        if not name.endswith(".pgn"):
+            continue
+        with open(os.path.join(pgn_dir, name), encoding="utf-8", errors="replace") as f:
+            g = chess.pgn.read_game(f)
+        if g is None:
+            continue
+        h = g.headers
+        if h.get("Result", "*") == "*" or h.get("Variant", "Standard") != "Standard" or "FEN" in h:
+            continue
+        try:
+            start = calendar.timegm(time.strptime(f'{h["UTCDate"]} {h["UTCTime"]}', "%Y.%m.%d %H:%M:%S")) * 1000
+        except (KeyError, ValueError):
+            continue
+        if start > since_ms:
+            rows.append((start, g))
+    rows.sort(key=lambda r: r[0])
+    rows = rows[:max_games]
+    fens, played, last = [], {}, since_ms
+    for start, g in rows:
+        last = max(last, start)
+        me = chess.WHITE if g.headers.get("White", "").lower() == user.lower() else chess.BLACK
+        b = g.board()
+        for mv in g.mainline_moves():
+            fen = b.fen()
+            fens.append(fen)
+            if b.turn == me:
+                played[fen] = mv
+            b.push(mv)
+    return fens, played, len(rows), last
+
+
 def frozen_loss(ckpt, path, n=20000):
     """Jeu FIGÉ (positions de ses propres parties, jamais vues à l'entraînement) : perte moyenne de
     probabilité de gain du coup que le réseau SEUL choisit, d'après les candidats notés par Stockfish.
@@ -374,6 +414,9 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--resume", action="store_true", help="barreaux et alternance repris de history.jsonl (relances sans réglage à la main)")
     ap.add_argument("--lichess", help="compte BOT Lichess dont les parties terminées entrent dans la boucle à chaque génération")
+    ap.add_argument("--lichess-pgn", help="dossier de PGN du robot (lichess-bot) lu À LA PLACE de l'export public, mort depuis début décembre 2026")
+    ap.add_argument("--lichess-pull", help="commande lancée avant de lire --lichess-pgn (rapatrie les nouvelles parties de la VM) ; un échec n'arrête rien")
+    ap.add_argument("--lichess-max-games", type=int, default=30, help="parties Lichess versées au plus par génération (--lichess-pgn), les plus anciennes d'abord")
     ap.add_argument("--think", type=int, default=1, help="moments critiques : recherche refaite avec think × nodes (cf. play.model_move)")
     ap.add_argument("--think-q", type=float, default=0.2)
     ap.add_argument("--think-share", type=float, default=0.5)
@@ -478,7 +521,13 @@ def main():
         if a.lichess:
             try:
                 since = int(open(since_path).read()) if os.path.exists(since_path) else 0
-                lf, lp, n_li, since = lichess_games(a.lichess, since, os.path.join(a.work, "lichess"))
+                if a.lichess_pgn:
+                    if a.lichess_pull:
+                        r = subprocess.run(a.lichess_pull, shell=True, capture_output=True, text=True, timeout=300)
+                        print(f"[gen {gen}] rapatriement : {(r.stdout.strip() or r.stderr.strip())[-200:]}", flush=True)
+                    lf, lp, n_li, since = pgn_dir_games(a.lichess, since, a.lichess_pgn, a.lichess_max_games)
+                else:
+                    lf, lp, n_li, since = lichess_games(a.lichess, since, os.path.join(a.work, "lichess"))
                 fens += lf
                 for fen, mv in lp.items():
                     played.setdefault(fen, mv)
