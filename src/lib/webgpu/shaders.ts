@@ -2220,6 +2220,218 @@ export const SHADERS = {
 			if (tid == 0u && col < d.n) { c[col] = part[0]; }
 		}`,
 
+	// GEMM sur des poids PQ2_0 NATIFS (prefill, m ≥ 2) : la tuile 32×64 de matmul_t_q8_shared, seul
+	// le chargement des poids change. Les 4 poids contigus d'un thread (indice multiple de 4) tiennent
+	// dans UN octet de codes et partagent le d f16 du bloc : 2 lectures u32 au plus. Sans lui, chaque
+	// appel déquantifiait la matrice entière en f32 puis la requantifiait en int8 (~15 s fixes par
+	// appel sur le Bonsai 27B). w = (q − 1)·d, exact en f32 (l'int8 arrondissait d en f16 par groupe).
+	matmul_t_pq2_shared: `
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<f32>;
+		@group(0) @binding(2) var<storage, read> q: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+		var<workgroup> As: array<f32, 512>;   // [16 k][32 lignes]
+		var<workgroup> Ws: array<f32, 1024>;  // [16 k][64 colonnes]
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let mm = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(mm) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(mm) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+			let m = d.m; let k = d.k; let n = d.n;
+			let row0 = wid.y * 32u;
+			let col0 = wid.x * 64u;
+			let aRow = tid >> 3u; let aK = (tid & 7u) * 2u;
+			let aGRow = row0 + aRow;
+			let wCol = tid >> 2u; let wK = (tid & 3u) * 4u;
+			let wGCol = col0 + wCol;
+			let rowBase = wGCol * (k / 128u) * 34u;
+			let tr = (tid >> 4u) * 2u; let tc = (tid & 15u) * 4u;
+			var acc0 = 0.0; var acc1 = 0.0; var acc2 = 0.0; var acc3 = 0.0;
+			var acc4 = 0.0; var acc5 = 0.0; var acc6 = 0.0; var acc7 = 0.0;
+			let nTiles = k / 16u;
+			for (var t = 0u; t < nTiles; t = t + 1u) {
+				let kk = t * 16u;
+				let aOk = aGRow < m;
+				As[aK * 32u + aRow] = select(0.0, a[aGRow * k + kk + aK], aOk);
+				As[(aK + 1u) * 32u + aRow] = select(0.0, a[aGRow * k + kk + aK + 1u], aOk);
+				var v0 = 0.0; var v1 = 0.0; var v2 = 0.0; var v3 = 0.0;
+				if (wGCol < n) {
+					let e = kk + wK;
+					let base = rowBase + (e >> 7u) * 34u;
+					let dw = q[base >> 2u];
+					let s = f16d(select(dw & 0xFFFFu, dw >> 16u, (base & 2u) != 0u));
+					let p = base + 2u + ((e & 127u) >> 2u);
+					let x = (q[p >> 2u] >> ((p & 3u) * 8u)) & 0xFFu;
+					v0 = (f32(x & 3u) - 1.0) * s;
+					v1 = (f32((x >> 2u) & 3u) - 1.0) * s;
+					v2 = (f32((x >> 4u) & 3u) - 1.0) * s;
+					v3 = (f32((x >> 6u) & 3u) - 1.0) * s;
+				}
+				Ws[wK * 64u + wCol] = v0;
+				Ws[(wK + 1u) * 64u + wCol] = v1;
+				Ws[(wK + 2u) * 64u + wCol] = v2;
+				Ws[(wK + 3u) * 64u + wCol] = v3;
+				workgroupBarrier();
+				for (var i = 0u; i < 16u; i = i + 1u) {
+					let ab = i * 32u + tr; let wb = i * 64u + tc;
+					let av0 = As[ab]; let av1 = As[ab + 1u];
+					let wv0 = Ws[wb]; let wv1 = Ws[wb + 1u]; let wv2 = Ws[wb + 2u]; let wv3 = Ws[wb + 3u];
+					acc0 = acc0 + av0 * wv0; acc1 = acc1 + av0 * wv1; acc2 = acc2 + av0 * wv2; acc3 = acc3 + av0 * wv3;
+					acc4 = acc4 + av1 * wv0; acc5 = acc5 + av1 * wv1; acc6 = acc6 + av1 * wv2; acc7 = acc7 + av1 * wv3;
+				}
+				workgroupBarrier();
+			}
+			let gr0 = row0 + tr; let gr1 = gr0 + 1u; let gc = col0 + tc;
+			if (gr0 < m) {
+				if (gc < n) { c[gr0 * n + gc] = acc0; }
+				if (gc + 1u < n) { c[gr0 * n + gc + 1u] = acc1; }
+				if (gc + 2u < n) { c[gr0 * n + gc + 2u] = acc2; }
+				if (gc + 3u < n) { c[gr0 * n + gc + 3u] = acc3; }
+			}
+			if (gr1 < m) {
+				if (gc < n) { c[gr1 * n + gc] = acc4; }
+				if (gc + 1u < n) { c[gr1 * n + gc + 1u] = acc5; }
+				if (gc + 2u < n) { c[gr1 * n + gc + 2u] = acc6; }
+				if (gc + 3u < n) { c[gr1 * n + gc + 3u] = acc7; }
+			}
+		}`,
+
+	// GEMM PQ2_0 v2 (prefill, m ≥ 64) : matmul_t_q8_shared2 À L'IDENTIQUE (tuile 64×128, produit
+	// extérieur vec4, transposition en registres — mêmes leçons Metal), seul le chargement des poids
+	// change : pq2x4 lit un octet de codes et le d du bloc. Au prefill du site (tranches de 128), la
+	// tuile 32×64 de matmul_t_pq2_shared ne gagnait que ×1,13 sur l'ancien chemin, qui finissait dans
+	// ce GEMM v2 int8. Gate pq2Gemm2Ok, kill-switch ?pq2gemm2=0 → repli sur la tuile 32×64.
+	matmul_t_pq2_shared2: `
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<f32>;
+		@group(0) @binding(2) var<storage, read> q: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+		var<workgroup> Asv: array<vec4<f32>, 256>;  // [16 k][16 groupes de 4 lignes]
+		var<workgroup> Wsv: array<vec4<f32>, 512>;  // [16 k][32 groupes de 4 colonnes]
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let mm = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(mm) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(mm) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		// 4 poids contigus (kp multiple de 4) de la ligne col : UN octet de codes + le d du bloc.
+		fn pq2x4(col: u32, kp: u32) -> vec4<f32> {
+			let base = col * (d.k / 128u) * 34u + (kp >> 7u) * 34u;
+			let dw = q[base >> 2u];
+			let s = f16d(select(dw & 0xFFFFu, dw >> 16u, (base & 2u) != 0u));
+			let p = base + 2u + ((kp & 127u) >> 2u);
+			let x = (q[p >> 2u] >> ((p & 3u) * 8u)) & 0xFFu;
+			return (vec4<f32>(f32(x & 3u), f32((x >> 2u) & 3u), f32((x >> 4u) & 3u), f32((x >> 6u) & 3u)) - vec4<f32>(1.0)) * s;
+		}
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+			let m = d.m; let k = d.k; let n = d.n;
+			let row0 = wid.y * 64u;
+			let col0 = wid.x * 128u;
+			// Threads 0-127 : W par micro-tuile 4 colonnes × 4 k. Threads 128-255 : A, 2 vec4 chacun.
+			let wCG = (tid >> 2u) & 31u; let wKq = tid & 3u;
+			let tA = tid - 128u;
+			let tr = (tid >> 4u) * 4u; let tc = (tid & 15u) * 8u; // calcul : bloc 4 lignes × 8 colonnes
+			var r00 = vec4<f32>(0.0); var r01 = vec4<f32>(0.0);
+			var r10 = vec4<f32>(0.0); var r11 = vec4<f32>(0.0);
+			var r20 = vec4<f32>(0.0); var r21 = vec4<f32>(0.0);
+			var r30 = vec4<f32>(0.0); var r31 = vec4<f32>(0.0);
+			let nTiles = (k + 15u) / 16u;
+			for (var t = 0u; t < nTiles; t = t + 1u) {
+				let kk = t * 16u;
+				if (tid < 128u) {
+					let kp = kk + wKq * 4u;
+					let cBase = col0 + wCG * 4u;
+					var v0 = vec4<f32>(0.0); var v1 = vec4<f32>(0.0); var v2 = vec4<f32>(0.0); var v3 = vec4<f32>(0.0);
+					if (kp < k) {
+						if (cBase < n) { v0 = pq2x4(cBase, kp); }
+						if (cBase + 1u < n) { v1 = pq2x4(cBase + 1u, kp); }
+						if (cBase + 2u < n) { v2 = pq2x4(cBase + 2u, kp); }
+						if (cBase + 3u < n) { v3 = pq2x4(cBase + 3u, kp); }
+					}
+					// Transposition 4×4 en registres : composantes STATIQUES uniquement (cf. leçon Metal).
+					let wb = (wKq * 4u) * 32u + wCG;
+					Wsv[wb] = vec4<f32>(v0.x, v1.x, v2.x, v3.x);
+					Wsv[wb + 32u] = vec4<f32>(v0.y, v1.y, v2.y, v3.y);
+					Wsv[wb + 64u] = vec4<f32>(v0.z, v1.z, v2.z, v3.z);
+					Wsv[wb + 96u] = vec4<f32>(v0.w, v1.w, v2.w, v3.w);
+				} else {
+					for (var p = 0u; p < 2u; p = p + 1u) {
+						let slot = tA * 2u + p;
+						let aK = slot >> 4u; let aRG = slot & 15u;
+						let kp = kk + aK;
+						let ar = row0 + aRG * 4u;
+						var av = vec4<f32>(0.0);
+						if (kp < k) {
+							if (ar < m) { av.x = a[ar * k + kp]; }
+							if (ar + 1u < m) { av.y = a[(ar + 1u) * k + kp]; }
+							if (ar + 2u < m) { av.z = a[(ar + 2u) * k + kp]; }
+							if (ar + 3u < m) { av.w = a[(ar + 3u) * k + kp]; }
+						}
+						Asv[aK * 16u + aRG] = av;
+					}
+				}
+				workgroupBarrier();
+				for (var i = 0u; i < 16u; i = i + 1u) {
+					let avc = Asv[i * 16u + (tr >> 2u)];
+					let wb2 = i * 32u + (tc >> 2u);
+					let wv0 = Wsv[wb2]; let wv1 = Wsv[wb2 + 1u];
+					r00 = fma(vec4<f32>(avc.x), wv0, r00); r01 = fma(vec4<f32>(avc.x), wv1, r01);
+					r10 = fma(vec4<f32>(avc.y), wv0, r10); r11 = fma(vec4<f32>(avc.y), wv1, r11);
+					r20 = fma(vec4<f32>(avc.z), wv0, r20); r21 = fma(vec4<f32>(avc.z), wv1, r21);
+					r30 = fma(vec4<f32>(avc.w), wv0, r30); r31 = fma(vec4<f32>(avc.w), wv1, r31);
+				}
+				workgroupBarrier();
+			}
+			let gr = row0 + tr;
+			let gc = col0 + tc;
+			if (gr < m) {
+				if (gc < n) { c[gr * n + gc] = r00.x; }
+				if (gc + 1u < n) { c[gr * n + gc + 1u] = r00.y; }
+				if (gc + 2u < n) { c[gr * n + gc + 2u] = r00.z; }
+				if (gc + 3u < n) { c[gr * n + gc + 3u] = r00.w; }
+				if (gc + 4u < n) { c[gr * n + gc + 4u] = r01.x; }
+				if (gc + 5u < n) { c[gr * n + gc + 5u] = r01.y; }
+				if (gc + 6u < n) { c[gr * n + gc + 6u] = r01.z; }
+				if (gc + 7u < n) { c[gr * n + gc + 7u] = r01.w; }
+			}
+			if (gr + 1u < m) {
+				if (gc < n) { c[(gr + 1u) * n + gc] = r10.x; }
+				if (gc + 1u < n) { c[(gr + 1u) * n + gc + 1u] = r10.y; }
+				if (gc + 2u < n) { c[(gr + 1u) * n + gc + 2u] = r10.z; }
+				if (gc + 3u < n) { c[(gr + 1u) * n + gc + 3u] = r10.w; }
+				if (gc + 4u < n) { c[(gr + 1u) * n + gc + 4u] = r11.x; }
+				if (gc + 5u < n) { c[(gr + 1u) * n + gc + 5u] = r11.y; }
+				if (gc + 6u < n) { c[(gr + 1u) * n + gc + 6u] = r11.z; }
+				if (gc + 7u < n) { c[(gr + 1u) * n + gc + 7u] = r11.w; }
+			}
+			if (gr + 2u < m) {
+				if (gc < n) { c[(gr + 2u) * n + gc] = r20.x; }
+				if (gc + 1u < n) { c[(gr + 2u) * n + gc + 1u] = r20.y; }
+				if (gc + 2u < n) { c[(gr + 2u) * n + gc + 2u] = r20.z; }
+				if (gc + 3u < n) { c[(gr + 2u) * n + gc + 3u] = r20.w; }
+				if (gc + 4u < n) { c[(gr + 2u) * n + gc + 4u] = r21.x; }
+				if (gc + 5u < n) { c[(gr + 2u) * n + gc + 5u] = r21.y; }
+				if (gc + 6u < n) { c[(gr + 2u) * n + gc + 6u] = r21.z; }
+				if (gc + 7u < n) { c[(gr + 2u) * n + gc + 7u] = r21.w; }
+			}
+			if (gr + 3u < m) {
+				if (gc < n) { c[(gr + 3u) * n + gc] = r30.x; }
+				if (gc + 1u < n) { c[(gr + 3u) * n + gc + 1u] = r30.y; }
+				if (gc + 2u < n) { c[(gr + 3u) * n + gc + 2u] = r30.z; }
+				if (gc + 3u < n) { c[(gr + 3u) * n + gc + 3u] = r30.w; }
+				if (gc + 4u < n) { c[(gr + 3u) * n + gc + 4u] = r31.x; }
+				if (gc + 5u < n) { c[(gr + 3u) * n + gc + 5u] = r31.y; }
+				if (gc + 6u < n) { c[(gr + 3u) * n + gc + 6u] = r31.z; }
+				if (gc + 7u < n) { c[(gr + 3u) * n + gc + 7u] = r31.w; }
+			}
+		}`,
+
 	// GEMV sur des poids Q6_K NATIFS (210 o / 256 poids : ql[128], qh[64], scales int8[16], d f16).
 	// 210 n'étant pas multiple de 4, tout se lit par octet dans le tableau u32. Unité de travail d'une
 	// lane : (bloc, moitié, quart de 16 positions l) → 64 poids aux sous-blocs l, l+32, l+64, l+96, dont

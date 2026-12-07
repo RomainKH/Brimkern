@@ -217,6 +217,13 @@ export class WebGpuEngine {
 	// contrôlée sur SES poids au chargement (checkPq2Matrix — n = vocab, au-delà de ce que le gate
 	// pq2NativeOk couvre). Kill-switch ?pq2head=0 → tête int8 (bras témoin).
 	pq2HeadOk = true;
+	// GEMM PQ2_0 tuilé (matmul_t_pq2_shared, prefill m ≥ 2) : lit les codes 2 bits dans la tuile au
+	// lieu de déquantifier PUIS requantifier en int8 la matrice entière à chaque appel. Gate posé par
+	// selfValidate contre le CPU, repli = l'ancien chemin int8, kill-switch ?pq2gemm=0 (bras témoin).
+	pq2GemmOk = true;
+	// Sa version v2 (matmul_t_pq2_shared2, tuile 64×128 de matmul_t_q8_shared2) dès m ≥ 64 : gate
+	// propre, kill-switch ?pq2gemm2=0 → la tuile 32×64 ci-dessus.
+	pq2Gemm2Ok = true;
 	// Interpolation d'images RIFE (video/rife.ts) : gate posé par selfValidate (chaque brique contre sa
 	// référence CPU), ou forcé par ?rife=0 → clips sans interpolation (16 frames, comme avant).
 	rifeOk = true;
@@ -436,6 +443,14 @@ export class WebGpuEngine {
 			if (urlFlag('fwht') === '0') {
 				this.fwhtOk = false;
 				console.warn('[webgpu] FWHT COUPÉE par ?fwht=0 : rotation de Hadamard par le kernel naïf');
+			}
+			if (urlFlag('pq2gemm') === '0') {
+				this.pq2GemmOk = false;
+				console.warn('[webgpu] GEMM PQ2_0 tuilé COUPÉ par ?pq2gemm=0 : prefill par requantification int8');
+			}
+			if (urlFlag('pq2gemm2') === '0') {
+				this.pq2Gemm2Ok = false;
+				console.warn('[webgpu] GEMM PQ2_0 v2 COUPÉ par ?pq2gemm2=0 : tuile 32×64 au prefill');
 			}
 			if (urlFlag('pq2head') === '0') {
 				this.pq2HeadOk = false;
@@ -2412,6 +2427,14 @@ export class WebGpuEngine {
 			const out = this.storage(m * n * 4);
 			const dims = this.uniform([m, k, n, g.stride]);
 			this.recordPass(enc, 'matmul_t_q4k_vecm', [dims, a, w.buf, out], g.grid);
+			trash.push(dims, out);
+			return out;
+		}
+		if (w.kq === 'PQ2_0' && this.pq2GemmOk && k % 128 === 0) {
+			const out = this.storage(m * n * 4);
+			const dims = this.uniform([m, k, n]);
+			if (m >= 64 && this.pq2Gemm2Ok) this.recordPass(enc, 'matmul_t_pq2_shared2', [dims, a, w.buf, out], [Math.ceil(n / 128), Math.ceil(m / 64), 1]);
+			else this.recordPass(enc, 'matmul_t_pq2_shared', [dims, a, w.buf, out], [Math.ceil(n / 64), Math.ceil(m / 32), 1]);
 			trash.push(dims, out);
 			return out;
 		}
@@ -5370,7 +5393,38 @@ export class WebGpuEngine {
 			} catch (e) { this.hadamardOk = false; this.fwhtOk = false; console.error('[selfValidate] rotation de Hadamard KO :', e); }
 		}
 
+		// Le cas m = 3 ci-dessous vise l'ANCIEN prefill (déquant + int8) : sans couper le GEMM PQ2_0
+		// tuilé le temps du test, il passerait sur le nouveau chemin sans le dire (règle 2). Le GEMM
+		// tuilé a son propre gate juste après.
+		const pq2GemmWanted = this.pq2GemmOk;
+		const pq2Case = async (m: number, k: number, n: number, tol: number): Promise<string | null> => {
+			const G = globalThis as any;
+			const relK = (x: Float32Array, y: Float32Array) => { let mx = 0; for (const v of y) mx = Math.max(mx, Math.abs(v)); return x.length === y.length && x.every((v, i) => Math.abs(v - y[i]) <= tol * (mx + 1)); };
+			const nb = (n * k) / 128;
+			const blocks = new Uint8Array(nb * 34);
+			for (let i = 0; i < blocks.length; i++) blocks[i] = (Math.random() * 256) | 0;
+			const dv = new DataView(blocks.buffer);
+			for (let j = 0; j < nb; j++) dv.setUint16(j * 34, f32ToF16(0.01 + Math.random() * 0.02), true);
+			const wf = dequantPQ2_0Cpu(blocks, nb);
+			const a = rand(m * k);
+			const ref = new Float32Array(m * n);
+			for (let r = 0; r < m; r++) for (let c = 0; c < n; c++) { let acc = 0; for (let i = 0; i < k; i++) acc += a[r * k + i] * wf[c * k + i]; ref[r * n + c] = acc; }
+			const w = this.uploadKq('PQ2_0', blocks);
+			const ab = this.storage(a.byteLength); this.device.queue.writeBuffer(ab, 0, a);
+			const trash: GPUAny[] = [];
+			const enc = this.device.createCommandEncoder();
+			const out = this.recMM(enc, trash, ab, w, m, k, n, false);
+			const read = this.device.createBuffer({ size: m * n * 4, usage: G.GPUBufferUsage.COPY_DST | G.GPUBufferUsage.MAP_READ });
+			enc.copyBufferToBuffer(out, 0, read, 0, m * n * 4);
+			this.device.queue.submit([enc.finish()]);
+			await read.mapAsync(G.GPUMapMode.READ);
+			const got = new Float32Array(read.getMappedRange().slice(0));
+			read.unmap(); read.destroy(); w.buf.destroy();
+			this.release([...trash, ab]);
+			return relK(got, ref) ? null : `m=${m} k=${k} n=${n}`;
+		};
 		if (this.pq2NativeOk) {
+			this.pq2GemmOk = false;
 			const G = globalThis as any;
 			const relK = (x: Float32Array, y: Float32Array, tol: number) => { let mx = 0; for (const v of y) mx = Math.max(mx, Math.abs(v)); return x.length === y.length && x.every((v, i) => Math.abs(v - y[i]) <= tol * (mx + 1)); };
 			let bad: string | null = null;
@@ -5402,6 +5456,37 @@ export class WebGpuEngine {
 			} catch (e) { bad = String(e); }
 			if (bad) { this.pq2NativeOk = false; console.error(`[selfValidate] poids PQ2_0 natifs KO (${bad}) : requantification int8.`); }
 			else console.log('[selfValidate] poids PQ2_0 natifs OK (GEMV ternaire, prefill via int8)');
+		}
+		// GEMM PQ2_0 tuilé (non bloquant) : formes du Bonsai 27B (k = 5 120 et 17 408) et du 4B
+		// (2 560), m de 2 à 70 (tuiles de 32 lignes pleines, partielles, et une seule ligne utile
+		// sur deux), n non multiple de 64 ; k = 384 → lignes de 102 o qui commencent à 2 modulo 4.
+		this.pq2GemmOk = pq2GemmWanted && this.pq2NativeOk;
+		const pq2Gemm2Wanted = this.pq2Gemm2Ok;
+		this.pq2Gemm2Ok = false; // v1 testé seul : à m = 70, v2 prendrait la forme sans le dire
+		if (this.pq2GemmOk) {
+			let bad: string | null = null;
+			try {
+				for (const [m, k, n] of [[2, 2560, 9], [3, 384, 67], [37, 5120, 70], [70, 17408, 33], [33, 2560, 129]]) {
+					bad = await pq2Case(m, k, n, 1e-3);
+					if (bad) break;
+				}
+			} catch (e) { bad = String(e); }
+			if (bad) { this.pq2GemmOk = false; console.error(`[selfValidate] GEMM PQ2_0 tuilé KO (${bad}) : prefill par requantification int8.`); }
+			else console.log('[selfValidate] GEMM PQ2_0 tuilé OK (prefill sans requantification)');
+		}
+		// v2 : tuiles de 64 lignes pleines (128), partielles (70, 65), colonnes au bord de la tuile de
+		// 128 (n = 129, 33), k du 27B et lignes de 102 o (k = 384).
+		this.pq2Gemm2Ok = pq2Gemm2Wanted && this.pq2GemmOk;
+		if (this.pq2Gemm2Ok) {
+			let bad: string | null = null;
+			try {
+				for (const [m, k, n] of [[64, 2560, 129], [70, 17408, 33], [65, 384, 67], [128, 5120, 130]]) {
+					bad = await pq2Case(m, k, n, 1e-3);
+					if (bad) break;
+				}
+			} catch (e) { bad = String(e); }
+			if (bad) { this.pq2Gemm2Ok = false; console.error(`[selfValidate] GEMM PQ2_0 v2 KO (${bad}) : tuile 32×64 au prefill.`); }
+			else console.log('[selfValidate] GEMM PQ2_0 v2 OK (tuile 64×128)');
 		}
 
 		// GEMV multi-lignes (non bloquant) : int8 et Q4_K natif, m = 2, 3, 5, 8, k = 2 560 et 10 240
