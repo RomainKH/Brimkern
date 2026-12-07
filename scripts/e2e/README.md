@@ -125,6 +125,16 @@ Il rend aussi l'état des **gates non bloquants**. C'est le piège à surveiller
 fait pas échouer le chargement, il **disparaît** au profit d'un repli plus lent. Un gate à `false`
 est donc un échec, même quand la ligne de sortie dit « OK » — le script sort en code 1 dans ce cas.
 
+Hors navigateur, `scripts/selfvalidate-dump.mjs` sort l'état COMPLET de la même validation en
+Dawn natif (retour, chaque gate `…Ok`, chaque verdict) pour un arbre `src/` donné. C'est la preuve
+d'un déplacement de code (sortie identique entre HEAD et l'arbre modifié, paires alternées) et
+l'outil de chasse d'un gate intermittent (le lancer N fois, compter les KO).
+
+```bash
+git archive HEAD src | tar -x -C /tmp/head
+node scripts/selfvalidate-dump.mjs /tmp/head > head.txt && node scripts/selfvalidate-dump.mjs > now.txt
+```
+
 ### `rope-family.mjs` — non-régression des familles à RoPE « NORM »
 
 Charge Llama 3.2, Ministral 3 et SmolLM3, pose une question factuelle, et vérifie la réponse. Un
@@ -147,6 +157,27 @@ chemin : une arch validée côté SDK peut très bien mourir dans le chat (Qwen 
 node scripts/e2e/chat-smoke.mjs --model=unsloth/Qwen3.5-0.8B-GGUF --file=Qwen3.5-0.8B-Q4_K_M.gguf
 node scripts/e2e/chat-smoke.mjs --model=unsloth/gemma-4-E2B-it-GGUF --file=gemma-4-E2B-it-Q3_K_S.gguf
 ```
+
+### `chat-replay.mjs` — la boucle du chat a-t-elle changé de comportement ?
+
+Le juge d'une refonte de `handleSendMessage` / `src/app/chatTurn.ts`. Il rejoue 7 scénarios
+(multi-tours avec réutilisation KV, calculatrice, réflexion off / low avec fermeture forcée,
+`?gputopk=0&kvreuse=0&tokcache=0`, plafond de 512 tokens puis « Continuer », arrêt, file d'attente,
+LFM3 direct et réflexion, recherche Wikipédia) avec `Math.random` **à graine fixe**, réinitialisée
+avant chaque envoi : l'échantillonnage devient déterministe, et deux builds se comparent au
+caractère près (texte, bandeau, coupure). Toujours deux passes sur la référence d'abord — si elles
+ne s'accordent pas entre elles, la comparaison ne prouve rien.
+
+```bash
+node scripts/e2e/chat-replay.mjs /tmp/ref1.jsonl && node scripts/e2e/chat-replay.mjs /tmp/ref2.jsonl   # build HEAD
+node scripts/e2e/chat-replay.mjs /tmp/new.jsonl                                                       # build modifié
+node scripts/e2e/chat-replay.mjs --compare /tmp/ref1.jsonl,/tmp/ref2.jsonl /tmp/new.jsonl
+```
+
+⚠️ La graine fixe vaut aussi pour les entrées aléatoires de `selfValidate` au chargement : avec
+elle, le gate non bloquant « GEMV 4 colonnes » tombe à CHAQUE chargement (q4 m=1 k=2560 n=33) —
+c'est la reproduction déterministe d'un KO intermittent connu (ROADMAP § 34.4), pas un défaut du
+banc. Le scénario D (arrêt minuté) ne se compare qu'en forme.
 
 ### `bench-classify.mjs` — classify()/generate() de la classe pure (résident vs JS)
 
