@@ -5,7 +5,6 @@
 // depuis les .d.ts publiés (packages/sdk/dist/types) : si un paramètre n'y est pas, il n'existe pas.
 // Même coquille que /docs (menu latéral partagé), même mécanisme bilingue.
 
-import Link from 'next/link';
 import { useT, useHref } from '@/lib/i18n';
 import DocsShell, { Code, P, Section } from '../DocsShell';
 import SdkPlayground from './SdkPlayground';

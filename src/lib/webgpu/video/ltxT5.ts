@@ -71,7 +71,7 @@ export class LtxT5Encoder {
 			const k = s.matmulT(a, this.g(`${p}0.SelfAttention.k.weight`), L, D, D);
 			const v = s.matmulT(a, this.g(`${p}0.SelfAttention.v.weight`), L, D, D);
 			const o = s.matmulT(s.attentionBias(q, k, v, bias, L, H, DK), this.g(`${p}0.SelfAttention.o.weight`), L, D, D);
-			let h2 = s.add(h, o, L * D);
+			const h2 = s.add(h, o, L * D);
 			a = s.rmsnorm(h2, this.g(`${p}1.layer_norm.weight`), L, D, EPS);
 			const gate = s.matmulT(a, this.g(`${p}1.DenseReluDense.wi_0.weight`), L, D, FF);
 			const up = s.matmulT(a, this.g(`${p}1.DenseReluDense.wi_1.weight`), L, D, FF);

@@ -68,7 +68,7 @@ export async function loadLtxGenerator(urls: LtxUrls, onProgress?: OnProgress, t
 
 		const tokens = await transformer.sample(randnSeeded(S * 128, seed), sh, ctx, LTX_SIGMAS_DISTILLED, (i, n) => tick(`${tr('Denoising', 'Débruitage')} ${i}/${n}…`));
 		engine.releaseGpu([ctx.buf]);
-		let lat = tokensToLatent(tokens, sh, LTX_LATENTS_MEAN, LTX_LATENTS_STD);
+		const lat = tokensToLatent(tokens, sh, LTX_LATENTS_MEAN, LTX_LATENTS_STD);
 		const noise = randnSeeded(lat.length, seed + 7);
 		for (let i = 0; i < lat.length; i++) lat[i] = (1 - LTX_DECODE_NOISE_SCALE) * lat[i] + LTX_DECODE_NOISE_SCALE * noise[i];
 

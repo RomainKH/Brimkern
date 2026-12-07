@@ -6,7 +6,7 @@
 
 import { useRef, type Dispatch, type SetStateAction, type RefObject, type ClipboardEvent as ReactClipboardEvent } from 'react';
 import {
-  Brain, Sparkles, Square, ArrowUp, Send, X, Copy, AlertTriangle,
+  Brain, Sparkles, Square, ArrowUp, X, Copy, AlertTriangle,
   Image as ImageIcon, Paperclip, Film, Clock, Edit2, Plus
 } from 'lucide-react';
 import { THINK_BUDGETS, type ReflectionLevel } from '@/lib/chatFormat';
@@ -116,7 +116,6 @@ export function Composer({
   const quality: ImageQuality = imageQuality
     ?? (imageSize <= 32 ? 'draft' : imageSize <= 48 ? 'fast' : imageSize >= 120 ? 'fhd' : imageSize >= 96 ? 'hd' : imageSize >= 72 ? 'plus' : 'standard');
   const planOf = (q: ImageQuality) => planImage(ratio, q, { nativeHighRes });
-  const activeDim = planOf(quality);
   const ORDER: ImageQuality[] = ['draft', 'fast', 'standard', 'plus', 'hd', 'fhd'];
   const RES_LABEL: Record<ImageQuality, string> = {
     draft: t('Fast', 'Rapide'),

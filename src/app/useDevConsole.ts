@@ -973,5 +973,5 @@ export function useDevConsole({
       console.log(`[ref] ${man.arch} ${toks.length} token(s), mode ${mode}, rope ${out.ropeConvention} : corrélation ${out.correlation}. ${out.verdict}`);
       return out;
     };
-  }, [activeTokenizer, activeModel, modelArchType, selectedTokenizerId]);
+  }, [activeTokenizer, activeModel, modelArchType, selectedTokenizerId, loadedModelName]);
 }

@@ -149,7 +149,7 @@ export class LtxTransformer {
 		const S = sh.T * sh.H * sh.W;
 		const t = this.ropeTables(sh);
 		const rope = { cs: this.e.uploadGpu(t.cs), sn: this.e.uploadGpu(t.sn) };
-		let x = noise.slice();
+		const x = noise.slice();
 		for (let i = 0; i < sigmas.length; i++) {
 			const v = await this.forward(x, S, text, rope, sigmas[i] * 1000);
 			const dt = (i + 1 < sigmas.length ? sigmas[i + 1] : 0) - sigmas[i];

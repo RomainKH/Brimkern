@@ -10,7 +10,7 @@ import { useState, useEffect, useLayoutEffect, useRef, type ClipboardEvent as Re
 import { createPortal } from 'react-dom';
 import {
   Zap, Trash2, CheckCircle, AlertCircle,
-  Menu, X, Sparkles,
+  Menu, X,
   Info, ShieldCheck, Database, ArrowRight,
   Plus, MessageSquare, ChevronDown, HardDrive, Settings, RefreshCw, Image as ImageIcon
 } from 'lucide-react';
@@ -18,7 +18,7 @@ import { cachedModelUrls, pruneRedundantRanges } from '@/lib/storage';
 import { TOKENIZER_PRESETS, findPresetByUrl, type ArchType } from '@/lib/presets';
 import { cacheUrl } from '@/lib/hfCacheKey';
 import { formatPrompt, declaredStopIds, templateWritesBos, type ReflectionLevel } from '@/lib/chatFormat';
-import { MOBILE_BRIK_URL, QWEN_MOBILE_BRIK_URL, IMAGE_BRIK, VIDEO_BRIK, VIDEO_MOTION, VIDEO_STEPS_DEFAULT, VIDEO_INTERP_DEFAULT, LTX_BRIK, TAESD_DECODER, SD_TURBO_REV, pickAutoPrecision, PREC_LABEL } from '@/lib/modelCatalog';
+import { MOBILE_BRIK_URL, IMAGE_BRIK, VIDEO_BRIK, VIDEO_MOTION, VIDEO_STEPS_DEFAULT, VIDEO_INTERP_DEFAULT, LTX_BRIK, TAESD_DECODER, SD_TURBO_REV, pickAutoPrecision, PREC_LABEL } from '@/lib/modelCatalog';
 import { currentDateLine } from '@/lib/localTools';
 import { listConversations, type Conversation } from '@/lib/chatStore';
 import StoragePanel from './StoragePanel';
@@ -612,6 +612,9 @@ function App() {
     if (urlWantsModel()) return; // un deeplink est en route : ne pas lui passer devant
     autoLoadedRef.current = true;
     handleStreamBrik(MOBILE_BRIK_URL, 'mobile-auto');
+    // handleStreamBrik est recréée à chaque rendu : la mettre en dépendance relancerait l'effet sans
+    // cesse. autoLoadedRef garantit déjà un seul déclenchement par session.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefetchDone, isMobile, modelState, loadedModelName, imageGen, videoGen]);
 
   // Deeplink « ouvrir ce modèle dans Le Kern » — la surface consommée par le menu « Use this model »
