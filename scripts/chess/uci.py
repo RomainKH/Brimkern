@@ -10,7 +10,8 @@ Recherche : la MCTS de play.py, réglée comme la boucle d'apprentissage (style 
 Nœuds par coup : `go nodes N` tel quel ; avec une pendule (`movetime`, `wtime`/`btime`…), vitesse mesurée
 au démarrage puis remesurée à chaque coup × temps alloué (1/30 du temps restant + 3/4 de l'incrément)
 × 0,8, bornée par l'option Nodes.
-La recherche n'est pas interruptible : `stop` est ignoré, le budget de nœuds tient lieu de limite.
+Sous une pendule, la recherche s'arrête aussi à l'échéance du temps alloué (le CPU du robot varie de ×8) ;
+`stop` reste ignoré.
 """
 import argparse
 import os
@@ -24,14 +25,15 @@ from play import Net, model_move  # noqa: E402
 
 
 def nodes_for(args, board, speed, max_nodes):
-    """Budget de nœuds d'un `go` UCI."""
+    """Budget de nœuds d'un `go` UCI, et le temps alloué (None sans pendule) : (nœuds, secondes, restant)."""
     kv = {}
     it = iter(args)
     for k in it:
         if k in ("nodes", "movetime", "wtime", "btime", "winc", "binc", "movestogo", "depth"):
             kv[k] = int(next(it, "0"))
+    left = None
     if "nodes" in kv:
-        return max(1, kv["nodes"])
+        return max(1, kv["nodes"]), None, None
     if "movetime" in kv:
         secs = kv["movetime"] / 1000
     elif "wtime" in kv or "btime" in kv:
@@ -40,8 +42,8 @@ def nodes_for(args, board, speed, max_nodes):
         secs = left / max(kv.get("movestogo", 30), 1) + 0.75 * inc
         secs = min(secs, left * 0.5)
     else:
-        return max_nodes
-    return int(max(1, min(max_nodes, speed * secs * 0.8)))
+        return max_nodes, None, None
+    return int(max(1, min(max_nodes, speed * secs * 0.8))), secs, left
 
 
 def main():
@@ -86,14 +88,25 @@ def main():
             if board.is_game_over():
                 out("bestmove 0000")
                 continue
-            n = nodes_for(tok[1:], board, speed, max_nodes)
+            n, secs, left = nodes_for(tok[1:], board, speed, max_nodes)
             t = time.perf_counter()
-            # Réflexion adaptative (think=4 sur coup incertain, ROADMAP § 31) quand le budget le permet
-            mv = model_move(net, board, n, 0.2, think=4 if n * 4 <= max_nodes else 1)
+            # Sous une pendule, le TEMPS borne la recherche, pas seulement les nœuds : sur la e2-micro du
+            # robot, la vitesse va de 19 à 161 nœuds/s (p10-p90, 7 712 coups) et chute de > 40 % d'un coup
+            # au suivant une fois sur quatre ; un budget de nœuds tiré du coup précédent faisait déborder
+            # 1 coup sur 10, qui mangeait un tiers du temps de la partie (806 parties, ROADMAP § 31).
+            # Reprise des moments critiques (think) : jusqu'à 3 × l'allocation, sans passer 10 % du restant.
+            deadline = think_deadline = None
+            if secs is not None:
+                deadline = t + secs
+                think_deadline = t + max(secs, min(3 * secs, 0.1 * left)) if left is not None else deadline
+            stats = {}
+            mv = model_move(net, board, n, 0.2, think=4 if n * 4 <= max_nodes else 1,
+                            deadline=deadline, think_deadline=think_deadline, stats=stats)
             dt = time.perf_counter() - t
-            out(f"info nodes {n} time {int(dt * 1000)} nps {int(n / max(dt, 1e-6))}")
-            if n >= 64:  # la vitesse réelle (machine chargée, gros arbres) remplace peu à peu celle du démarrage
-                speed = 0.5 * speed + 0.5 * n / max(dt, 1e-6)
+            done = stats.get("nodes", 0)  # 0 : mat trouvé sans recherche — ne gonfle pas la vitesse
+            out(f"info nodes {done} time {int(dt * 1000)} nps {int(done / max(dt, 1e-6))}")
+            if done >= 64:  # la vitesse réelle (machine chargée, gros arbres) remplace peu à peu celle du démarrage
+                speed = 0.5 * speed + 0.5 * done / max(dt, 1e-6)
             out(f"bestmove {mv.uci()}")
         elif cmd == "quit":
             return
