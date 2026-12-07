@@ -385,7 +385,11 @@ export async function parseGguf(file: Blob | File): Promise<Manifest> {
   const rmsEps = getMetaF32('attention.layer_norm_rms_epsilon', 1e-5);
   // Gemma2 stores an explicit head dim (key_length) that differs from d/nHeads; honour it.
   const headDim = getMetaU32('attention.key_length', 0) || (nHeads > 0 ? d / nHeads : 0);
-  const ffn = getMetaU32('feed_forward_length', 0);
+  // Gemma 4 E2B écrit feed_forward_length en TABLEAU (une largeur par couche) : Number([…]) donnait
+  // NaN, et un tampon de taille NaN au premier FFN. On garde la plus large (estimations de taille) ;
+  // le graphe Gemma 4 lit la largeur de chaque couche dans la forme de son ffn_gate.
+  const ffRaw = metadata[`${arch}.feed_forward_length`];
+  const ffn = Array.isArray(ffRaw) ? Math.max(...ffRaw.map(Number)) : getMetaU32('feed_forward_length', 0);
 
   const config: Manifest['config'] = { d, nHeads, nKvHeads, headDim, ffn, blockCount, ropeTheta, rmsEps };
 

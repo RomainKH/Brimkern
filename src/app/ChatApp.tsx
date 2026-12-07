@@ -178,7 +178,9 @@ function App() {
     (isMobile ? t('\nAnswer concisely: 500 characters at most, get to the point. Only go into detail when explicitly asked.', '\nRéponds de façon concise : 500 caractères maximum, va à l\'essentiel. Ne détaille que si on te le demande explicitement.') : '') +
     // Outil « date » : les petits modèles n'ont aucune notion du jour courant. Stable sur la
     // journée → le préfixe KV du system prompt reste réutilisable entre les tours.
-    (localToolsOn ? `\n(Date du jour : ${currentDateLine(locale === 'fr' ? 'fr' : 'en')}.)` : '');
+    // Ligne dans la langue de la page, comme dateSystemLine du SDK : « Date du jour » restait en
+    // français dans le prompt de l'UI anglaise (relevé le 2026-12-07 dans une réflexion de Qwen 3.5).
+    (localToolsOn ? t(`\n(Today's date: ${currentDateLine('en')}.)`, `\n(Date du jour : ${currentDateLine('fr')}.)`) : '');
   const toggleSkill = (id: string) => setActiveSkillIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   
   const [cachedUrls, setCachedUrls] = useState<Set<string>>(new Set()); // model URLs whose bytes are cached locally (→ "dispo" checkmark)
@@ -2648,7 +2650,11 @@ function App() {
         .filter(m => !m.isError && m.id !== 'welcome')
         .map(m => ({ role: m.role, content: m.content }));
       
-      const chatHistory = [...prevHistory, { role: 'user' as const, content: modelText }];
+      // Qwen 3.5 : son gabarit OUVRE la réflexion (« <think>\n »). « Direct » passe par la convention
+      // « /no_think » que formatPrompt traduit en bloc vide — ajouter un 2e bloc derrière, comme pour
+      // Qwen 3, laisserait le premier ouvert et la réflexion s'afficherait en clair.
+      const q35Direct = modelArchType === 'qwen35' && reflectionLevel === 'off';
+      const chatHistory = [...prevHistory, { role: 'user' as const, content: q35Direct ? `${modelText} /no_think` : modelText }];
       let prompt = formatPrompt(chatHistory, modelArchType, systemPrompt);
 
       // Reflection budget (reasoning models only). 'off' prefills an empty <think></think> so the
@@ -2656,9 +2662,9 @@ function App() {
       // close. Non-reasoning archs ignore all of this (thinkBudget stays 0).
       // Le budget de réponse (maxTokens) est STRICTEMENT DÉCOUPLÉ du budget de réflexion :
       // le modèle dispose de l'intégralité de maxTokens pour sa réponse une fois <think> fermé.
-      const isReasoning = modelArchType === 'deepseek' || modelArchType === 'qwen3'; // Qwen3 : <think> natif, même budget
+      const isReasoning = modelArchType === 'deepseek' || modelArchType === 'qwen3' || modelArchType === 'qwen35'; // <think> natif, même budget
       const thinkBudget = isReasoning ? THINK_BUDGETS[reflectionLevel] : 0;
-      if (isReasoning && reflectionLevel === 'off') prompt += '<think>\n\n</think>\n\n';
+      if (isReasoning && reflectionLevel === 'off' && modelArchType !== 'qwen35') prompt += '<think>\n\n</think>\n\n';
       // Token ids that close the thinking phase (no BOS/specials), tokenized lazily on first use.
       let closeThinkIds: number[] | null = null;
       const getCloseThinkIds = async (): Promise<number[]> => {
@@ -2726,7 +2732,11 @@ function App() {
         const nMax = Math.min(prevSess.fed.length, promptTokens.length - 1);
         let L = 0;
         while (L < nMax && prevSess.fed[L] === promptTokens[L]) L++;
-        if (L > 0) { sessionId = prevSess.sessionId; fed = prevSess.fed.slice(0, L); pastLen = L; }
+        // État récurrent (couches DeltaNet de Qwen 3.5) : il a déjà absorbé TOUT `fed` et ne se
+        // rembobine pas. Reprendre à L < fed.length le laisserait contenir des tokens retirés du
+        // prompt — réponses fausses sans erreur. Seule une continuation exacte est réutilisable.
+        const rewindable = !(activeModel as { recurrentState?: boolean }).recurrentState;
+        if (L > 0 && (rewindable || L === prevSess.fed.length)) { sessionId = prevSess.sessionId; fed = prevSess.fed.slice(0, L); pastLen = L; }
       }
       kvSessRef.current = { model: activeModel, sessionId, fed };
       const newPromptTokens = promptTokens.slice(pastLen);
@@ -2830,7 +2840,9 @@ function App() {
       // corps est int4) et « int4 » injuste (la qualité mesurée ≈ int8) → étiquette dédiée. Un tier
       // choisi explicitement redevient uniforme et garde l'étiquette classique (source mixte).
       const mixedNative = activeModel.isMixedNative;
-      const precLabel = mixedNative && weightPrec === native
+      // Modèle à précision fixée par le fichier (Gemma 4, Qwen 3.5) : il dit lui-même ce qui tourne.
+      const fixedLabel = (activeModel as { precisionLabel?: string }).precisionLabel;
+      const precLabel = fixedLabel ? fixedLabel : mixedNative && weightPrec === native
         ? t('mixed int8+int4', 'mixte int8+int4')
         : `${PREC_LABEL[weightPrec] ?? weightPrec}${capped ? ` (source ${mixedNative ? t('mixed', 'mixte') : PREC_LABEL[native]})` : ''}`;
       const runInfo = `${precLabel}${kvQuantOn ? ' · KV int8' : ''} · ${gpuTopkOn ? 'top-k GPU' : 'top-k CPU'} · ${t('prefix', 'préfixe')} ${pastLen}/${promptTokens.length}${webNote}`;
@@ -3578,6 +3590,12 @@ function App() {
                     {t('Precision is auto-picked from your GPU. Override it, the KV cache, or benchmark throughput here.', 'La précision est choisie automatiquement selon ton GPU. Force ici un autre choix, le cache KV, ou mesure le débit.')}
                   </div>
 
+                  {(activeModel as { fixedPrecision?: boolean } | null)?.fixedPrecision ? (
+                    <div style={{ fontSize: '10.5px', color: 'var(--text-muted)', lineHeight: 1.4 }}>
+                      {t('This model keeps each matrix in its on-disk format, with a full-precision attention cache: ', 'Ce modèle garde chaque matrice au format du fichier, avec un cache attention pleine précision : ')}
+                      <strong style={{ color: 'var(--accent)' }}>{(activeModel as { precisionLabel?: string }).precisionLabel}</strong>
+                    </div>
+                  ) : (<>
                   {/* Force weight precision (VRAM) */}
                   <div>
                     <div style={{ fontSize: '10.5px', color: 'var(--text-muted)', marginBottom: 4 }}>{t('Weight precision (VRAM)', 'Précision des poids (VRAM)')}</div>
@@ -3632,6 +3650,7 @@ function App() {
                       ))}
                     </div>
                   </div>
+                  </>)}
 
                   {/* Longueur max de réponse (tokens) */}
                   <div>
@@ -3652,8 +3671,8 @@ function App() {
                     </div>
                   </div>
 
-                  {/* Decode-throughput benchmark */}
-                  <button
+                  {/* Decode-throughput benchmark — il compare les précisions : sans objet quand le fichier la fixe */}
+                  {!(activeModel as { fixedPrecision?: boolean } | null)?.fixedPrecision && <button
                     className="btn btn-secondary btn-block"
                     onClick={handleBenchmark}
                     disabled={modelState !== 'ready' || benchRunning}
@@ -3661,7 +3680,7 @@ function App() {
                     title={t('Measures decode throughput (f32 / f16 / int4). ⚠️ Compute-heavy: the tab may freeze for a few moments.', "Mesure le débit de décodage (f32 / f16 / int4). ⚠️ Calcul intensif : l'onglet peut se figer quelques instants.")}
                   >
                     {benchRunning ? <BrandMark size={14} busy /> : <Zap size={14} />} {benchRunning ? 'Benchmark…' : t('Benchmark throughput', 'Benchmark débit')}
-                  </button>
+                  </button>}
 
                   {/* Spécifications physiques du modèle */}
                   {modelMetadata && (

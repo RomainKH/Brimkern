@@ -18,7 +18,7 @@
 //   · per_layer_proj_norm × 1/√2 et la ligne PLE × √256/√2 (le « (proj + ple)/√2 » de llama.cpp).
 
 import { CustomWebModel, type TensorSource } from './model';
-import { type WebGpuEngine, dequantQ6KCpu } from './kernels';
+import { type WebGpuEngine, dequantQ6KCpu, dequantQ4KCpu } from './kernels';
 import { type Manifest } from './ggufParser';
 import { LAZY_CHUNK } from './layerSpans';
 import { GraphModel, type Gpu } from './graphModel';
@@ -29,6 +29,7 @@ interface G4Layer {
 	wq: Gpu; wk?: Gpu; wv?: Gpu; wo: Gpu; wgate: Gpu; wup: Gpu; wdown: Gpu;
 	inpGate: Gpu; proj: Gpu; wPle: Gpu;
 	outScale: number;
+	ffn: number; // largeur propre à la couche : elle varie sur le E2B
 }
 
 const PLE_TABLE = 'per_layer_token_embd.weight';
@@ -70,7 +71,8 @@ export class Gemma4Model extends GraphModel<Float32Array> {
 		const proj = await this.mat(`${p}.proj.weight`);
 		const wPle = await this.pleProjection(i);
 		this.dropLayerBytes(i);
-		return { attnNorm, qNorm, kNorm, postAttnNorm, ffnNorm, postFfnNorm, postNorm, wq, wk, wv, wo, wgate, wup, wdown, inpGate, proj, wPle, outScale };
+		const ffn = this.manifest.tensors[`${p}.ffn_gate.weight`].shape[1];
+		return { attnNorm, qNorm, kNorm, postAttnNorm, ffnNorm, postFfnNorm, postNorm, wq, wk, wv, wo, wgate, wup, wdown, inpGate, proj, wPle, outScale, ffn };
 	}
 
 	// Tranche de per_layer_model_proj propre à la couche i (lignes i·256 … i·256+255, contiguës dans
@@ -148,8 +150,12 @@ export class Gemma4Model extends GraphModel<Float32Array> {
 	private async pleRow(tok: number): Promise<Float32Array> {
 		const t = this.manifest.tensors[PLE_TABLE];
 		const width = t.shape[0]; // perLayer × blockCount
-		if (t.type !== 'Q6_K') throw new Error(`Gemma 4 : table PLE en ${t.type} non gérée (Q6_K attendu)`);
-		const rowBytes = (width / 256) * 210;
+		// Q6_K dans les GGUF Q4_K_M et au-dessus ; les petites quantifications d'unsloth (Q3_K_S…) la
+		// rangent en Q4_K — elle faisait échouer le 1er message (constaté le 2026-12-07 dans le chat).
+		const fmt = t.type === 'Q6_K' ? { blockBytes: 210, dequant: dequantQ6KCpu }
+			: t.type === 'Q4_K' ? { blockBytes: 144, dequant: dequantQ4KCpu } : null;
+		if (!fmt) throw new Error(`Gemma 4 : table PLE en ${t.type} non gérée (Q6_K ou Q4_K attendu)`);
+		const rowBytes = (width / 256) * fmt.blockBytes;
 		const start = tok * rowBytes;
 		const c0 = Math.floor(start / LAZY_CHUNK), c1 = Math.floor((start + rowBytes - 1) / LAZY_CHUNK);
 		let row: Uint8Array;
@@ -164,7 +170,7 @@ export class Gemma4Model extends GraphModel<Float32Array> {
 			row.set(a.subarray(start - c0 * LAZY_CHUNK), 0);
 			row.set(b.subarray(0, rowBytes - cut), cut);
 		}
-		const f = dequantQ6KCpu(row, width / 256);
+		const f = fmt.dequant(row, width / 256);
 		const k = Math.sqrt(this.g4.perLayer) * Math.SQRT1_2;
 		for (let j = 0; j < f.length; j++) f[j] *= k;
 		return f;
@@ -197,7 +203,7 @@ export class Gemma4Model extends GraphModel<Float32Array> {
 	protected recordForward(enc: Gpu, trash: Gpu[], embeds: Float32Array, ple: Float32Array, T: number, pastLen: number, taps?: Gpu[], probe?: { layer: number; out: Map<string, { buf: Gpu; cols: number }> }): Gpu {
 		const e = this.engine;
 		const c = this.manifest.config, g = this.g4;
-		const { d, nHeads, nKvHeads, ffn, rmsEps: eps } = c;
+		const { d, nHeads, nKvHeads, rmsEps: eps } = c;
 		const P = g.perLayer, kvLen = pastLen + T;
 		const put = (a: Float32Array) => { const b = e.storage(a.byteLength); e.device.queue.writeBuffer(b, 0, a); trash.push(b); return b; };
 		let x = put(embeds);
@@ -242,6 +248,7 @@ export class Gemma4Model extends GraphModel<Float32Array> {
 			const h = tap(`attn_out-${i}`, e.recBinary(enc, trash, 'add', o, x, T * d), d);
 
 			// FFN (GELU tanh, gate·up).
+			const ffn = w.ffn;
 			const n2 = e.recRmsnorm(enc, trash, h, w.ffnNorm, T, d, eps);
 			const gu = e.recBinary(enc, trash, 'geglu', e.recMM(enc, trash, n2, w.wgate, T, d, ffn, false), e.recMM(enc, trash, n2, w.wup, T, d, ffn, false), T * ffn);
 			const f = e.recRmsnorm(enc, trash, tap(`ffn_out-${i}`, e.recMM(enc, trash, gu, w.wdown, T, ffn, d, false), d), w.postFfnNorm, T, d, eps);

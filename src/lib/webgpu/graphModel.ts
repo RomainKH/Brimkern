@@ -9,7 +9,7 @@
 // Une sous-classe fournit `recordForward` (les couches + la norme finale, rend la dernière ligne
 // normée sur le GPU) et `prepareInputs` (ce que son graphe doit téléverser en plus des embeddings).
 
-import { CustomWebModel, type TensorSource } from './model';
+import { CustomWebModel, type TensorSource, type WeightPrecision } from './model';
 import { type WebGpuEngine, dequantQ6KCpu, dequantQ4KCpu, dequantPQ2_0Cpu } from './kernels';
 import { type Manifest } from './ggufParser';
 import { urlFlag } from './urlFlags';
@@ -22,6 +22,40 @@ export abstract class GraphModel<Extra> extends CustomWebModel {
 
 	constructor(engine: WebGpuEngine, file: Blob | File | TensorSource, manifest: Manifest) {
 		super(engine, file, manifest);
+	}
+
+	// ── Ce que le CHAT du site interroge (panneau de précision, bandeau sous chaque réponse) ──────
+	// Ici la précision n'est pas un réglage : `mat()` la décide PAR MATRICE d'après son type sur
+	// disque, et le cache KV est le f32 de cette classe (le drapeau KV int8 du moteur ne sert qu'au
+	// chemin de CustomWebModel). Laisser les réglages hérités faisait mentir l'interface : boutons
+	// sans effet, « KV int8 » affiché sur un cache f32. Le SDK et la CLI n'appellent aucun d'eux.
+	get fixedPrecision(): boolean { return true; }
+	get supportsQ4(): boolean { return false; }
+	get supportsQ8(): boolean { return false; }
+	get supportsQ3(): boolean { return false; }
+	get nativePrecision(): WeightPrecision { return 'q8'; }
+	get precision(): WeightPrecision { return 'q8'; }
+	get isMixedNative(): boolean { return false; }
+	get kvQuant(): boolean { return false; }
+	public setKvQuant(_q8: boolean): void { /* cache KV f32 propre à la classe */ }
+	public setWeightPrecision(p: WeightPrecision): void {
+		if (p !== 'q8') throw new Error(`précision ${p} : fixée par le fichier pour ce modèle`);
+	}
+
+	// Ce qui tourne VRAIMENT, pour le bandeau : la règle de `mat()` appliquée aux matrices quantifiées
+	// du fichier (Q4_K et PQ2_0 gardés natifs, le reste en int8). Les tenseurs float (normes, conv,
+	// ssm_alpha BF16) n'y figurent pas.
+	get precisionLabel(): string {
+		const kinds = new Set<string>();
+		for (const [name, t] of Object.entries(this.manifest.tensors)) {
+			if (!name.startsWith('blk.') || t.shape.length < 2 || /^(F32|F16|BF16)$/.test(t.type)) continue;
+			const q4k = t.type === 'Q4_K' && this.engine.kqOk && !GraphModel.q4Requant && t.shape[0] % 256 === 0;
+			const q6k = t.type === 'Q6_K' && this.engine.kqOk && GraphModel.q6Native && t.shape[0] % 256 === 0;
+			const pq2 = t.type === 'PQ2_0' && this.engine.pq2NativeOk && t.shape[0] % 128 === 0;
+			const requant4 = GraphModel.q4Requant && /^Q4_(K|0|1)$/.test(t.type);
+			kinds.add(q4k || q6k || pq2 ? t.type : requant4 ? 'int4' : 'int8');
+		}
+		return [...kinds].sort().join(' + ') || 'int8';
 	}
 
 	// Précision des matrices, arbitrée sur Gemma 4 E4B contre llama.cpp (1 667 tokens de contexte, sa

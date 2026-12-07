@@ -79,6 +79,11 @@ export class Qwen35Model extends GraphModel<null> {
 		if (!manifest.config.qwen35) throw new Error('Qwen35Model : manifeste sans config qwen35');
 	}
 
+	// Les couches DeltaNet ont un état RÉCURRENT qui a déjà absorbé tout ce qui a été lu : il ne se
+	// rembobine pas comme un cache KV. Le chat du site n'a le droit de reprendre une session que si
+	// le nouveau prompt prolonge EXACTEMENT ce qui a été lu (sinon il en ouvre une neuve).
+	get recurrentState(): boolean { return true; }
+
 	private get q() { return this.manifest.config.qwen35!; }
 	private get nLayer() { return this.q.nLayer; }
 	private isRecurrent(i: number) { return (i + 1) % this.q.fullAttnInterval !== 0; }

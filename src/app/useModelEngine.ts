@@ -30,6 +30,12 @@ import { metric, metricOnce } from '@/lib/metrics';
 import { sampleRate, type RateWindow, type TransferRate } from '@/lib/transferRate';
 import type { Message } from './types';
 
+// Archs servies par un modèle à GRAPHE PROPRE (GraphModel : gemma4Model.ts, qwen35Model.ts) plutôt
+// que par le chemin générique de CustomWebModel. `config.qwen35` couvre qwen35, qwen3_5 et qwen35moe
+// (posé par le parseur GGUF). Ces modèles lisent les tenseurs GGUF tels quels : pas de conversion
+// BRIK (le builder ne connaît que les couches llama), pas de préchauffe générique.
+const graphArch = (m: Manifest) => m.arch === 'gemma4' || !!m.config?.qwen35;
+
 export interface ModelEngineDeps {
   isMobile: boolean;
   setIsSidebarOpen: Dispatch<SetStateAction<boolean>>;
@@ -327,6 +333,18 @@ export function useModelEngine(deps: ModelEngineDeps) {
         await core.load(world.tokens);
         model = new RwkvChatAdapter(core);
         (globalThis as unknown as { __rwkvAdapter?: unknown }).__rwkvAdapter = model; // hook diagnostic (harnais Playwright)
+      } else if (graphArch(manifest)) {
+        // Gemma 4 et Qwen 3.5 (dont qwen35moe et les Bonsai ternaires) : graphes propres, déjà servis
+        // par le SDK (engineCore). CustomWebModel lit chaque couche comme une couche llama : sur
+        // Qwen 3.5 il mourait à la 1re couche d'attention (« tensor absent du manifeste:
+        // blk.3.ffn_norm.weight », constaté en prod le 2026-12-07), ROADMAP § 29 lot C5.
+        if (manifest.arch === 'gemma4') {
+          const { Gemma4Model } = await import('@/lib/webgpu/gemma4Model');
+          model = new Gemma4Model(engine, fileBlob, manifest);
+        } else {
+          const { Qwen35Model } = await import('@/lib/webgpu/qwen35Model');
+          model = new Qwen35Model(engine, fileBlob, manifest);
+        }
       } else {
         model = new CustomWebModel(engine, fileBlob, manifest);
       }
@@ -376,8 +394,11 @@ export function useModelEngine(deps: ModelEngineDeps) {
       const ggTokOn = new URLSearchParams(window.location.search).get('ggtok') !== '0';
       if (!tokenizer && ggTokOn && manifest.metadata?.['tokenizer.ggml.tokens']) {
         try {
-          const { tokenizerFromGguf } = await import('@/lib/ggufTokenizer');
-          const gg = tokenizerFromGguf(manifest);
+          // Gemma 4 : BPE de style SentencePiece, que tokenizerFromGguf (byte-level) segmenterait
+          // faux — même aiguillage que le SDK (engineCore).
+          const gg = manifest.arch === 'gemma4'
+            ? (await import('@/lib/gemma4Tokenizer')).gemma4TokenizerFromGguf(manifest)
+            : (await import('@/lib/ggufTokenizer')).tokenizerFromGguf(manifest);
           if (gg) {
             setLoadingStep(t('Reading the tokenizer from the file (offline)…', 'Lecture du tokenizer dans le fichier (hors-ligne)…'));
             const bt = gg.tokenizer;
@@ -393,7 +414,7 @@ export function useModelEngine(deps: ModelEngineDeps) {
             // `BpeTokenizer.decode` saute déjà les spéciaux — le seul mode que le chat utilise.
             shim.decode = (ids: ArrayLike<number | bigint>) => bt.decode(Array.from(ids, Number));
             tokenizer = shim;
-            console.log(`[gguf-tok] tokenizer lu dans le fichier : ${gg.nVocab} tokens, pré-tokeniseur « ${gg.pre} », BOS ${gg.bosId}, EOS ${gg.eosId}. Aucun téléchargement`);
+            console.log(`[gguf-tok] tokenizer lu dans le fichier : ${'nVocab' in gg ? `${gg.nVocab} tokens, pré-tokeniseur « ${gg.pre} »` : 'gemma4'}, BOS ${gg.bosId}, EOS ${gg.eosId}. Aucun téléchargement`);
           }
         } catch (e) {
           console.warn('[gguf-tok] lecture impossible, repli sur le tokenizer Hugging Face :', e);
@@ -467,7 +488,7 @@ export function useModelEngine(deps: ModelEngineDeps) {
           // la resserrer détruirait la qualité que le fichier paye. Constaté en vrai : le 4B q4 chargé
           // « int8 (source int4) » par l'auto → VRAM ×2. L'utilisateur peut toujours forcer à la main.
           const autoKv = !kvCut && (native === 'q4' || native === 'q3' || totalParams > 1.2e9);
-          try { model.setKvQuant(autoKv); startKv = autoKv; } catch { /* keep native */ }
+          try { model.setKvQuant(autoKv); startKv = model.kvQuant; } catch { /* keep native */ }
         } else {
           const auto = pickAutoPrecision(totalParams, model.supportsQ8, !!engine.hasF16, mobileNow, engine.maxStorageBufferBindingSize || 0);
           // KV int8 = ÷4 la VRAM du cache mais du travail en plus PAR token (quantif + déquant fusionnée).
@@ -475,7 +496,7 @@ export function useModelEngine(deps: ModelEngineDeps) {
           // le cache que quand ça compte : gros modèle ou poids déjà en q4 (appareil contraint).
           const autoKv = !kvCut && (auto === 'q4' || totalParams > 1.2e9);
           try { model.setWeightPrecision(auto); startPrec = auto; } catch { startPrec = model.precision; }
-          try { model.setKvQuant(autoKv); startKv = autoKv; } catch { /* keep native */ }
+          try { model.setKvQuant(autoKv); startKv = model.kvQuant; } catch { /* keep native */ }
         }
       }
       if (forcedBase) {
@@ -508,7 +529,9 @@ export function useModelEngine(deps: ModelEngineDeps) {
       // là où l'utilisateur l'attend, avec une progression. Kill-switch ?warmup=0.
       // Chemins v2 (lfm2/rwkv) exclus : leur `load()` charge déjà tout.
       const warmupOn = new URLSearchParams(window.location.search).get('warmup') !== '0';
-      if (warmupOn && model instanceof CustomWebModel) {
+      // Les modèles à graphe ont fait l'équivalent dans leur prewarmGpu ; la préchauffe générique
+      // relirait leurs couches comme des couches llama (et doublerait la VRAM de Gemma 4).
+      if (warmupOn && model instanceof CustomWebModel && !graphArch(manifest)) {
         setLoadingStep(t('Putting the weights on the GPU…', 'Mise des poids sur le GPU…'));
         const tWarm = performance.now();
         try {
@@ -676,7 +699,9 @@ export function useModelEngine(deps: ModelEngineDeps) {
     }
     const { tokId, archT } = forceTokArchFromGguf(manifest, tokOverride, archOverride);
 
-    if (autoConvert) {
+    if (autoConvert && graphArch(manifest)) {
+      console.warn(`[brimkern] GGUF arch="${manifest.arch}" : pas de conversion BRIK pour cette arch, chargement du GGUF tel quel.`);
+    } else if (autoConvert) {
       try {
         const loadable = await ggufToBrikCached(fileBlob, modelName, manifest, convertTier, archT, tokId);
         await activateModel(loadable.manifest as Manifest, loadable.blob, loadable.modelName || modelName, loadable.tokenizerId ?? tokId, (loadable.uiArch as ArchType) ?? archT, 'BRIK ✦ (auto)', { json: loadable.tokenizer?.json, config: loadable.tokenizer?.config });

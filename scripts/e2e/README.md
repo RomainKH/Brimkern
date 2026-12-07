@@ -136,6 +136,18 @@ node scripts/e2e/rope-family.mjs ''             # le défaut du build
 node scripts/e2e/rope-family.mjs '&ropenorm=0'  # l'ancien chemin, pour l'A/B
 ```
 
+### `chat-smoke.mjs` — une arch tourne-t-elle dans le chat du SITE ?
+
+Charge un modèle par deeplink et pose trois questions à réponse connue ; le 3e tour demande de se
+souvenir du 1er. C'est ce tour-là qui attrape un état récurrent (DeltaNet, shortconv) mal repris
+entre deux tours : le modèle ne plante pas, il répond faux. Le SDK et la CLI ne passent pas par ce
+chemin : une arch validée côté SDK peut très bien mourir dans le chat (Qwen 3.5, jusqu'au 2026-12-07).
+
+```bash
+node scripts/e2e/chat-smoke.mjs --model=unsloth/Qwen3.5-0.8B-GGUF --file=Qwen3.5-0.8B-Q4_K_M.gguf
+node scripts/e2e/chat-smoke.mjs --model=unsloth/gemma-4-E2B-it-GGUF --file=gemma-4-E2B-it-Q3_K_S.gguf
+```
+
 ### `bench-classify.mjs` — classify()/generate() de la classe pure (résident vs JS)
 
 ⚠️ **Sans page depuis le 2026-10-07** : `/local-ai` (et sa démo classer/extraire) a été retirée, l'URL
