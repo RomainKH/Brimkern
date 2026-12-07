@@ -7,7 +7,7 @@
 // il faut savoir relire leurs blocs.
 //
 // Chaque fonction reflète dequantize_row_* de llama.cpp (ggml-quants.c), y compris l'ordre de
-// sortie : ce sont les mêmes formules que les références CPU du moteur (kernels.ts), qui sont
+// sortie : ce sont les mêmes formules que les références CPU du moteur (cpuRef.ts), qui sont
 // elles-mêmes validées contre les noyaux WGSL par selfValidate.
 // f16 → f32 en local : ce module doit rester utilisable sans dépendre de l'emplacement des .js
 // compilés (tsc les range à plat ou sous brik/ selon les entrées passées).

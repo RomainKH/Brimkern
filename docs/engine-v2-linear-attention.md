@@ -39,7 +39,7 @@ Récurrence pure **séquentielle** au POC (même kernel que le décodage, en bou
 prompt) — le chunk-scan parallèle n'est PAS un prérequis, on l'ajoute après pour accélérer le prefill.
 
 ## Intégration dans le moteur actuel
-Le moteur enregistre chaque couche via `recordLayerKV` (kernels.ts) :
+Le moteur enregistre chaque couche via `recordLayerKV` (`engine/decode.ts`, méthode de `WebGpuEngine`) :
 `norm → Q/K/V → RoPE → attention(cache KV) → proj → résidu → FFN`. Tout SAUF le sous-bloc attention
 est réutilisé (RMSNorm, FFN/channel-mix, résidus, dispatch matmul q3/q4/q8, boucle `runDecodeGpu`).
 
@@ -134,7 +134,7 @@ produit défendable ; le POC RWKV-7 en est la première brique.
 ## Mise à jour 2026-07-21 — LFM2 100 % RÉSIDENT livré
 Le POC `forwardToken` (glu en JS + un matmul par projection → ~100 `submit`+`mapAsync`/token, d'où le
 gel du chat, surtout au re-prefill lors d'un **switch de modèle**) est remplacé par un chemin RÉSIDENT
-(`kernels.ts` : `lfm2LogitsGpu`/`lfm2TopKGpu`, miroir de `runDecodeGpu`/`decodeTopKQ8`) : tout le stack
+(`engine/recurrent.ts` : `lfm2LogitsGpu`/`lfm2TopKGpu`, miroir de `runDecodeGpu`/`decodeTopKQ8` dans `engine/decode.ts`) : tout le stack
 hybride conv+attention enregistré dans UNE soumission, UN readback ; état conv `(LC-1)·D` + cache K/V
 f32 **résidents GPU** par couche (keyés `sessionId`/`pastLen`), `recLfm2ShortConv` garde l'état sur GPU.
 Aucun nouveau WGSL (réutilise `recRmsnorm`/`recMM`/`recRope`/`recAttention`/`recBinary` + `lfm2_shortconv`).

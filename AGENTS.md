@@ -39,7 +39,8 @@ node scripts/e2e/bench-decode.mjs --flag=<killswitch> --model=<repo>
 
 ## 2. Tout kernel WGSL : `selfValidate` + repli + kill-switch
 
-Trois éléments, sans exception (motif dans `src/lib/webgpu/kernels.ts`) :
+Trois éléments, sans exception (motif : gate `…Ok` et kill-switch dans `src/lib/webgpu/kernels.ts`,
+référence CPU dans `cpuRef.ts`, test dans `validate/*.ts` appelé par `selfValidate.ts`) :
 
 1. une **référence CPU** exécutée au démarrage sur des formes réelles, qui pose un gate (`…Ok`) ;
 2. un **repli** vers le kernel précédent quand le gate tombe — jamais une erreur à l'écran ;
