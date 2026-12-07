@@ -149,7 +149,10 @@ export interface SessionConfig {
   // Défaut false : coupée (« /no_think ») ET retirée de la sortie — un widget face client ne montre
   // jamais « <think> Okay, the user just said… » (banc sdk-dialogue, 2026-09-28 : Qwen3-0.6B et
   // Qwen3.5-0.8B affichaient leur raisonnement brut à chaque tour). true : le texte brut, réflexion
-  // comprise, et le contrôle par suffixe « /think » laissé à l'appelant (la CLI).
+  // comprise, et le contrôle par suffixe « /think » laissé à l'appelant (la CLI). Brut veut dire
+  // brut : quand le GABARIT ouvre lui-même la réflexion (Qwen 3.5, LFM3, Spark, K2-Horizon), le texte
+  // commence DANS le bloc, sans « <think> », et seul « </think> » le ferme — la CLI le sait par le
+  // drapeau `opensThink` de ses presets ; le chat du site le rétablit (chatTurn.ts, thinkPrefix).
   reasoning?: boolean;
   // Exemples FEW-SHOT (tours user/assistant de démonstration). Épinglés en tête de chaque prompt,
   // jamais élagués par la fenêtre d'historique. C'est la forme instruct-native de LFM2.5 et le seul
