@@ -22,8 +22,8 @@ const RELEASES: Release[] = [
   {
     date: { en: 'December 7, 2026', fr: '7 décembre 2026' },
     tagline: {
-      en: 'Qwen 3.5, Gemma 4 and LFM3 in the chat, a faster prefill for ternary Bonsai models, and SDK 0.8.4 with fixes to reasoning display and the startup GPU self-check.',
-      fr: 'Qwen 3.5, Gemma 4 et LFM3 dans le chat, un prefill plus rapide pour les modèles ternaires Bonsai, et le SDK 0.8.4 avec des correctifs sur l’affichage de la réflexion et l’auto-test GPU du démarrage.',
+      en: 'Qwen 3.5, Gemma 4 and LFM3 in the chat, a faster prefill for ternary Bonsai models, SDK 0.8.4 with fixes to reasoning display and the startup GPU self-check, then SDK 0.8.5: decoding that no longer slows down in long conversations.',
+      fr: 'Qwen 3.5, Gemma 4 et LFM3 dans le chat, un prefill plus rapide pour les modèles ternaires Bonsai, le SDK 0.8.4 avec des correctifs sur l’affichage de la réflexion et l’auto-test GPU du démarrage, puis le SDK 0.8.5 : un décodage qui ne ralentit plus dans les longues conversations.',
     },
     groups: [
       {
@@ -57,6 +57,19 @@ const RELEASES: Release[] = [
           {
             en: 'Fixed: the SDK’s askBatch() crashed on Qwen 3.5, Gemma 4 and LFM3; it now serves their requests one after the other. GPU refusals (“not available on this GPU”) and the web-search instructions given to the model now follow the page language.',
             fr: 'Corrigé : askBatch() du SDK plantait sur Qwen 3.5, Gemma 4 et LFM3 ; il sert désormais leurs requêtes l’une après l’autre. Les refus du GPU (« indisponible sur ce GPU ») et les consignes de recherche web données au modèle suivent désormais la langue de la page.',
+          },
+        ],
+      },
+      {
+        title: { en: 'Engine & SDK 0.8.5: long conversations', fr: 'Moteur & SDK 0.8.5 : les longues conversations' },
+        items: [
+          {
+            en: 'Decoding no longer slows down as a conversation grows. Attention over the context ran on one GPU workgroup per head, each reading the whole context alone; it is now cut into 64-position slices and recombined. Qwen3 0.6B in Chrome, alternated runs: 37 → 58 tokens/s at about 500 tokens of context, 27 → 50 at 1,000, 14 → 42 at 2,500. Qwen 3.5 0.8B: 26 → 54–57 tokens/s at 2,400. Replayed conversations are identical (19 of 19 turns).',
+            fr: 'Le décodage ne ralentit plus quand la conversation s’allonge. L’attention sur le contexte tournait sur un groupe de calcul GPU par tête, chacun relisant seul tout le contexte ; elle est désormais découpée en tranches de 64 positions, puis recombinée. Qwen3 0.6B dans Chrome, tirs alternés : 37 → 58 jetons/s vers 500 jetons de contexte, 27 → 50 vers 1 000, 14 → 42 vers 2 500. Qwen 3.5 0.8B : 26 → 54–57 jetons/s vers 2 400. Les conversations rejouées sont identiques (19 tours sur 19).',
+          },
+          {
+            en: 'GGUF models no longer make one GPU round trip per prompt token to look up its embedding: prompt reading on Qwen3 0.6B goes from 430 to 630 tokens/s for a short prompt, and from 549 to 661 for about 500 tokens (alternated runs).',
+            fr: 'Les modèles GGUF ne font plus un aller-retour GPU par jeton du prompt pour lire son embedding : la lecture du prompt de Qwen3 0.6B passe de 430 à 630 jetons/s sur un prompt court, et de 549 à 661 sur environ 500 jetons (tirs alternés).',
           },
         ],
       },
