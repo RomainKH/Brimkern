@@ -29,6 +29,7 @@ import { type WebGpuEngine, hadamardInverseRowCpu } from './kernels';
 import { type Manifest } from './ggufParser';
 import { GraphModel, type Gpu } from './graphModel';
 import { urlFlag } from './urlFlags';
+import { GateError } from './gateError';
 
 interface AttnWeights { wq: Gpu; wqGate: Gpu; wk: Gpu; wv: Gpu; wo: Gpu; qNorm: Gpu; kNorm: Gpu }
 
@@ -217,8 +218,8 @@ export class Qwen35Model extends GraphModel<null> {
 	}
 
 	async prewarmGpu(onProgress?: (doneBytes: number, totalBytes: number) => void): Promise<void> {
-		if (!this.engine.qwen35SsmOk) throw new Error('Qwen 3.5 indisponible sur ce GPU (selfValidate, ou ?qwen35ssm=0).');
-		if (this.q.moe && !this.engine.moeOk) throw new Error('Modèle à experts indisponible sur ce GPU (selfValidate MoE, ou ?moe=0).');
+		if (!this.engine.qwen35SsmOk) throw new GateError('Qwen 3.5 is not available on this GPU (startup self-check failed, or ?qwen35ssm=0).', 'Qwen 3.5 indisponible sur ce GPU (selfValidate, ou ?qwen35ssm=0).');
+		if (this.q.moe && !this.engine.moeOk) throw new GateError('Mixture-of-experts models are not available on this GPU (MoE self-check failed, or ?moe=0).', 'Modèle à experts indisponible sur ce GPU (selfValidate MoE, ou ?moe=0).');
 		this.loadHadamard();
 		const { d } = this.manifest.config;
 		const layerBytes = this.layerBytes(this.nLayer);

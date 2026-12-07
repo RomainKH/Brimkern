@@ -15,6 +15,7 @@ import { unpackQ4 } from '../brik/q4web';
 import { unpackQ8 } from '../brik/q8web';
 import { unpackQ3 } from '../brik/q3web';
 import { urlFlag } from './urlFlags';
+import { GateError } from './gateError';
 
 // Layer-weight precision tiers, fastest-loading → smallest-VRAM: f32 (1×), f16 (½), q8 (~¼,
 // near-f16 quality), q4 (⅛, int4). q8/q4 keep the weights quantized in VRAM and dequant on-the-fly.
@@ -829,7 +830,7 @@ export class CustomWebModel {
 	private applyMrope(cfg: LayerCfg, pastLen: number, len: number): void {
 		const sections = this.manifest.config.mropeSections;
 		if (!sections) return;
-		if (!this.engine.mropeOk) throw new Error('M-RoPE indisponible sur ce GPU (selfValidate) : vision désactivée.');
+		if (!this.engine.mropeOk) throw new GateError('M-RoPE is not available on this GPU (startup self-check failed): vision disabled.', 'M-RoPE indisponible sur ce GPU (selfValidate) : vision désactivée.');
 		cfg.mropeSections = sections;
 		cfg.positions = this.mropePositions(pastLen, len);
 	}

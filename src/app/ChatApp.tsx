@@ -52,6 +52,7 @@ import type { VisionSession as VisionSessionT } from '@/lib/webgpu/vision/qwen2v
 import { nextMsgId } from './ids';
 import { CONTEXT_SOFT_CAP, approxTokens, type PastedAttachment, type QueuedMessage } from './composer-shared';
 import type { Message } from './types';
+import { gateErrorText } from '@/lib/webgpu/gateError';
 
 // Sentinel "model URL" marking a conversation as an image (text→image) session, so auto-resume loads
 // the image model instead of trying to fetch it as an LLM (no real URL — PRESET_MODELS won't match it).
@@ -1256,7 +1257,7 @@ function App() {
       console.error('[vision] chargement échoué', e);
       leaveVisionMode();
       setModelState('idle');
-      setMessages([{ id: 'welcome', role: 'assistant', content: t(`Failed to load Qwen2-VL: ${e?.message || e}`, `Échec du chargement de Qwen2-VL : ${e?.message || e}`), isError: true }]);
+      setMessages([{ id: 'welcome', role: 'assistant', content: t(`Failed to load Qwen2-VL: ${gateErrorText(e, t) ?? (e?.message || e)}`, `Échec du chargement de Qwen2-VL : ${gateErrorText(e, t) ?? (e?.message || e)}`), isError: true }]);
     }
   };
 
@@ -1696,7 +1697,7 @@ function App() {
           if (m.id === assistantMsgId) {
             return {
               ...m,
-              content: t(`GPU matrix execution error: ${e.message || String(e)}`, `Erreur d'exécution matricielle GPU : ${e.message || String(e)}`),
+              content: gateErrorText(e, t) ?? t(`GPU matrix execution error: ${e.message || String(e)}`, `Erreur d'exécution matricielle GPU : ${e.message || String(e)}`),
               isError: true
             };
           }

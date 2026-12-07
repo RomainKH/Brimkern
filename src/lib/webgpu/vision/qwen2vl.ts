@@ -14,6 +14,7 @@ import { VitEncoder, imageToPatches } from './vit';
 import { EN_ONLY, type OnProgress, type Tr } from '../progress';
 import { urlFlag } from '../urlFlags';
 import { QWEN2VL_REV } from '../../modelCatalog';
+import { GateError } from '../gateError';
 
 // Tokens spéciaux Qwen2-VL (ids du tokenizer officiel) — exportés pour l'orchestration du chat.
 export const IM_END = 151645, ENDOFTEXT = 151643;
@@ -79,7 +80,7 @@ export async function loadVisionSession(opts: { llm?: string; mmproj?: string; t
 	if (!(await engine.init())) throw new Error('WebGPU indisponible.');
 	onProgress?.(tr('Self-checking the kernels…', 'Auto-validation des kernels…'));
 	if (!(await engine.selfValidate())) throw new Error(`selfValidate KO : ${engine.validationFailure}`);
-	if (!engine.mropeOk) throw new Error('M-RoPE indisponible sur ce GPU : vision désactivée.');
+	if (!engine.mropeOk) throw new GateError('M-RoPE is not available on this GPU (startup self-check failed): vision disabled.', 'M-RoPE indisponible sur ce GPU (selfValidate) : vision désactivée.');
 
 	onProgress?.(tr('Downloading the LLM (Q8_0, ~1 GB)…', 'Téléchargement du LLM (Q8_0, ~1 Go)…'));
 	const llmBytes = await fetchFullCached(opts.llm ?? DEFAULT_LLM);

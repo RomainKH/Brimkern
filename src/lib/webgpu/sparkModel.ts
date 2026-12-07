@@ -13,6 +13,7 @@ import { CustomWebModel, type TensorSource } from './model';
 import { type WebGpuEngine } from './kernels';
 import { type Manifest } from './ggufParser';
 import { GraphModel, type Gpu } from './graphModel';
+import { GateError } from './gateError';
 
 interface SparkLayer { attnNorm: Gpu; ffnNorm: Gpu; wq: Gpu; wk: Gpu; wv: Gpu; wg: Gpu; wo: Gpu; wgate: Gpu; wup: Gpu; wdown: Gpu }
 
@@ -65,7 +66,7 @@ export class SparkModel extends GraphModel<null> {
 	}
 
 	async prewarmGpu(onProgress?: (doneBytes: number, totalBytes: number) => void): Promise<void> {
-		if (!this.engine.sparkOk) throw new Error('Spark-X2.5 indisponible sur ce GPU (selfValidate, ou ?spark=0).');
+		if (!this.engine.sparkOk) throw new GateError('Spark-X2.5 is not available on this GPU (startup self-check failed, or ?spark=0).', 'Spark-X2.5 indisponible sur ce GPU (selfValidate, ou ?spark=0).');
 		const { blockCount, d } = this.manifest.config;
 		const layerBytes = this.layerBytes(blockCount);
 		const total = layerBytes.reduce((a, b) => a + b, 0);

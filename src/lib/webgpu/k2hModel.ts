@@ -12,6 +12,7 @@ import { CustomWebModel, type TensorSource } from './model';
 import { type WebGpuEngine } from './kernels';
 import { type Manifest } from './ggufParser';
 import { GraphModel, type Gpu } from './graphModel';
+import { GateError } from './gateError';
 
 interface K2hLayer { attnNorm: Gpu; ffnNorm: Gpu; wq: Gpu; wk: Gpu; wv: Gpu; wo: Gpu; wgate: Gpu; wup: Gpu; wdown: Gpu }
 
@@ -45,7 +46,7 @@ export class K2hModel extends GraphModel<null> {
 	}
 
 	async prewarmGpu(onProgress?: (doneBytes: number, totalBytes: number) => void): Promise<void> {
-		if (!this.engine.k2hOk) throw new Error('K2-Horizon indisponible sur ce GPU (selfValidate, ou ?k2h=0).');
+		if (!this.engine.k2hOk) throw new GateError('K2-Horizon is not available on this GPU (startup self-check failed, or ?k2h=0).', 'K2-Horizon indisponible sur ce GPU (selfValidate, ou ?k2h=0).');
 		const { blockCount, d } = this.manifest.config;
 		const layerBytes = this.layerBytes(blockCount);
 		const total = layerBytes.reduce((a, b) => a + b, 0);

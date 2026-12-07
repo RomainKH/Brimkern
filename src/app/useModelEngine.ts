@@ -29,6 +29,7 @@ import { useT } from '@/lib/i18n';
 import { metric, metricOnce } from '@/lib/metrics';
 import { sampleRate, type RateWindow, type TransferRate } from '@/lib/transferRate';
 import type { Message } from './types';
+import { gateErrorText } from '@/lib/webgpu/gateError';
 
 // Archs servies par un modèle à GRAPHE PROPRE (GraphModel : gemma4Model.ts, qwen35Model.ts) plutôt
 // que par le chemin générique de CustomWebModel. `config.qwen35` couvre qwen35, qwen3_5 et qwen35moe
@@ -574,8 +575,9 @@ export function useModelEngine(deps: ModelEngineDeps) {
       }
     } catch (e: any) {
       console.error("Erreur initialisation modèle custom:", e);
-      const raw = e?.message || String(e);
-      const prefix = e?.name && e.name !== 'Error' ? `${e.name}: ` : '';
+      const gate = gateErrorText(e, t); // refus d'un gate selfValidate : déjà rédigé dans les deux langues
+      const raw = gate ?? (e?.message || String(e));
+      const prefix = !gate && e?.name && e.name !== 'Error' ? `${e.name}: ` : '';
       const lc = raw.toLowerCase();
       const looksOom = /out of memory|oom|exceed|too large|allocation|buffer size|device.*lost|lost.*device|createbuffer/.test(lc);
       let msg = `${prefix}${raw}`;

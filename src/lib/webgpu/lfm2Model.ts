@@ -12,6 +12,7 @@ import { unpackQ4, dequantizeQ4 } from '../brik/q4web';
 import { unpackQ3, dequantizeQ3 } from '../brik/q3web';
 import { unpackQ8, dequantizeQ8 } from '../brik/q8web';
 import { f16BitsToF32 } from '../brik/f16';
+import { GateError } from './gateError';
 
 type GPUAny = any;
 type Raw = (name: string) => Promise<Uint8Array>;
@@ -59,7 +60,7 @@ export class Lfm2Model {
 	}
 
 	async load(tokenizer: Lfm2Tokenizer): Promise<void> {
-		if (!(this.engine as any).lfm2ShortConvOk) throw new Error('kernel shortconv LFM2 invalidé sur ce GPU (selfValidate) : archi lfm2 refusée.');
+		if (!(this.engine as any).lfm2ShortConvOk) throw new GateError('The LFM2 shortconv kernel failed its self-check on this GPU: lfm2 architecture refused.', 'kernel shortconv LFM2 invalidé sur ce GPU (selfValidate) : archi lfm2 refusée.');
 		const a = this.manifest.arch;
 		this.D = a.d; this.NH = a.nHeads; this.NKV = a.nKvHeads; this.HD = a.headDim; this.NL = a.blockCount; this.vocab = a.vocab;
 		this.EPS = a.rmsEps; this.THETA = a.ropeTheta;

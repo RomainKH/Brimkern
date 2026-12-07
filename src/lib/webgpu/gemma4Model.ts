@@ -22,6 +22,7 @@ import { type WebGpuEngine, dequantQ6KCpu, dequantQ4KCpu } from './kernels';
 import { type Manifest } from './ggufParser';
 import { LAZY_CHUNK } from './layerSpans';
 import { GraphModel, type Gpu } from './graphModel';
+import { GateError } from './gateError';
 
 interface G4Layer {
 	attnNorm: Gpu; qNorm: Gpu; kNorm?: Gpu; postAttnNorm: Gpu;
@@ -107,7 +108,7 @@ export class Gemma4Model extends GraphModel<Float32Array> {
 	}
 
 	async prewarmGpu(onProgress?: (doneBytes: number, totalBytes: number) => void): Promise<void> {
-		if (!this.engine.gemma4Ok) throw new Error('Gemma 4 indisponible sur ce GPU (selfValidate, ou ?gemma4=0).');
+		if (!this.engine.gemma4Ok) throw new GateError('Gemma 4 is not available on this GPU (startup self-check failed, or ?gemma4=0).', 'Gemma 4 indisponible sur ce GPU (selfValidate, ou ?gemma4=0).');
 		const { blockCount, d } = this.manifest.config;
 		const layerBytes = this.layerBytes(blockCount);
 		const total = layerBytes.reduce((a, b) => a + b, 0);
