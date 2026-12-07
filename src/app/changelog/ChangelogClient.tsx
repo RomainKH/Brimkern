@@ -20,6 +20,49 @@ interface Release {
 
 const RELEASES: Release[] = [
   {
+    date: { en: 'December 7, 2026', fr: '7 décembre 2026' },
+    tagline: {
+      en: 'Qwen 3.5, Gemma 4 and LFM3 in the chat, a faster prefill for ternary Bonsai models, and SDK 0.8.4 with fixes to reasoning display and the startup GPU self-check.',
+      fr: 'Qwen 3.5, Gemma 4 et LFM3 dans le chat, un prefill plus rapide pour les modèles ternaires Bonsai, et le SDK 0.8.4 avec des correctifs sur l’affichage de la réflexion et l’auto-test GPU du démarrage.',
+    },
+    groups: [
+      {
+        title: { en: 'Chat: three more model families', fr: 'Chat : trois familles de modèles de plus' },
+        items: [
+          {
+            en: 'Qwen 3.5 GGUFs (the ternary Bonsai models included) and Gemma 4 now load in the chat, which used to stop on “tensor absent du manifeste”. Qwen 3.5 and LFM3 get the reasoning-level selector.',
+            fr: 'Les GGUF Qwen 3.5 (modèles ternaires Bonsai compris) et Gemma 4 se chargent désormais dans le chat, qui s’arrêtait sur « tensor absent du manifeste ». Qwen 3.5 et LFM3 ont le sélecteur de niveau de réflexion.',
+          },
+          {
+            en: 'LFM3 1.7B (Liquid AI), in the chat and the SDK, checked against llama.cpp on the same GGUF: 64/64 identical greedy tokens on a short prompt, and 61/64 forced tokens on a 1,573-token prompt, the 3 differences being near-ties on both sides.',
+            fr: 'LFM3 1.7B (Liquid AI), dans le chat et le SDK, vérifié contre llama.cpp sur le même GGUF : 64/64 jetons gloutons identiques sur un prompt court, et 61/64 jetons forcés sur un prompt de 1 573 jetons, les 3 écarts étant des quasi-égalités des deux côtés.',
+          },
+        ],
+      },
+      {
+        title: { en: 'Engine & SDK 0.8.4', fr: 'Moteur & SDK 0.8.4' },
+        items: [
+          {
+            en: 'Ternary Bonsai (PQ2_0) prefill reads the 2-bit codes inside the matrix-multiply tile instead of expanding the whole matrix to int8 on every call: 1.49× on Bonsai 4B with a ~500-token prompt in Chrome (60–61 → 83–97 tokens/s, alternated runs), 2.1–2.6× on Bonsai 2.5 27B for a 38-token prompt in the CLI.',
+            fr: 'Le prefill des Bonsai ternaires (PQ2_0) lit les codes 2 bits dans la tuile du produit matriciel au lieu de développer toute la matrice en int8 à chaque appel : ×1,49 sur Bonsai 4B avec un prompt d’environ 500 jetons dans Chrome (60–61 → 83–97 jetons/s, tirs alternés), ×2,1–2,6 sur Bonsai 2.5 27B pour un prompt de 38 jetons dans la CLI.',
+          },
+          {
+            en: 'Fixed: with reasoning on, Qwen 3.5 and LFM3 showed their reasoning as the answer, followed by a literal </think>, and sent it back in the history. It now folds into the reasoning block, and the next turn’s prompt drops accordingly (782 → 128 tokens in the replay bench).',
+            fr: 'Corrigé : réflexion activée, Qwen 3.5 et LFM3 affichaient leur raisonnement comme réponse, suivi d’un </think> en clair, et le renvoyaient dans l’historique. Il se replie désormais dans le bloc de réflexion, et le prompt du tour suivant baisse d’autant (782 → 128 jetons sur le banc de rejeu).',
+          },
+          {
+            en: 'Fixed: two checks of the startup GPU self-test compared the GPU quantizer against the CPU one, which legitimately round near-ties differently. The blocking one could refuse to load the model at random, the other silently fell back to slower kernels (1 of 40 seeded draws each); 0 of 40 now.',
+            fr: 'Corrigé : deux contrôles de l’auto-test GPU du démarrage comparaient le quantificateur du GPU à celui du CPU, qui arrondissent légitimement les quasi-égalités différemment. Le contrôle bloquant pouvait refuser de charger le modèle au hasard, l’autre retombait en silence sur des kernels plus lents (1 tirage à graine fixe sur 40 chacun) ; 0 sur 40 désormais.',
+          },
+          {
+            en: 'Fixed: the SDK’s askBatch() crashed on Qwen 3.5, Gemma 4 and LFM3; it now serves their requests one after the other. GPU refusals (“not available on this GPU”) and the web-search instructions given to the model now follow the page language.',
+            fr: 'Corrigé : askBatch() du SDK plantait sur Qwen 3.5, Gemma 4 et LFM3 ; il sert désormais leurs requêtes l’une après l’autre. Les refus du GPU (« indisponible sur ce GPU ») et les consignes de recherche web données au modèle suivent désormais la langue de la page.',
+          },
+        ],
+      },
+    ],
+  },
+  {
     date: { en: 'December 2, 2026', fr: '2 décembre 2026' },
     tagline: {
       en: 'Extension 0.1.2 (two-model choice at first consent, Side Panel Markdown rendering, offscreen tier fix, accurate progress bar) and measured hardware energy per local answer.',

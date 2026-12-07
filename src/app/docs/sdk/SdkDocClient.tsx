@@ -255,8 +255,8 @@ session.destroy()`}</Code>
 
       <Section id="adapters" title={t('Structured JSON, OpenAI & Vercel AI SDK', 'JSON structuré, OpenAI & Vercel AI SDK')}>
         <P>
-          {t('Three zero-dependency helpers available on /sdk.js (v0.8.3) for structured extraction and drop-in framework integration:',
-             'Trois briques sans dépendance disponibles sur /sdk.js (v0.8.3) pour l’extraction structurée et l’intégration dans vos frameworks :')}
+          {t('Three zero-dependency helpers available on /sdk.js since v0.8.3 for structured extraction and drop-in framework integration:',
+             'Trois briques sans dépendance disponibles sur /sdk.js depuis la v0.8.3 pour l’extraction structurée et l’intégration dans vos frameworks :')}
         </P>
         <Code lang="js">{`import { generateJson, createOpenAICompatible, createLanguageModel } from 'brimkern';
 
@@ -382,11 +382,11 @@ status()  // 'unavailable' (${t('no WebGPU', 'pas de WebGPU')}) | 'idle' | 'load
           {t('Pin a version if you would rather the widget did not change under your feet:',
              'Épinglez une version si vous préférez que le widget ne change pas sous vos pieds :')}
         </P>
-        <Code lang="url">{`${SITE_URL}/sdk-0.8.3.js   ${t('instead of', 'au lieu de')}   ${SITE_URL}/sdk.js
+        <Code lang="url">{`${SITE_URL}/sdk-0.8.4.js   ${t('instead of', 'au lieu de')}   ${SITE_URL}/sdk.js
 
 <!-- ${t('or from the npm CDNs', 'ou depuis les CDN npm')} -->
-https://unpkg.com/brimkern@0.8.3/dist/brimkern.iife.js
-https://cdn.jsdelivr.net/npm/brimkern@0.8.3/dist/brimkern.iife.js`}</Code>
+https://unpkg.com/brimkern@0.8.4/dist/brimkern.iife.js
+https://cdn.jsdelivr.net/npm/brimkern@0.8.4/dist/brimkern.iife.js`}</Code>
       </Section>
 
       <Section id="server" title={t('Servers, licence, links', 'Serveur, licence, liens')}>
