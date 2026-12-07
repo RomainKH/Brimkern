@@ -374,8 +374,9 @@ export async function checkGemma4(eng: WebGpuEngine, kit: Kit): Promise<boolean>
 			}
 			// Le kernel générique (`attention`) est le REPLI de attention_wide : on le vérifie avec le
 			// gate large forcé à false, sinon ces formes passeraient sur le nouveau kernel sans le dire.
-			const wide = eng.attnWideOk;
+			const wide = eng.attnWideOk, split = eng.attnSplitOk;
 			eng.attnWideOk = false;
+			eng.attnSplitOk = false;
 			try {
 				for (const c of [{ hd: 256, win: 4, nT: 3, past: 5 }, { hd: 512, win: 0, nT: 2, past: 4 }, { hd: 512, win: 0, nT: 1, past: 9 }]) {
 					const nH = 8, nKv = 2, kvLen = c.past + c.nT;
@@ -385,7 +386,7 @@ export async function checkGemma4(eng: WebGpuEngine, kit: Kit): Promise<boolean>
 					eng.release([qb, kb, vb]);
 					if (!rel(got, attentionCpu(q, k, v, c.nT, nH, nKv, c.hd, c.past, 1.0, 0, c.win))) return `attention(hd=${c.hd}, fenêtre=${c.win}, nT=${c.nT})`;
 				}
-			} finally { eng.attnWideOk = wide; }
+			} finally { eng.attnWideOk = wide; eng.attnSplitOk = split; }
 			return null;
 		};
 		try {

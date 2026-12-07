@@ -1038,4 +1038,338 @@ ${Array.from({ length: 16 }, (_, i) => `				o[oBase + ${i}u] = a${i} * inv;`).jo
 				if (t0 + 3u < p.nTokens) { o[oB + 3u * oStride + d1] = a13 / n3; }
 			}
 		}`,
+
+
+	// ── SPLIT-K du décodage (« flash-decoding ») — ROADMAP § 34.7 ─────────────────────────────────
+	// Les kernels « décodage » ci-dessus lancent UN workgroup par (token, tête) qui balaie seul tout
+	// le contexte : 16 workgroups pour Qwen3 0.6B, le GPU presque vide, 12 Go/s mesurés à toute
+	// longueur sur M4 (banc scripts/e2e/attn-decode.mjs) — l'attention y faisait 17,5 ms/jeton à
+	// 1 000 tokens de contexte, 42 ms à 2 500. Ici le contexte est découpé en TRANCHES de `chunk`
+	// positions (grille y = nSplits) : chaque workgroup fait exactement la boucle du kernel d'origine
+	// sur [lo, hi), et écrit l'état NON normalisé de sa tranche — (m, somme des poids, acc[headDim])
+	// à `part[((t·nHeads + h)·nSplits + tranche)·(headDim + 2)]`. `attention_split_combine` recombine
+	// ensuite les tranches (re-échelonnage par exp(m_s − max)). Même math, même ordre des opérations
+	// DANS une tranche ; seul l'ordre de sommation entre tranches change (écart ~1e-6 relatif).
+	// Une tranche vide (token dont le contexte s'arrête avant elle) écrit m = -3e38, somme 0 : son
+	// poids exp(m − max) vaut 0 à la recombinaison. La tranche 0 n'est jamais vide.
+	// lo/hi ne dépendent que de wid : le nombre de tuiles est uniforme dans le workgroup (barrières).
+	attention_decode_split: `
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32, window: u32, chunk: u32, nSplits: u32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> k: array<f32>;
+		@group(0) @binding(3) var<storage, read> v: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> part: array<f32>;
+		var<workgroup> qs: array<f32, 128>;
+		var<workgroup> sc: array<f32, 64>;
+		var<workgroup> red: array<f32, 64>;
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = wid.x;
+			let sp = wid.y;
+			let lane = lid.x;
+			let t = idx / p.nHeads;
+			let h = idx % p.nHeads;
+			let hd = p.headDim;
+			let kvh = h / (p.nHeads / p.nKvHeads);
+			let qBase = (t * p.nHeads + h) * hd;
+			let last = p.pastLen + t;
+			var jStart = 0u;
+			if (p.window > 0u && last + 1u > p.window) { jStart = last + 1u - p.window; }
+			let lo = jStart + sp * p.chunk;
+			let hi = min(last + 1u, lo + p.chunk); // exclusif ; lo ≥ hi → tranche vide
+			let d0 = lane;
+			let d1 = lane + 64u;
+			if (d0 < hd) { qs[d0] = q[qBase + d0]; }
+			if (d1 < hd) { qs[d1] = q[qBase + d1]; }
+			workgroupBarrier();
+			var m = -3.0e38;
+			var denom = 0.0;
+			var acc0 = 0.0;
+			var acc1 = 0.0;
+			var nChunks = 0u;
+			if (hi > lo) { nChunks = (hi - lo + 63u) / 64u; }
+			for (var c = 0u; c < nChunks; c = c + 1u) {
+				let j = lo + c * 64u + lane;
+				var s = -3.0e38;
+				if (j < hi) {
+					let kB = (j * p.nKvHeads + kvh) * hd;
+					var dot = 0.0;
+					for (var d = 0u; d < hd; d = d + 1u) { dot = dot + qs[d] * k[kB + d]; }
+					s = score(dot);
+				}
+				red[lane] = s;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = max(red[lane], red[lane + off]); }
+					workgroupBarrier();
+				}
+				let newM = max(m, red[0]);
+				workgroupBarrier();
+				let e = select(0.0, exp(s - newM), j < hi);
+				sc[lane] = e;
+				red[lane] = e;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = red[lane] + red[lane + off]; }
+					workgroupBarrier();
+				}
+				let alpha = exp(m - newM);
+				denom = denom * alpha + red[0];
+				m = newM;
+				let nValid = min(64u, hi - lo - c * 64u);
+				let vRow0 = ((lo + c * 64u) * p.nKvHeads + kvh) * hd;
+				let vStride = p.nKvHeads * hd;
+				if (d0 < hd) {
+					var a0 = acc0 * alpha;
+					for (var i = 0u; i < nValid; i = i + 1u) { a0 = a0 + sc[i] * v[vRow0 + i * vStride + d0]; }
+					acc0 = a0;
+				}
+				if (d1 < hd) {
+					var a1 = acc1 * alpha;
+					for (var i = 0u; i < nValid; i = i + 1u) { a1 = a1 + sc[i] * v[vRow0 + i * vStride + d1]; }
+					acc1 = a1;
+				}
+				workgroupBarrier();
+			}
+			let pb = (idx * p.nSplits + sp) * (hd + 2u);
+			if (lane == 0u) { part[pb] = m; part[pb + 1u] = denom; }
+			if (d0 < hd) { part[pb + 2u + d0] = acc0; }
+			if (d1 < hd) { part[pb + 2u + d1] = acc1; }
+		}`,
+
+
+	// Split-K de attention_decode_q8kv (cache int8 : > 1,2 Md de paramètres, ou poids q4/q3). Même
+	// découpage et même sortie partielle qu'attention_decode_split ; la boucle est celle du kernel
+	// q8kv (scale de K hors du produit, poids × scale de V dans `sc`, poids NU dans `red`).
+	attention_decode_q8kv_split: `
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32, window: u32, chunk: u32, nSplits: u32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> kc: array<u32>;
+		@group(0) @binding(3) var<storage, read> ks: array<f32>;
+		@group(0) @binding(4) var<storage, read> vc: array<u32>;
+		@group(0) @binding(5) var<storage, read> vs: array<f32>;
+		@group(0) @binding(6) var<storage, read_write> part: array<f32>;
+		var<workgroup> qs: array<f32, 128>;
+		var<workgroup> sc: array<f32, 64>;
+		var<workgroup> red: array<f32, 64>;
+		fn sbyte(word: u32, b: u32) -> f32 { return f32(i32(word << ((3u - b) * 8u)) >> 24u); }
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = wid.x;
+			let sp = wid.y;
+			let lane = lid.x;
+			let t = idx / p.nHeads;
+			let h = idx % p.nHeads;
+			let hd = p.headDim;
+			let kvh = h / (p.nHeads / p.nKvHeads);
+			let kvDim = p.nKvHeads * hd;
+			let qBase = (t * p.nHeads + h) * hd;
+			let last = p.pastLen + t;
+			var jStart = 0u;
+			if (p.window > 0u && last + 1u > p.window) { jStart = last + 1u - p.window; }
+			let lo = jStart + sp * p.chunk;
+			let hi = min(last + 1u, lo + p.chunk);
+			let d0 = lane;
+			let d1 = lane + 64u;
+			if (d0 < hd) { qs[d0] = q[qBase + d0]; }
+			if (d1 < hd) { qs[d1] = q[qBase + d1]; }
+			workgroupBarrier();
+			var m = -3.0e38;
+			var denom = 0.0;
+			var acc0 = 0.0;
+			var acc1 = 0.0;
+			var nChunks = 0u;
+			if (hi > lo) { nChunks = (hi - lo + 63u) / 64u; }
+			for (var c = 0u; c < nChunks; c = c + 1u) {
+				let j = lo + c * 64u + lane;
+				var s = -3.0e38;
+				if (j < hi) {
+					let eb = j * kvDim + kvh * hd;
+					var raw = 0.0;
+					for (var d = 0u; d < hd; d = d + 1u) { let e = eb + d; raw = raw + qs[d] * sbyte(kc[e >> 2u], e & 3u); }
+					s = score(raw * ks[j * p.nKvHeads + kvh]);
+				}
+				red[lane] = s;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = max(red[lane], red[lane + off]); }
+					workgroupBarrier();
+				}
+				let newM = max(m, red[0]);
+				workgroupBarrier();
+				let e = select(0.0, exp(s - newM), j < hi);
+				red[lane] = e;
+				var ev = 0.0;
+				if (j < hi) { ev = e * vs[j * p.nKvHeads + kvh]; }
+				sc[lane] = ev;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = red[lane] + red[lane + off]; }
+					workgroupBarrier();
+				}
+				let alpha = exp(m - newM);
+				denom = denom * alpha + red[0];
+				m = newM;
+				let nValid = min(64u, hi - lo - c * 64u);
+				let vRow0 = (lo + c * 64u) * kvDim + kvh * hd;
+				if (d0 < hd) {
+					var a0 = acc0 * alpha;
+					for (var i = 0u; i < nValid; i = i + 1u) { let e2 = vRow0 + i * kvDim + d0; a0 = a0 + sc[i] * sbyte(vc[e2 >> 2u], e2 & 3u); }
+					acc0 = a0;
+				}
+				if (d1 < hd) {
+					var a1 = acc1 * alpha;
+					for (var i = 0u; i < nValid; i = i + 1u) { let e2 = vRow0 + i * kvDim + d1; a1 = a1 + sc[i] * sbyte(vc[e2 >> 2u], e2 & 3u); }
+					acc1 = a1;
+				}
+				workgroupBarrier();
+			}
+			let pb = (idx * p.nSplits + sp) * (hd + 2u);
+			if (lane == 0u) { part[pb] = m; part[pb + 1u] = denom; }
+			if (d0 < hd) { part[pb + 2u + d0] = acc0; }
+			if (d1 < hd) { part[pb + 2u + d1] = acc1; }
+		}`,
+
+
+	// Split-K de attention_wide (têtes de 129 à 512 : Gemma 4, Gemma 3, Qwen 3.5) — même découpage,
+	// boucle du kernel large (query entière en mémoire partagée, huit accumulateurs V nommés).
+	attention_wide_split: `
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32, window: u32, chunk: u32, nSplits: u32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> k: array<f32>;
+		@group(0) @binding(3) var<storage, read> v: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> part: array<f32>;
+		var<workgroup> qs: array<f32, 512>;
+		var<workgroup> sc: array<f32, 64>;
+		var<workgroup> red: array<f32, 64>;
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = wid.x;
+			let sp = wid.y;
+			let lane = lid.x;
+			let t = idx / p.nHeads;
+			let h = idx % p.nHeads;
+			let hd = p.headDim;
+			let kvh = h / (p.nHeads / p.nKvHeads);
+			let qBase = (t * p.nHeads + h) * hd;
+			let last = p.pastLen + t;
+			var jStart = 0u;
+			if (p.window > 0u && last + 1u > p.window) { jStart = last + 1u - p.window; }
+			let lo = jStart + sp * p.chunk;
+			let hi = min(last + 1u, lo + p.chunk);
+			for (var d = lane; d < hd; d = d + 64u) { qs[d] = q[qBase + d]; }
+			workgroupBarrier();
+			var m = -3.0e38;
+			var denom = 0.0;
+			var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
+			var a4 = 0.0; var a5 = 0.0; var a6 = 0.0; var a7 = 0.0;
+			let vStride = p.nKvHeads * hd;
+			var nChunks = 0u;
+			if (hi > lo) { nChunks = (hi - lo + 63u) / 64u; }
+			for (var c = 0u; c < nChunks; c = c + 1u) {
+				let j = lo + c * 64u + lane;
+				var s = -3.0e38;
+				if (j < hi) {
+					let kB = (j * p.nKvHeads + kvh) * hd;
+					var qk = 0.0;
+					for (var d = 0u; d < hd; d = d + 4u) {
+						qk = qk + dot(vec4<f32>(qs[d], qs[d + 1u], qs[d + 2u], qs[d + 3u]), vec4<f32>(k[kB + d], k[kB + d + 1u], k[kB + d + 2u], k[kB + d + 3u]));
+					}
+					s = score(qk);
+				}
+				red[lane] = s;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = max(red[lane], red[lane + off]); }
+					workgroupBarrier();
+				}
+				let newM = max(m, red[0]);
+				workgroupBarrier();
+				let e = select(0.0, exp(s - newM), j < hi);
+				sc[lane] = e;
+				red[lane] = e;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = red[lane] + red[lane + off]; }
+					workgroupBarrier();
+				}
+				let alpha = exp(m - newM);
+				denom = denom * alpha + red[0];
+				m = newM;
+				let nValid = min(64u, hi - lo - c * 64u);
+				let vRow0 = ((lo + c * 64u) * p.nKvHeads + kvh) * hd + lane;
+				a0 = a0 * alpha; a1 = a1 * alpha; a2 = a2 * alpha; a3 = a3 * alpha;
+				a4 = a4 * alpha; a5 = a5 * alpha; a6 = a6 * alpha; a7 = a7 * alpha;
+				for (var i = 0u; i < nValid; i = i + 1u) {
+					let w = sc[i];
+					let b = vRow0 + i * vStride;
+					if (lane < hd) { a0 = a0 + w * v[b]; }
+					if (lane + 64u < hd) { a1 = a1 + w * v[b + 64u]; }
+					if (lane + 128u < hd) { a2 = a2 + w * v[b + 128u]; }
+					if (lane + 192u < hd) { a3 = a3 + w * v[b + 192u]; }
+					if (lane + 256u < hd) { a4 = a4 + w * v[b + 256u]; }
+					if (lane + 320u < hd) { a5 = a5 + w * v[b + 320u]; }
+					if (lane + 384u < hd) { a6 = a6 + w * v[b + 384u]; }
+					if (lane + 448u < hd) { a7 = a7 + w * v[b + 448u]; }
+				}
+				workgroupBarrier();
+			}
+			let pb = (idx * p.nSplits + sp) * (hd + 2u) + 2u;
+			if (lane == 0u) { part[pb - 2u] = m; part[pb - 1u] = denom; }
+			if (lane < hd) { part[pb + lane] = a0; }
+			if (lane + 64u < hd) { part[pb + lane + 64u] = a1; }
+			if (lane + 128u < hd) { part[pb + lane + 128u] = a2; }
+			if (lane + 192u < hd) { part[pb + lane + 192u] = a3; }
+			if (lane + 256u < hd) { part[pb + lane + 256u] = a4; }
+			if (lane + 320u < hd) { part[pb + lane + 320u] = a5; }
+			if (lane + 384u < hd) { part[pb + lane + 384u] = a6; }
+			if (lane + 448u < hd) { part[pb + lane + 448u] = a7; }
+		}`,
+
+
+	// Recombinaison des tranches du split-K : un workgroup par (token, tête), une lane par dimension
+	// (pas de 128 : headDim ≤ 512). out = Σ_s e^(m_s−M)·acc_s / Σ_s e^(m_s−M)·somme_s, M = max_s m_s.
+	attention_split_combine: `
+		struct CP { nHeads: u32, headDim: u32, nSplits: u32, nTokens: u32 };
+		@group(0) @binding(0) var<uniform> p: CP;
+		@group(0) @binding(1) var<storage, read> part: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(128)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = wid.x;
+			let hd = p.headDim;
+			let stride = hd + 2u;
+			let base = idx * p.nSplits * stride;
+			var mx = -3.0e38;
+			for (var s = 0u; s < p.nSplits; s = s + 1u) { mx = max(mx, part[base + s * stride]); }
+			var den = 0.0;
+			for (var s = 0u; s < p.nSplits; s = s + 1u) {
+				let b = base + s * stride;
+				den = den + exp(part[b] - mx) * part[b + 1u];
+			}
+			let inv = 1.0 / den;
+			for (var d = lid.x; d < hd; d = d + 128u) {
+				var num = 0.0;
+				for (var s = 0u; s < p.nSplits; s = s + 1u) {
+					let b = base + s * stride;
+					num = num + exp(part[b] - mx) * part[b + 2u + d];
+				}
+				o[idx * hd + d] = num * inv;
+			}
+		}`,
 };

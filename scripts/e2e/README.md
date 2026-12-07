@@ -83,8 +83,10 @@ node scripts/e2e/attn-decode.mjs                         # Qwen3 0.6B : 16 tête
 node scripts/e2e/attn-decode.mjs --load=22 --chunks=128,256
 ```
 
-Relevé du 2026-12-07 (M4) : le kernel du moteur plafonne à 12 Go/s à toute longueur ; split-K/128
-×3 à 512 positions, ×5 au-delà de 1 024 (ROADMAP § 34.7).
+Relevé du 2026-12-07 (M4) : le kernel d'un seul tenant plafonne à 12 Go/s à toute longueur ;
+tranches de 64 : ×1,4 à 96 positions, ×4 à 384-512, ×4,7 à 1 024, ×6,3 à 8 192 — d'où le split-K du
+moteur (`?attnsplit=0` = bras témoin, ROADMAP § 34.7). Les prototypes du banc restent la référence de
+mesure : ils ne lisent pas les kernels `…_split` du moteur.
 
 ### `profile-prefill.mjs` — où part le temps GPU du PREFILL
 

@@ -219,6 +219,13 @@ export class WebGpuEngine {
 	// tête) au lieu d'un thread (kernel `attention`). Gate NON BLOQUANT posé par selfValidate, ou forcé
 	// par ?attnwide=0 → repli sur `attention` (correct partout, 0,4 tok/s à 1,7k de contexte sur le E4B).
 	attnWideOk = true;
+	// SPLIT-K du décodage (ROADMAP § 34.7) : le contexte découpé en tranches de 64 positions, un
+	// workgroup par (token, tête, tranche), puis une passe de recombinaison — au lieu d'un workgroup
+	// par (token, tête) qui balaie seul tout le contexte (12 Go/s sur M4). Couvre les trois kernels de
+	// décodage : f32 (attention_decode), cache int8 (attention_decode_q8kv), têtes larges
+	// (attention_wide). Gate NON BLOQUANT posé par selfValidate (checkAttentionSplit, contre le CPU et
+	// contre les kernels d'un seul tenant), ou forcé par ?attnsplit=0 → kernels d'un seul tenant.
+	attnSplitOk = true;
 	// Poids K-quant NATIFS (Q4_K, Q6_K gardés tels quels en VRAM, GEMV matmul_t_q4k_vec/q6k_vec) :
 	// gate posé par selfValidate, ou forcé par ?kq=0 → les modèles qui en profitent (gemma4Model)
 	// requantifient en int8 comme avant (juste, mais ~1,7× plus d'octets relus par token).
@@ -436,6 +443,10 @@ export class WebGpuEngine {
 			if (urlFlag('attnflash') === '0') {
 				this.attnFlashOk = false;
 				console.warn('[webgpu] attention tuilée flash COUPÉE par ?attnflash=0 : attention_full_wg (K/V relus par jeton)');
+			}
+			if (urlFlag('attnsplit') === '0') {
+				this.attnSplitOk = false;
+				console.warn('[webgpu] attention de décodage découpée (split-K) COUPÉE par ?attnsplit=0 : un workgroup par tête');
 			}
 			if (urlFlag('attnwide') === '0') {
 				this.attnWideOk = false;

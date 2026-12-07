@@ -25,7 +25,7 @@ const NH = Number(arg('heads', 16)), NKV = Number(arg('kv', 8)), HD = Number(arg
 const LAYERS = Number(arg('layers', 28));
 const LS = arg('L', '64,512,1024,2048,4096').split(',').map(Number);
 const ROUNDS = Number(arg('rounds', 20));
-const CHUNKS = arg('chunks', '128,256,512').split(',').map(Number);
+const CHUNKS = arg('chunks', '64,128').split(',').map(Number); // le moteur découpe par 64 (§ 34.7)
 // --load=<Mo> : avant chaque attention, une passe qui LIT <Mo> de « poids » (une couche de Qwen3
 // 0.6B Q8_0 ≈ 22 Mo) et dont l'attention dépend — le GPU est alors chargé comme dans un vrai forward
 // (un GPU presque vide baisse sa fréquence : le kernel seul y paraît plus lent qu'en vrai).

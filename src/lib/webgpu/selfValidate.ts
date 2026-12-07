@@ -10,7 +10,7 @@ import { f16ToF32, f32ToF16, conv3dCpu, ltxNormActCpu, ltxD2sCpu, ltxUnpatchifyC
 import type { WebGpuEngine } from './kernels';
 import { makeKit } from './validate/kit';
 import { checkMatmul, checkGemvMulti } from './validate/matmul';
-import { checkElementwise, checkRope, checkAttention, checkRmsnormVec, checkLayerForward, checkAttentionWide } from './validate/transformer';
+import { checkElementwise, checkRope, checkAttention, checkAttentionSplit, checkRmsnormVec, checkLayerForward, checkAttentionWide } from './validate/transformer';
 import { checkTopKPar, checkDecodePath } from './validate/decode';
 import { checkDequant, checkNativeKQuant, checkPq2 } from './validate/quant';
 import { checkRwkv, checkLfm2, checkQwen35, checkGemma4, checkMoe, checkK2h, checkSpark, checkLfm3 } from './validate/archs';
@@ -26,6 +26,7 @@ export async function selfValidate(eng: WebGpuEngine): Promise<boolean> {
 	if (!(await checkElementwise(eng, kit))) return false;
 	if (!(await checkRope(eng, kit))) return false;
 	if (!(await checkAttention(eng, kit))) return false;
+	if (!(await checkAttentionSplit(eng, kit))) return false;
 	if (!(await checkRmsnormVec(eng, kit))) return false;
 	if (!(await checkTopKPar(eng, kit))) return false;
 	if (!(await checkLayerForward(eng, kit))) return false;

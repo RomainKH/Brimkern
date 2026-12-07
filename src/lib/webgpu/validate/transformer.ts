@@ -404,6 +404,80 @@ export async function checkLayerForward(eng: WebGpuEngine, kit: Kit): Promise<bo
 	return true;
 }
 
+// Split-K du décodage (ROADMAP § 34.7) — gate NON BLOQUANT : un échec pose attnSplitOk=false et le
+// moteur garde les kernels d'un seul tenant (plus lents à contexte long, corrects). Passe par le VRAI
+// point d'entrée (recAttention / recAttentionQ8) et vérifie d'abord que le plan découpe : sans ça, une
+// forme sous le seuil validerait l'ancien chemin sans le dire. Les échelles sont choisies pour un
+// softmax PIQUÉ (une recombinaison fausse — poids e^(m_s − M) oubliés — y donne des écarts d'ordre 1 ;
+// sur un softmax plat elle passerait sous la tolérance). Formes : Qwen3 0.6B réelle (16/8, 128) à 700
+// de contexte, dernière tranche partielle ; Qwen 0.5B (14/2, 64) ; vérification spéculative (nT = 7) ;
+// fenêtre glissante + softcap (tranches vides pour les premiers tokens) ; 128 (token, tête) à 2 500 de
+// contexte (tranches élargies au-delà du plafond) ; têtes larges 256/512 ; cache int8 contre
+// attention_q8kv (validé contre le CPU dans checkAttention). Appelé juste après checkAttention : les
+// sections suivantes (forward de couche, archis) passent ensuite par le split-K VALIDÉ.
+export async function checkAttentionSplit(eng: WebGpuEngine, kit: Kit): Promise<boolean> {
+	if (!eng.attnSplitOk) return true;
+	const { rand, closeRel } = kit;
+	const G = globalThis as any;
+	const up = (a: Float32Array | Uint32Array) => { const b = eng.storage(a.byteLength); eng.device.queue.writeBuffer(b, 0, a); return b; };
+	const runRec = async (outLen: number, record: (enc: GPUAny, trash: GPUAny[]) => GPUAny): Promise<Float32Array> => {
+		const trash: GPUAny[] = [];
+		const enc = eng.device.createCommandEncoder();
+		const out = record(enc, trash);
+		const read = eng.device.createBuffer({ size: outLen * 4, usage: G.GPUBufferUsage.COPY_DST | G.GPUBufferUsage.MAP_READ });
+		enc.copyBufferToBuffer(out, 0, read, 0, outLen * 4);
+		eng.device.queue.submit([enc.finish()]);
+		await read.mapAsync(G.GPUMapMode.READ);
+		const r = new Float32Array(read.getMappedRange().slice(0));
+		read.unmap(); read.destroy();
+		eng.release(trash);
+		return r;
+	};
+	let bad: string | null = null;
+	try {
+		for (const c of [
+			{ nT: 1, nH: 16, nKv: 8, hd: 128, past: 700, sc: undefined as number | undefined, cap: 0, win: 0 },
+			{ nT: 1, nH: 16, nKv: 8, hd: 128, past: 700, sc: 0.5, cap: 0, win: 0 },
+			{ nT: 1, nH: 14, nKv: 2, hd: 64, past: 300, sc: 1.0, cap: 0, win: 0 },
+			{ nT: 7, nH: 16, nKv: 8, hd: 128, past: 400, sc: 0.5, cap: 0, win: 0 },
+			{ nT: 3, nH: 4, nKv: 2, hd: 64, past: 600, sc: 0.3, cap: 5.0, win: 256 },
+			{ nT: 8, nH: 16, nKv: 2, hd: 32, past: 2500, sc: 1.0, cap: 0, win: 0 },
+			{ nT: 1, nH: 8, nKv: 2, hd: 256, past: 700, sc: 0.25, cap: 0, win: 512 },
+			{ nT: 1, nH: 8, nKv: 2, hd: 512, past: 300, sc: 0.2, cap: 0, win: 0 },
+			{ nT: 4, nH: 16, nKv: 4, hd: 256, past: 200, sc: 0.25, cap: 0, win: 0 },
+		]) {
+			const kvLen = c.past + c.nT;
+			const tag = `nT=${c.nT} têtes=${c.nH}/${c.nKv} hd=${c.hd} contexte=${kvLen}${c.win ? ` fenêtre=${c.win}` : ''}`;
+			if (!eng.attnSplitPlan(c.nT, c.nH, c.hd, kvLen, c.win)) { bad = `plan absent (${tag})`; break; }
+			const q = rand(c.nT * c.nH * c.hd), k = rand(kvLen * c.nKv * c.hd), v = rand(kvLen * c.nKv * c.hd);
+			const qb = up(q), kb = up(k), vb = up(v);
+			const got = await runRec(c.nT * c.nH * c.hd, (enc, trash) => eng.recAttention(enc, trash, qb, kb, vb, c.nT, c.nH, c.nKv, c.hd, kvLen, c.past, c.sc, c.cap, c.win));
+			eng.release([qb, kb, vb]);
+			if (!closeRel(got, attentionCpu(q, k, v, c.nT, c.nH, c.nKv, c.hd, c.past, c.sc, c.cap, c.win), 1e-3)) { bad = tag; break; }
+		}
+		if (!bad) for (const c of [
+			{ nT: 1, nH: 16, nKv: 8, hd: 128, past: 700, win: 0 },
+			{ nT: 5, nH: 14, nKv: 2, hd: 64, past: 300, win: 128 },
+		]) {
+			const kvLen = c.past + c.nT;
+			const tag = `int8 nT=${c.nT} hd=${c.hd} contexte=${kvLen}${c.win ? ` fenêtre=${c.win}` : ''}`;
+			if (!eng.attnSplitPlan(c.nT, c.nH, c.hd, kvLen, c.win)) { bad = `plan absent (${tag})`; break; }
+			const q = rand(c.nT * c.nH * c.hd), k = rand(kvLen * c.nKv * c.hd), v = rand(kvLen * c.nKv * c.hd);
+			for (let i = 0; i < q.length; i++) q[i] *= 4; // softmax piqué (échelle par défaut 1/√hd)
+			const kq = await eng.quantizeKvReadback(k, kvLen, c.nKv, c.hd);
+			const vq = await eng.quantizeKvReadback(v, kvLen, c.nKv, c.hd);
+			const bufs = [up(q), up(kq.codes), up(kq.scales), up(vq.codes), up(vq.scales)];
+			const got = await runRec(c.nT * c.nH * c.hd, (enc, trash) => eng.recAttentionQ8(enc, trash, bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], c.nT, c.nH, c.nKv, c.hd, kvLen, c.past, undefined, 0, c.win));
+			eng.release(bufs);
+			const ref = await eng.attentionQ8Kv(q, kq.codes, kq.scales, vq.codes, vq.scales, c.nT, c.nH, c.nKv, c.hd, c.past, undefined, 0, c.win);
+			if (!closeRel(got, ref, 1e-3)) { bad = tag; break; }
+		}
+	} catch (e) { bad = String(e); }
+	if (bad) { eng.attnSplitOk = false; console.error(`[selfValidate] attention de décodage découpée (split-K) KO (${bad}) : repli sur un workgroup par tête.`); }
+	else console.log('[selfValidate] attention split-K OK (f32, int8, têtes 64-512, fenêtre, softcap, nT ≤ 8, tranches élargies)');
+	return true;
+}
+
 // attention large, formes réelles Gemma 4 (gate non bloquant).
 export async function checkAttentionWide(eng: WebGpuEngine, kit: Kit): Promise<boolean> {
 	const { rand } = kit;
@@ -411,39 +485,45 @@ export async function checkAttentionWide(eng: WebGpuEngine, kit: Kit): Promise<b
 	// échelle 1), Qwen 3.5 (256, GQA 16/4) et un softcap, en décodage (nT = 1) et en prefill, avec
 	// plus de 64 positions pour traverser plusieurs tuiles du softmax en ligne. Échec → repli sur
 	// `attention`, jamais d'erreur à l'écran.
-	if (eng.attnWideOk) {
-		const rel = (x: Float32Array, y: Float32Array) => x.length === y.length && x.every((v, i) => Math.abs(v - y[i]) <= 1e-3 * (1 + Math.abs(y[i])));
-		const G = globalThis as any;
-		const up = (a: Float32Array) => { const b = eng.storage(a.byteLength); eng.device.queue.writeBuffer(b, 0, a); return b; };
-		let bad: string | null = null;
-		try {
-			for (const c of [
-				{ hd: 256, nH: 8, nKv: 2, win: 512, nT: 1, past: 700, sc: 1.0, cap: 0 },
-				{ hd: 512, nH: 8, nKv: 2, win: 0, nT: 1, past: 130, sc: 1.0, cap: 0 },
-				{ hd: 512, nH: 8, nKv: 2, win: 0, nT: 5, past: 70, sc: 1.0, cap: 0 },
-				{ hd: 256, nH: 8, nKv: 2, win: 40, nT: 7, past: 90, sc: 1.0, cap: 0 },
-				{ hd: 256, nH: 16, nKv: 4, win: 0, nT: 3, past: 66, sc: 1 / 16, cap: 0 },
-				{ hd: 256, nH: 4, nKv: 1, win: 0, nT: 2, past: 10, sc: 1 / 16, cap: 5.0 },
-			]) {
-				const kvLen = c.past + c.nT;
-				const q = rand(c.nT * c.nH * c.hd), k = rand(kvLen * c.nKv * c.hd), v = rand(kvLen * c.nKv * c.hd);
-				const qb = up(q), kb = up(k), vb = up(v);
-				const trash: GPUAny[] = [];
-				const enc = eng.device.createCommandEncoder();
-				const out = eng.recAttention(enc, trash, qb, kb, vb, c.nT, c.nH, c.nKv, c.hd, kvLen, c.past, c.sc, c.cap, c.win);
-				const n = c.nT * c.nH * c.hd;
-				const read = eng.device.createBuffer({ size: n * 4, usage: G.GPUBufferUsage.COPY_DST | G.GPUBufferUsage.MAP_READ });
-				enc.copyBufferToBuffer(out, 0, read, 0, n * 4);
-				eng.device.queue.submit([enc.finish()]);
-				await read.mapAsync(G.GPUMapMode.READ);
-				const got = new Float32Array(read.getMappedRange().slice(0));
-				read.unmap(); read.destroy();
-				eng.release([...trash, qb, kb, vb]);
-				if (!rel(got, attentionCpu(q, k, v, c.nT, c.nH, c.nKv, c.hd, c.past, c.sc, c.cap, c.win))) { bad = `hd=${c.hd} nT=${c.nT} past=${c.past} fenêtre=${c.win}`; break; }
-			}
-		} catch (e) { bad = String(e); }
-		if (bad) { eng.attnWideOk = false; console.error(`[selfValidate] attention large KO (${bad}) : repli sur le kernel un-thread-par-tête.`); }
-		else console.log('[selfValidate] attention large OK (têtes 256/512, fenêtre, GQA, softcap, décodage + prefill)');
-	}
+	// Split-K coupé le temps de ce test : ses formes de décodage (contexte 701, 131…) passeraient
+	// sinon par attention_wide_split, et attention_wide — le repli — ne serait plus vérifié du tout.
+	const split = eng.attnSplitOk;
+	eng.attnSplitOk = false;
+	try {
+		if (eng.attnWideOk) {
+			const rel = (x: Float32Array, y: Float32Array) => x.length === y.length && x.every((v, i) => Math.abs(v - y[i]) <= 1e-3 * (1 + Math.abs(y[i])));
+			const G = globalThis as any;
+			const up = (a: Float32Array) => { const b = eng.storage(a.byteLength); eng.device.queue.writeBuffer(b, 0, a); return b; };
+			let bad: string | null = null;
+			try {
+				for (const c of [
+					{ hd: 256, nH: 8, nKv: 2, win: 512, nT: 1, past: 700, sc: 1.0, cap: 0 },
+					{ hd: 512, nH: 8, nKv: 2, win: 0, nT: 1, past: 130, sc: 1.0, cap: 0 },
+					{ hd: 512, nH: 8, nKv: 2, win: 0, nT: 5, past: 70, sc: 1.0, cap: 0 },
+					{ hd: 256, nH: 8, nKv: 2, win: 40, nT: 7, past: 90, sc: 1.0, cap: 0 },
+					{ hd: 256, nH: 16, nKv: 4, win: 0, nT: 3, past: 66, sc: 1 / 16, cap: 0 },
+					{ hd: 256, nH: 4, nKv: 1, win: 0, nT: 2, past: 10, sc: 1 / 16, cap: 5.0 },
+				]) {
+					const kvLen = c.past + c.nT;
+					const q = rand(c.nT * c.nH * c.hd), k = rand(kvLen * c.nKv * c.hd), v = rand(kvLen * c.nKv * c.hd);
+					const qb = up(q), kb = up(k), vb = up(v);
+					const trash: GPUAny[] = [];
+					const enc = eng.device.createCommandEncoder();
+					const out = eng.recAttention(enc, trash, qb, kb, vb, c.nT, c.nH, c.nKv, c.hd, kvLen, c.past, c.sc, c.cap, c.win);
+					const n = c.nT * c.nH * c.hd;
+					const read = eng.device.createBuffer({ size: n * 4, usage: G.GPUBufferUsage.COPY_DST | G.GPUBufferUsage.MAP_READ });
+					enc.copyBufferToBuffer(out, 0, read, 0, n * 4);
+					eng.device.queue.submit([enc.finish()]);
+					await read.mapAsync(G.GPUMapMode.READ);
+					const got = new Float32Array(read.getMappedRange().slice(0));
+					read.unmap(); read.destroy();
+					eng.release([...trash, qb, kb, vb]);
+					if (!rel(got, attentionCpu(q, k, v, c.nT, c.nH, c.nKv, c.hd, c.past, c.sc, c.cap, c.win))) { bad = `hd=${c.hd} nT=${c.nT} past=${c.past} fenêtre=${c.win}`; break; }
+				}
+			} catch (e) { bad = String(e); }
+			if (bad) { eng.attnWideOk = false; console.error(`[selfValidate] attention large KO (${bad}) : repli sur le kernel un-thread-par-tête.`); }
+			else console.log('[selfValidate] attention large OK (têtes 256/512, fenêtre, GQA, softcap, décodage + prefill)');
+		}
+	} finally { eng.attnSplitOk = split; }
 	return true;
 }

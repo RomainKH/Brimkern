@@ -250,9 +250,45 @@ export function recRopeFactors(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[],
 	return out;
 }
 
+// SPLIT-K du décodage (ROADMAP § 34.7) — le plan : tranches de 64 positions (mesuré meilleur que 128
+// à toutes les longueurs, 96 → 8 192, banc scripts/e2e/attn-decode.mjs), élargies par multiples de
+// 64 seulement quand il faudrait plus de tranches que le plafond. Le plafond borne la grille à ~4 096
+// workgroups (et le tampon partiel à ~8 Mo pour des têtes de 512) : de quoi remplir n'importe quel
+// GPU. null → kernel d'un seul tenant : gate tombé, régime prefill (≥ 256 (token, tête), où le
+// parallélisme ne manque pas), ou une seule tranche (contexte ≤ 64 : rien à découper).
+// `span` = la plus longue plage vue par un token : tout le cache, ou la fenêtre glissante.
+export function attnSplitPlan(this: WebGpuEngine, nTokens: number, nHeads: number, headDim: number, kvLen: number, window = 0): { chunk: number; nSplits: number } | null {
+	if (!this.attnSplitOk || nTokens * nHeads >= 256 || headDim > 512) return null;
+	const span = window > 0 ? Math.min(kvLen, window) : kvLen;
+	const maxSplits = Math.max(1, Math.min(256, Math.floor(4096 / (nTokens * nHeads))));
+	const chunk = 64 * Math.ceil(span / (64 * maxSplits));
+	const nSplits = Math.ceil(span / chunk);
+	return nSplits >= 2 ? { chunk, nSplits } : null;
+}
+
+// Enregistre les deux passes du split-K : `kernel` (une des trois variantes …_split) sur la grille
+// (token·tête, tranche), qui écrit l'état partiel de chaque tranche, puis la recombinaison dans `out`.
+// `p` est l'uniforme d'attention (attnUniform, 48 o) : chunk et nSplits y sont posés aux octets 36-43.
+export function recAttnSplit(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[], kernel: string, p: GPUAny, inputs: GPUAny[], out: GPUAny, nTokens: number, nHeads: number, headDim: number, plan: { chunk: number; nSplits: number }): void {
+	this.device.queue.writeBuffer(p, 36, new Uint32Array([plan.chunk, plan.nSplits]));
+	const part = this.storage(nTokens * nHeads * plan.nSplits * (headDim + 2) * 4);
+	this.recordPass(enc, kernel, [p, ...inputs, part], [nTokens * nHeads, plan.nSplits, 1]);
+	const pc = this.uniform([nHeads, headDim, plan.nSplits, nTokens]);
+	this.recordPass(enc, 'attention_split_combine', [pc, part, out], [nTokens * nHeads, 1, 1]);
+	trash.push(part, pc);
+}
+
 export function recAttention(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[], q: GPUAny, k: GPUAny, v: GPUAny, nTokens: number, nHeads: number, nKvHeads: number, headDim: number, kvLen: number, pastLen: number, scale?: number, softcap = 0, window = 0): GPUAny {
 	const p = this.attnUniform(nTokens, nHeads, nKvHeads, headDim, kvLen, pastLen, scale ?? 1 / Math.sqrt(headDim), softcap, window);
 	const out = this.storage(nTokens * nHeads * headDim * 4);
+	// Décodage à contexte > 64 : split-K d'abord (attnSplitPlan dit quand). Têtes ≤ 128 → la boucle
+	// d'attention_decode ; 129-512 (multiples de 4) → celle d'attention_wide.
+	const plan = this.attnSplitPlan(nTokens, nHeads, headDim, kvLen, window);
+	if (plan && (headDim <= 128 || headDim % 4 === 0)) {
+		this.recAttnSplit(enc, trash, headDim <= 128 ? 'attention_decode_split' : 'attention_wide_split', p, [q, k, v], out, nTokens, nHeads, headDim, plan);
+		trash.push(p, out);
+		return out;
+	}
 	// Trois kernels, une seule math. Décodage (peu de (token, tête) → l'ancien kernel n'occupait
 	// que nTokens·nHeads lanes) : un workgroup PAR (token, tête), softmax en ligne — le coût par
 	// token restait linéaire en contexte mais tournait sur ~1 % du GPU (1 t/s mobile à contexte
@@ -288,8 +324,11 @@ export function recAttentionQ8(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[],
 	const out = this.storage(nTokens * nHeads * headDim * 4);
 	// Même bascule décodage/prefill (+ replis attnDecodeOk / attnPrefillOk) que recAttention —
 	// voir là-bas. Le tuilage compte encore plus ici : le cache int8 est le chemin des contextes
-	// LONGS, où le balayage de K/V est justement le poste dominant.
-	if (this.attnDecodeOk && nTokens * nHeads < 256 && headDim <= 128) {
+	// LONGS, où le balayage de K/V est justement le poste dominant. Split-K d'abord, comme là-bas.
+	const plan = headDim <= 128 ? this.attnSplitPlan(nTokens, nHeads, headDim, kvLen, window) : null;
+	if (plan) {
+		this.recAttnSplit(enc, trash, 'attention_decode_q8kv_split', p, [q, kc, ks, vc, vs], out, nTokens, nHeads, headDim, plan);
+	} else if (this.attnDecodeOk && nTokens * nHeads < 256 && headDim <= 128) {
 		this.recordPass(enc, 'attention_decode_q8kv', [p, q, kc, ks, vc, vs, out], [nTokens * nHeads, 1, 1]);
 	} else if (this.attnPrefillOk && headDim <= 128) {
 		this.recordPass(enc, 'attention_prefill_q8kv', [p, q, kc, ks, vc, vs, out], [Math.ceil(nTokens / 4) * nHeads, 1, 1]);
