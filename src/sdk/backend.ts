@@ -16,9 +16,9 @@
 // suivant » à chaque itération) : ce serait un aller-retour de messages par token, c'est-à-dire
 // remplacer un readback par deux sauts de thread. On fait traverser LE TOUR ENTIER — une requête,
 // un flux de textes cumulés en retour. C'est aussi pour ça que l'application (src/app/ChatApp.tsx)
-// n'est pas encore derrière ce contrat : sa boucle appelle `topKKV`/`logitsKV` PAR TOKEN et
-// entrelace outils, recherche web et vision — la déporter demande de déplacer la boucle, pas le
-// modèle. Cf. l'entrée de ROADMAP.
+// n'est pas encore derrière ce contrat : sa boucle (generateReply, src/app/chatTurn.ts) appelle
+// `topKKV`/`logitsKV` PAR TOKEN et entrelace outils, recherche web et vision — la déporter demande
+// de déplacer la boucle, pas le modèle. Cf. l'entrée de ROADMAP.
 
 import type { Msg, LoadProgress } from './engineCore';
 

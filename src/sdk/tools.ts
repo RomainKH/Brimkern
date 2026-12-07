@@ -115,7 +115,7 @@ export async function runTools(tools: ToolInput[], question: string, fr: boolean
 
 /**
  * Le bloc injecté dans le tour utilisateur — même forme que la calculatrice de l'app
- * (ChatApp.tsx), validée en prod sur le même modèle par défaut : des crochets, la consigne
+ * (src/app/chatTurn.ts, augmentTurn), validée en prod sur le même modèle par défaut : des crochets, la consigne
  * « exacts, tels quels », les faits.
  */
 export function formatToolBlock(notes: ToolNote[], fr: boolean): string {

@@ -17,10 +17,9 @@ import {
 import { cachedModelUrls, pruneRedundantRanges } from '@/lib/storage';
 import { TOKENIZER_PRESETS, findPresetByUrl, type ArchType } from '@/lib/presets';
 import { cacheUrl } from '@/lib/hfCacheKey';
-import { stripTurnMarkers, formatPrompt, isStopToken, declaredStopIds, templateWritesBos, THINK_BUDGETS, type ReflectionLevel, finDirecteSurThink } from '@/lib/chatFormat';
+import { formatPrompt, declaredStopIds, templateWritesBos, type ReflectionLevel } from '@/lib/chatFormat';
 import { MOBILE_BRIK_URL, QWEN_MOBILE_BRIK_URL, IMAGE_BRIK, VIDEO_BRIK, VIDEO_MOTION, VIDEO_STEPS_DEFAULT, VIDEO_INTERP_DEFAULT, LTX_BRIK, TAESD_DECODER, SD_TURBO_REV, pickAutoPrecision, PREC_LABEL } from '@/lib/modelCatalog';
-import { sampleNextToken, sampleFromTopK } from '@/lib/webgpu/sampling';
-import { detectCalcs, formatCalc, currentDateLine } from '@/lib/localTools';
+import { currentDateLine } from '@/lib/localTools';
 import { listConversations, type Conversation } from '@/lib/chatStore';
 import StoragePanel from './StoragePanel';
 import OptionsPanel from './OptionsPanel';
@@ -45,6 +44,7 @@ import type { QuickModelOption } from './QuickModelPicker';
 import { ChatMessages } from './ChatMessages';
 import { useConversations } from './useConversations';
 import { useDevConsole } from './useDevConsole';
+import { augmentTurn, buildTurnPrompt, turnFlags, tokenizePrompt, planKvReuse, runInfoLabel, generateReply } from './chatTurn';
 import { planImage, isNativeHighRes, type ImageGenerator, type ImageRatio, type ImageQuality } from '@/lib/webgpu/diffusion/imageGen';
 import type { VideoGenerator } from '@/lib/webgpu/video/videoGen';
 import type { WebGpuEngine as WebGpuEngineT } from '@/lib/webgpu/kernels';
@@ -52,14 +52,6 @@ import type { VisionSession as VisionSessionT } from '@/lib/webgpu/vision/qwen2v
 import { nextMsgId } from './ids';
 import { CONTEXT_SOFT_CAP, approxTokens, type PastedAttachment, type QueuedMessage } from './composer-shared';
 import type { Message } from './types';
-
-// Decoding params for the chat loop. Greedy argmax loops on small quantized models; a repetition
-// penalty + light sampling keeps replies varied and breaks the "same sentence forever" failure.
-// Tightened from (0.7 / 40 / 0.9): a 0.5B Qwen is heavily Chinese-trained, so at higher temp/top-p a
-// stray CJK token occasionally survives the tail and lands mid-answer in a Latin-script reply. Lower
-// temp + tighter top-k/top-p cut that tail. Won't fully vanish (it's model capacity), but far rarer.
-const SAMPLING = { temperature: 0.6, topK: 30, topP: 0.85, repetitionPenalty: 1.15 } as const;
-const REPEAT_WINDOW = 64; // how many recent tokens the repetition penalty looks back over
 
 // Sentinel "model URL" marking a conversation as an image (text→image) session, so auto-resume loads
 // the image model instead of trying to fetch it as an LLM (no real URL — PRESET_MODELS won't match it).
@@ -1661,431 +1653,26 @@ function App() {
 
     const assistantMsgId = nextMsgId();
     setMessages(prev => [...prev, { id: assistantMsgId, role: 'assistant', content: '' }]);
-    
+
+    // Le contenu de la bulle de réponse seul (étape en cours, progression du prefill, texte).
+    const show = (content: string) => setMessages(prev => prev.map(m => m.id === assistantMsgId ? { ...m, content } : m));
+
     try {
       // NB : pas de activeModel.reset() ici — le cache KV du tour précédent est réutilisé (préfixe
       // commun). L'engine se réinitialise seul quand on démarre une session neuve (pastLen 0).
-
-      // Recherche web opt-in : la question part vers Wikipédia, les extraits sont injectés dans le
-      // TOUR COURANT du prompt uniquement (le message affiché et l'historique gardent le texte brut,
-      // donc le préfixe KV des tours passés reste réutilisable). RAG minimal, pas de tool-calling —
-      // fiable même sur un petit modèle. Échec de recherche → réponse sans contexte, jamais bloquant.
-      let modelText = text;
-      let webNote = '';
-      if (webSearchOn) {
-        setMessages(prev => prev.map(m => m.id === assistantMsgId ? { ...m, content: t('🌐 Searching the web…', '🌐 Recherche web…') } : m));
-        const { searchWeb } = await import('@/lib/webSearch');
-        const results = await searchWeb(text, locale === 'fr' ? 'fr' : 'en');
-        if (results.length) {
-          modelText = `${text}\n\n[Contexte issu d'une recherche web (Wikipédia). Appuie-toi sur ces extraits et cite tes sources :]\n` +
-            results.map((r, i) => `(${i + 1}) ${r.title} : ${r.extract}\nSource : ${r.url}`).join('\n');
-          webNote = ` · 🌐 ${results.length} ${results.length > 1 ? t('Wikipedia sources', 'sources Wikipédia') : t('Wikipedia source', 'source Wikipédia')}`;
-        }
-        setMessages(prev => prev.map(m => m.id === assistantMsgId ? { ...m, content: '' } : m));
-      }
-
-      // Lecture d'un lien collé (opt-in) : le texte de la page est injecté dans le tour courant.
-      if (urlReadOn) {
-        const urlMatch = text.match(/https?:\/\/[^\s)>"']+/);
-        if (urlMatch) {
-          setMessages(prev => prev.map(m => m.id === assistantMsgId ? { ...m, content: t('🔗 Reading the link…', '🔗 Lecture du lien…') } : m));
-          const { readUrl } = await import('@/lib/webSearch');
-          const page = await readUrl(urlMatch[0]);
-          if (page) {
-            modelText += `\n\n[Contenu de la page ${page.url} :]\n${page.content}`;
-            webNote += t(' · 🔗 link read', ' · 🔗 lien lu');
-          }
-          setMessages(prev => prev.map(m => m.id === assistantMsgId ? { ...m, content: '' } : m));
-        }
-      }
-
-      // Calculatrice locale : les expressions détectées sont évaluées EXACTEMENT côté CPU et le
-      // résultat injecté — les petits modèles se trompent systématiquement en arithmétique.
-      if (localToolsOn) {
-        const calcs = detectCalcs(text);
-        if (calcs.length) {
-          modelText += `\n\n[Calculatrice. Résultats exacts, utilise-les tels quels : ${calcs.map((c) => `${c.expr} = ${formatCalc(c.value)}`).join(' ; ')}]`;
-          webNote += t(' · 🧮 calc', ' · 🧮 calcul');
-        }
-      }
-
-      // Filter out errors and welcome message for prompt history
-      const prevHistory = messages
-        .filter(m => !m.isError && m.id !== 'welcome')
-        .map(m => ({ role: m.role, content: m.content }));
-      
-      // Qwen 3.5 : son gabarit OUVRE la réflexion (« <think>\n »). « Direct » passe par la convention
-      // « /no_think » que formatPrompt traduit en bloc vide — ajouter un 2e bloc derrière, comme pour
-      // Qwen 3, laisserait le premier ouvert et la réflexion s'afficherait en clair.
-      const q35Direct = (modelArchType === 'qwen35' || modelArchType === 'lfm3') && reflectionLevel === 'off'; // LFM3 : même convention
-      const chatHistory = [...prevHistory, { role: 'user' as const, content: q35Direct ? `${modelText} /no_think` : modelText }];
-      let prompt = formatPrompt(chatHistory, modelArchType, systemPrompt);
-
-      // Reflection budget (reasoning models only). 'off' prefills an empty <think></think> so the
-      // model answers directly; otherwise we allow `thinkBudget` tokens of reasoning, then force a
-      // close. Non-reasoning archs ignore all of this (thinkBudget stays 0).
-      // Le budget de réponse (maxTokens) est STRICTEMENT DÉCOUPLÉ du budget de réflexion :
-      // le modèle dispose de l'intégralité de maxTokens pour sa réponse une fois <think> fermé.
-      const isReasoning = modelArchType === 'deepseek' || modelArchType === 'qwen3' || modelArchType === 'qwen35' || modelArchType === 'lfm3'; // <think> natif, même budget
-      const thinkBudget = isReasoning ? THINK_BUDGETS[reflectionLevel] : 0;
-      if (isReasoning && reflectionLevel === 'off' && !q35Direct) prompt += '<think>\n\n</think>\n\n';
-      // Token ids that close the thinking phase (no BOS/specials), tokenized lazily on first use.
-      let closeThinkIds: number[] | null = null;
-      const getCloseThinkIds = async (): Promise<number[]> => {
-        if (!closeThinkIds) {
-          const enc = await activeTokenizer('\n</think>\n\n', { add_special_tokens: false });
-          closeThinkIds = Array.from(enc.input_ids.data as ArrayLike<number | bigint>, (v) => Number(v));
-        }
-        return closeThinkIds;
-      };
-      let thinkClosed = !isReasoning || reflectionLevel === 'off';
-      let answerStartIndex = thinkClosed ? 0 : -1;
-
-      // 1. Encode prompt. transformers v4 returns input_ids as a BigInt64Array, so coerce each
-      // id to a plain Number — the WebGPU engine indexes with it (BigInt × Number would throw).
-      // Cache inter-tours (tokCacheRef) : si le prompt courant étend celui du tour précédent, seul
-      // le delta est tokenisé (add_special_tokens:false — les spéciaux éventuels sont déjà dans le
-      // préfixe caché). Le token à la couture peut différer de la tokenisation canonique (fusion BPE
-      // à travers la frontière) mais décode EXACTEMENT le même texte, et le préfixe KV compare `fed`
-      // à nos propres ids → cohérent par construction. Tout mismatch (conv chargée, injection web au
-      // tour passé, régénération) retombe sur la tokenisation complète. Kill-switch : ?tokcache=0.
-      const toIds = (enc: { input_ids: { data: ArrayLike<number | bigint> } }) =>
-        Array.from(enc.input_ids.data, (v) => Number(v));
-      const tokCacheOn = new URLSearchParams(window.location.search).get('tokcache') !== '0';
-      const tokCache = tokCacheRef.current;
-      let promptTokens: number[];
-      if (tokCacheOn && tokCache && tokCache.tok === activeTokenizer && prompt.length > tokCache.prompt.length && prompt.startsWith(tokCache.prompt)) {
-        const delta = await activeTokenizer(prompt.slice(tokCache.prompt.length), { add_special_tokens: false });
-        promptTokens = tokCache.tokens.concat(toIds(delta));
-      } else {
-        // add_special_tokens : FAUX quand le template écrit déjà le début de séquence (llama3
-        // « <|begin_of_text|> », mistral3 « <s> ») — sinon le tokenizer en ajoute un SECOND et la
-        // sortie part en charabia (cf. templateWritesBos). Vrai partout ailleurs : les templates
-        // ChatML/Gemma comptent justement sur le tokenizer pour le poser.
-        promptTokens = toIds(await activeTokenizer(prompt, { add_special_tokens: !templateWritesBos(modelArchType) }));
-      }
-      // Gemma est très sensible au <bos> (id 2) en tête : son template ne l'ajoute pas et le tokenizer
-      // ne le fait pas toujours. Sans lui, Gemma part en rambling incohérent. On l'ajoute si absent.
-      if (modelArchType === 'gemma' && promptTokens[0] !== 2) {
-        promptTokens.unshift(2);
-        console.warn('[brimkern] Gemma : <bos> (2) absent du prompt → ajouté en tête.');
-      }
-      // Mémorise la tokenisation APRÈS l'éventuel <bos> (le préfixe string reste valable : au tour
-      // suivant, les tokens cachés commencent déjà par 2 → le check ci-dessus ne double rien).
-      tokCacheRef.current = { tok: activeTokenizer, prompt, tokens: promptTokens };
-
-      // 2. Prefill phase — incrémental : on ne (re)calcule que les tokens ABSENTS du cache KV.
-      // Au tour N, le prompt = préfixe déjà en cache (tours précédents) + nouveau tour → coût
-      // O(nouveau message) au lieu de O(historique entier). Sur mobile (~10 t/s de prefill), le
-      // re-prefill complet doublait le temps de réponse dès le 2e message.
-      // Kill-switches de diagnostic (régression device-specific, surtout mobile) :
-      //   ?kvreuse=0  → désactive la réutilisation KV inter-tours (session neuve à chaque message)
-      //   ?gputopk=0  → revient au sampling CPU plein-vocab (readback complet des logits)
-      const dbg = new URLSearchParams(window.location.search);
-      const kvReuseOn = dbg.get('kvreuse') !== '0';
-      // GPU top-k désactivable par URL ET auto-désactivé si le self-test l'a jugé cassé sur ce GPU
-      // (topKOk=false → repli CPU plein-vocab, plus lent mais toujours correct).
-      const gpuTopkOn = dbg.get('gputopk') !== '0' && activeEngine?.topKOk !== false;
-
-      const prevSess = kvSessRef.current;
-      let sessionId = Date.now().toString();
-      let fed: number[] = [];
-      let pastLen = 0;
-      if (kvReuseOn && prevSess && prevSess.model === activeModel && prevSess.fed.length > 0) {
-        // Longueur du préfixe commun (≥1 token doit rester à prefill pour produire des logits).
-        const nMax = Math.min(prevSess.fed.length, promptTokens.length - 1);
-        let L = 0;
-        while (L < nMax && prevSess.fed[L] === promptTokens[L]) L++;
-        // État récurrent (couches DeltaNet de Qwen 3.5) : il a déjà absorbé TOUT `fed` et ne se
-        // rembobine pas. Reprendre à L < fed.length le laisserait contenir des tokens retirés du
-        // prompt — réponses fausses sans erreur. Seule une continuation exacte est réutilisable.
-        const rewindable = !(activeModel as { recurrentState?: boolean }).recurrentState;
-        if (L > 0 && (rewindable || L === prevSess.fed.length)) { sessionId = prevSess.sessionId; fed = prevSess.fed.slice(0, L); pastLen = L; }
-      }
-      kvSessRef.current = { model: activeModel, sessionId, fed };
-      const newPromptTokens = promptTokens.slice(pastLen);
-      console.log(`[kv] ${pastLen > 0 ? `session réutilisée — préfixe ${pastLen}/${promptTokens.length} tokens déjà en cache` : `session neuve — prefill complet (${promptTokens.length} tokens)`}${kvReuseOn ? '' : ' [réutilisation coupée par ?kvreuse=0]'} · sampling ${gpuTopkOn ? 'GPU top-k' : 'CPU plein-vocab [?gputopk=0]'}`);
-
-      const tPrefill0 = performance.now();
-
-      // Sampling GPU-side (topKKV) : softcap + pénalité + top-K sur le GPU, seuls ~64 candidats
-      // reviennent (512 o) au lieu du vocab entier (~600 Ko/token) — le plancher mobile.
-      const recentIds = (toks: number[]) => [...new Set(toks.slice(-REPEAT_WINDOW))];
-      // Prefill TUILÉ (même approche que LFM2, tranches de 128) : un prompt long en UNE soumission
-      // GPU risquait le watchdog/device-lost (constaté en prod sur LFM2 >400 tokens), gonflait les
-      // buffers de scratch, et ne permettait ni progression ni Stop. Les tranches intermédiaires ne
-      // servent qu'à remplir le KV ; leur petit readback (top-k/logits du dernier token, ignoré)
-      // borne chaque soumission. Chaque tranche complétée entre dans `fed` : même interrompu, le
-      // prefill déjà payé est réutilisé au tour suivant (préfixe KV).
-      const PREFILL_CHUNK = 128;
-      const showPrefillProgress = newPromptTokens.length > PREFILL_CHUNK * 2;
-      let currentToken = -1;
-      for (let c = 0, feedPos = pastLen; ; c += PREFILL_CHUNK) {
-        const chunk = newPromptTokens.slice(c, c + PREFILL_CHUNK);
-        const isLast = c + PREFILL_CHUNK >= newPromptTokens.length;
-        if (activeAbortController.signal.aborted) throw new DOMException('aborted', 'AbortError');
-        if (showPrefillProgress) {
-          const doneToks = Math.min(c + chunk.length, newPromptTokens.length);
-          setMessages(prev => prev.map(m => m.id === assistantMsgId
-            ? { ...m, content: t(`⏳ Reading the context: ${doneToks}/${newPromptTokens.length} tokens…`, `⏳ Lecture du contexte : ${doneToks}/${newPromptTokens.length} tokens…`) }
-            : m));
-        }
-        if (gpuTopkOn) {
-          const pre = await activeModel.topKKV(chunk, feedPos, sessionId, recentIds(promptTokens), SAMPLING.repetitionPenalty);
-          if (isLast) currentToken = sampleFromTopK(pre.ids, pre.vals, SAMPLING);
-        } else {
-          const logits = await activeModel.logitsKV(chunk, feedPos, sessionId);
-          if (isLast) currentToken = sampleNextToken(logits, { ...SAMPLING, recentTokens: promptTokens.slice(-REPEAT_WINDOW) });
-        }
-        feedPos += chunk.length;
-        fed.push(...chunk);
-        if (isLast) break;
-      }
-
-      // Invalid token = NaN/garbage logits. The usual cause is numeric overflow at low precision —
-      // Gemma especially (logit softcaps + large activations) overflows f16 (max 65504) → NaN. Give an
-      // actionable message instead of the cryptic "token_ids must be a non-empty array" from decode().
-      if (!Number.isInteger(currentToken) || currentToken < 0) {
-        throw new Error(t(
-          'The model produced invalid output (NaN logits). At f16 some models (e.g. Gemma, precision-sensitive) overflow: try the f32 (Quality) precision, or int8.',
-          'Le modèle a produit une sortie invalide (logits NaN). En f16, certains modèles (ex. Gemma, sensible à la précision) débordent : essayez la précision f32 (Qualité), ou int8.',
-        ));
-      }
-
-      const tPrefill1 = performance.now();
-      const prefillTimeMs = tPrefill1 - tPrefill0;
-      
-      // Detokenize first token
-      let assistantText = stripTurnMarkers(await activeTokenizer.decode([currentToken], { skip_special_tokens: true }));
-      let loopCut = false; // vrai si la génération a été coupée sur une boucle de lignes répétées
-      let stoppedNaturally = false; // vrai si le modèle a produit sa marque de fin de tour
-      const generatedTokens = [currentToken];
-
-      // Fenêtre de pénalité de répétition INCRÉMENTALE : l'ancien chemin recopiait
-      // [...promptTokens, ...generatedTokens] + new Set À CHAQUE token (O(contexte) par token sur
-      // le thread chaud). Ici : fenêtre glissante de REPEAT_WINDOW + comptes par id, O(1) par token.
-      const penaltyWindow: number[] = [...promptTokens.slice(-REPEAT_WINDOW), currentToken].slice(-REPEAT_WINDOW);
-      const penaltyCounts = new Map<number, number>();
-      for (const id of penaltyWindow) penaltyCounts.set(id, (penaltyCounts.get(id) ?? 0) + 1);
-      const pushPenalty = (id: number) => {
-        penaltyWindow.push(id);
-        penaltyCounts.set(id, (penaltyCounts.get(id) ?? 0) + 1);
-        if (penaltyWindow.length > REPEAT_WINDOW) {
-          const old = penaltyWindow.shift()!;
-          const c = penaltyCounts.get(old)! - 1;
-          if (c === 0) penaltyCounts.delete(old); else penaltyCounts.set(old, c);
-        }
-      };
-      const penaltyIds = () => [...penaltyCounts.keys()];
-      
-      setMessages(prev => prev.map(m => {
-        if (m.id === assistantMsgId) {
-          return { ...m, content: assistantText };
-        }
-        return m;
-      }));
-      
-      // 3. Autoregressive decoding phase.
-      // Perf mobile : l'ancien chemin re-détokenisait TOUTE la séquence et re-rendait toute la liste
-      // de messages À CHAQUE token (O(n²) cumulé, sur le main thread, ENTRE deux soumissions GPU →
-      // tout est sérialisé). Désormais : détection d'arrêt sur la queue seule (8 tokens ≈ 30+ chars,
-      // les marqueurs font ≤ ~22), et affichage throttlé à ~8 Hz + rendu final complet.
-      const tDecodeStart = performance.now();
-      let stepCount = 1;
-      let lastUiMs = 0;
-
-      // Bandeau diagnostic sous la réponse : ce qui a RÉELLEMENT tourné (précision, format KV,
-      // chemin de sampling, réutilisation du préfixe) — indispensable pour les tests mobiles.
-      // Honnêteté du bandeau : si le FICHIER est plus quantifié que la précision demandée (BRIK
-      // q4-natif affiché « int8 » via requantification), la qualité réelle est celle de la source.
-      const native = activeModel.nativePrecision;
-      const capped = (native === 'q4' && weightPrec !== 'q4') || (native === 'q8' && (weightPrec === 'f16' || weightPrec === 'f32'));
-      // BRIK mixte (attention q8 + corps q4) à sa précision native : « int8 » serait trompeur (le
-      // corps est int4) et « int4 » injuste (la qualité mesurée ≈ int8) → étiquette dédiée. Un tier
-      // choisi explicitement redevient uniforme et garde l'étiquette classique (source mixte).
-      const mixedNative = activeModel.isMixedNative;
-      // Modèle à précision fixée par le fichier (Gemma 4, Qwen 3.5) : il dit lui-même ce qui tourne.
-      const fixedLabel = (activeModel as { precisionLabel?: string }).precisionLabel;
-      const precLabel = fixedLabel ? fixedLabel : mixedNative && weightPrec === native
-        ? t('mixed int8+int4', 'mixte int8+int4')
-        : `${PREC_LABEL[weightPrec] ?? weightPrec}${capped ? ` (source ${mixedNative ? t('mixed', 'mixte') : PREC_LABEL[native]})` : ''}`;
-      const runInfo = `${precLabel}${kvQuantOn ? ' · KV int8' : ''} · ${gpuTopkOn ? 'top-k GPU' : 'top-k CPU'} · ${t('prefix', 'préfixe')} ${pastLen}/${promptTokens.length}${webNote}`;
-      const pushUi = (text: string, truncated = false) => {
-        const decodeElapsedMs = performance.now() - tDecodeStart;
-        setMessages(prev => prev.map(m => m.id === assistantMsgId ? {
-          ...m,
-          content: text,
-          truncated,
-          timings: {
-            info: runInfo,
-            prompt_tokens: newPromptTokens.length,
-            prompt_time_ms: prefillTimeMs,
-            prompt_speed_ts: newPromptTokens.length / (prefillTimeMs / 1000),
-            decode_tokens: stepCount,
-            decode_time_ms: decodeElapsedMs,
-            decode_speed_ts: (stepCount - 1) / (decodeElapsedMs / 1000),
-            total_time_ms: prefillTimeMs + decodeElapsedMs,
-          },
-        } : m));
-      };
-
-      // Plafond global absolu de tokens générés (sécurité VRAM / watchdog). Le modèle bénéficie
-      // de son budget de réflexion thinkBudget + son budget complet de réponse maxTokens.
-      const maxTotalTokens = Math.min(4096, (thinkBudget || 0) + maxTokens + 512);
-
-      while (generatedTokens.length < maxTotalTokens) {
-        if (activeAbortController.signal.aborted) break;
-
-        // Single token forward step utilizing the KV cache → GPU-side top-K (forward + softcap +
-        // repetition penalty + selection in ONE submit, 512-byte readback), then CPU sampling over
-        // the candidates — same math as the old full-logits path (?gputopk=0 falls back to it).
-        const pos = promptTokens.length + stepCount - 1;
-        let nextToken: number;
-        if (gpuTopkOn) {
-          const step = await activeModel.topKKV([currentToken], pos, sessionId, penaltyIds(), SAMPLING.repetitionPenalty);
-          nextToken = sampleFromTopK(step.ids, step.vals, SAMPLING);
-        } else {
-          nextToken = sampleNextToken(await activeModel.logitsKV([currentToken], pos, sessionId), {
-            ...SAMPLING,
-            recentTokens: penaltyWindow.slice(),
-          });
-        }
-        fed.push(currentToken);
-
-        currentToken = nextToken;
-        generatedTokens.push(currentToken);
-        pushPenalty(currentToken);
-        stepCount++;
-
-        // Queue brute (marqueurs de tour non filtrés) pour la détection d'arrêt — coût constant.
-        const tailRaw: string = await activeTokenizer.decode(generatedTokens.slice(-8), { skip_special_tokens: true });
-
-        // Modèles avec réflexion : suivi de la transition pensée -> réponse.
-        if (isReasoning && !thinkClosed) {
-          if (tailRaw.includes('</think>')) {
-            thinkClosed = true;
-            answerStartIndex = generatedTokens.length;
-          } else if (thinkBudget > 0 && generatedTokens.length >= thinkBudget) {
-            // Budget de réflexion atteint sans fermeture spontanée : on force la fermeture </think>
-            const rawText = await activeTokenizer.decode(generatedTokens, { skip_special_tokens: true });
-            if (rawText.includes('</think>') || !rawText.includes('<think>')) {
-              thinkClosed = true; // fermé tout seul (ou jamais ouvert) → plus rien à forcer
-              answerStartIndex = generatedTokens.length;
-            } else {
-              thinkClosed = true;
-              await activeModel.logitsKV([currentToken], promptTokens.length + generatedTokens.length - 1, sessionId);
-              fed.push(currentToken);
-              let closeLogits: Float32Array | null = null;
-              for (const tk of await getCloseThinkIds()) {
-                const p = promptTokens.length + generatedTokens.length;
-                generatedTokens.push(tk);
-                pushPenalty(tk);
-                closeLogits = await activeModel.logitsKV([tk], p, sessionId);
-                fed.push(tk);
-              }
-              currentToken = sampleNextToken(closeLogits!, {
-                ...SAMPLING,
-                recentTokens: penaltyWindow.slice(),
-              });
-              generatedTokens.push(currentToken);
-              pushPenalty(currentToken);
-              stepCount = generatedTokens.length;
-              answerStartIndex = generatedTokens.length;
-              assistantText = stripTurnMarkers(await activeTokenizer.decode(generatedTokens, { skip_special_tokens: true }));
-              setMessages(prev => prev.map(m => m.id === assistantMsgId ? { ...m, content: assistantText } : m));
-              continue;
-            }
-          } else if (generatedTokens.length >= 16) {
-            // Si après 16 tokens aucun <think> n'est apparu, le modèle a répondu directement
-            const preview = await activeTokenizer.decode(generatedTokens.slice(0, 16), { skip_special_tokens: true });
-            if (!preview.includes('<think>')) {
-              thinkClosed = true;
-              answerStartIndex = 0;
-            }
-          }
-        }
-
-        // Mode direct de LFM3 : son « </think> » orphelin est une fin de réponse (cf. finDirecteSurThink).
-        if (q35Direct && finDirecteSurThink(modelArchType) && tailRaw.includes('</think>')) {
-          while (generatedTokens.length && (await activeTokenizer.decode(generatedTokens.slice(-8), { skip_special_tokens: true })).includes('</think>')) generatedTokens.pop();
-          stoppedNaturally = true;
-          break;
-        }
-
-        // Check for stop tokens — scan the raw tail (markers can be ~22 chars wide). Les ids
-        // déclarés par le FICHIER passent en premier : la table par architecture s'oublie (cf.
-        // declaredStopIds), le manifeste, lui, est toujours là.
-        if (isStopToken(currentToken, tailRaw.slice(-48), modelArchType, stopIds)) {
-          stoppedNaturally = true;
-          break;
-        }
-
-        // Plafond de réponse : une fois la réflexion fermée, le modèle dispose du budget maxTokens.
-        if (thinkClosed) {
-          const answerTokens = generatedTokens.length - (answerStartIndex >= 0 ? answerStartIndex : 0);
-          if (answerTokens >= maxTokens) {
-            break; // plafond maxTokens atteint
-          }
-        }
-
-        // Affichage throttlé (~8 Hz) : décodage complet + re-render seulement à ce rythme.
-        const nowMs = performance.now();
-        if (nowMs - lastUiMs > 120) {
-          lastUiMs = nowMs;
-          assistantText = stripTurnMarkers(await activeTokenizer.decode(generatedTokens, { skip_special_tokens: true }));
-          pushUi(assistantText);
-        }
-
-        // Garde-fou anti-BOUCLE. La pénalité de répétition agit token par token : elle n'empêche pas
-        // un petit modèle de recopier une LIGNE entière indéfiniment. Vu en vrai (2026-08-13) :
-        // « Source : https://fr.wikipedia.org/wiki/Mark_Ruffalo » répétée quinze fois d'affilée après
-        // qu'un extrait web avait été injecté dans le prompt. On coupe dès qu'une même ligne non
-        // triviale sort 3 fois — mieux vaut une réponse courte qu'un mur de copies (et ça économise
-        // des tokens de décodage sur un appareil léger). Vérifié une fois sur 24 tokens, pas à chaque
-        // token : le décodage complet coûte, et une boucle se voit largement dans cette fenêtre.
-        if (generatedTokens.length % 24 === 0) {
-          const soFar = stripTurnMarkers(await activeTokenizer.decode(generatedTokens, { skip_special_tokens: true }));
-          const lines = soFar.split('\n').map((l) => l.trim()).filter((l) => l.length > 12);
-          if (lines.length >= 3) {
-            const counts = new Map<string, number>();
-            for (const l of lines) counts.set(l, (counts.get(l) ?? 0) + 1);
-            const worst = Math.max(...counts.values());
-            if (worst >= 3) {
-              console.warn(`[chat] boucle détectée (une ligne répétée ${worst}×) : génération coupée`);
-              loopCut = true;
-              break;
-            }
-          }
-        }
-      }
-
-      // Plafond atteint sans que le modèle ait produit sa fin de tour : la réponse est COUPÉE.
-      // `stoppedNaturally` est posé par la sortie sur stop token ; sinon on marque le message.
-      const hitCap = !stoppedNaturally && !loopCut;
-
-      // Rendu final complet + stats définitives (la boucle s'arrête presque toujours entre deux
-      // ticks d'affichage — sans ça, la fin du message manquerait).
-      assistantText = stripTurnMarkers(await activeTokenizer.decode(generatedTokens, { skip_special_tokens: true }));
-      // Boucle coupée : on retire aussi les copies déjà produites (garder « Source : … » quinze fois
-      // n'apporte rien) en dédupliquant les lignes consécutives identiques.
-      if (loopCut) {
-        const seen = new Set<string>();
-        assistantText = assistantText.split('\n').filter((l) => {
-          const k = l.trim();
-          if (k.length <= 12) return true;
-          if (seen.has(k)) return false;
-          seen.add(k);
-          return true;
-        }).join('\n').trimEnd();
-      }
-      // <think> jamais refermé sur un message POSÉ : quel que soit ce qui a arrêté la génération
-      // (stop token émis en pleine réflexion — vu sur un petit modèle avec un long system prompt —,
-      // garde-fou anti-boucle, plafond), il n'y a AUCUNE réponse à afficher. Sans ce marquage, la
-      // bulle restait figée sur « Réflexion… » pour toujours, sans note ni issue (2026-08-14).
-      // `truncated` déclenche la note « Réponse coupée » + le bouton Continuer, et le rendu affiche
-      // le raisonnement interrompu en bloc repliable (cf. renderMessageContent).
-      const thinkUnclosed = assistantText.includes('<think>') && !assistantText.includes('</think>');
-      pushUi(assistantText, hitCap || thinkUnclosed);
+      // Les étapes du tour vivent dans chatTurn.ts.
+      const { modelText, webNote } = await augmentTurn(text, { webSearch: webSearchOn, urlRead: urlReadOn, localTools: localToolsOn }, locale, t, show);
+      const turn = buildTurnPrompt(messages, modelText, modelArchType, reflectionLevel, systemPrompt);
+      const flags = turnFlags(activeEngine);
+      const promptTokens = await tokenizePrompt(activeTokenizer, turn.prompt, modelArchType, tokCacheRef, flags.tokCacheOn);
+      const { sessionId, fed, pastLen } = planKvReuse(kvSessRef, activeModel, promptTokens, flags);
+      await generateReply({
+        activeModel, activeTokenizer, modelArchType, stopIds, turn, reflectionLevel, maxTokens,
+        promptTokens, sessionId, fed, pastLen, gpuTopkOn: flags.gpuTopkOn,
+        runInfo: runInfoLabel(activeModel, weightPrec, kvQuantOn, flags.gpuTopkOn, pastLen, promptTokens.length, webNote, t),
+        signal: activeAbortController.signal, t, show,
+        update: (content, truncated, timings) => setMessages(prev => prev.map(m => m.id === assistantMsgId ? { ...m, content, truncated, timings } : m)),
+      });
 
       // Funnel : le « wow » a eu lieu — une première réponse complète cette session.
       metricOnce('first_reply', { model: loadedModelName });
