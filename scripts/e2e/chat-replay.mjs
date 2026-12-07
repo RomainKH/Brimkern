@@ -29,6 +29,7 @@ if (process.argv[2] === '--compare') {
       let good;
       if (k.startsWith('D/')) good = r.ok !== false && !r.error && (k !== 'D/1' || r.truncated);
       else good = r.ok !== false && (ref.get(k) ?? []).some((b) => b.text === r.text && b.info === r.info && b.truncated === r.truncated);
+      if (/<\/?think>/.test(r.text ?? '')) good = false; // balise de réflexion rendue en clair : jamais conforme
       console.log(`${good ? 'OK' : 'KO'} ${k}${k.startsWith('D/') ? ' (forme seule)' : ''} ${good ? '' : `\n   nouveau : ${(r.text ?? '').slice(0, 160)}\n   réf.    : ${(ref.get(k)?.[0]?.text ?? '∅').slice(0, 160)}`}`);
       good ? ok++ : ko++;
     }
@@ -44,6 +45,7 @@ if (!OUT) { console.error('usage : chat-replay.mjs <sortie.jsonl> [A,B,…] | --
 writeFileSync(OUT, '');
 const QWEN = 'model=Qwen%2FQwen3-0.6B-GGUF&file=Qwen3-0.6B-Q8_0.gguf';
 const LFM3 = 'model=LiquidAI%2FLFM3-1.7B-GGUF&file=LFM3-1.7B-Q4_K_M.gguf';
+const Q35 = 'model=unsloth%2FQwen3.5-0.8B-GGUF&file=Qwen3.5-0.8B-Q4_K_M.gguf';
 const ctx = await chromium.launchPersistentContext(new URL('./chrome-profile', import.meta.url).pathname,
   { executablePath: EXE, headless: true, args: ['--enable-unsafe-webgpu', '--use-angle=metal'], viewport: { width: 1400, height: 900 } });
 await ctx.addInitScript(() => {
@@ -161,6 +163,12 @@ const SC = {
     await open(LFM3);
     await reflection('off'); await turn('F', 1, 'What is the capital of France? Answer in one short sentence.', 1);
     await reflection('medium'); await turn('F', 2, 'Is 17 a prime number? Answer briefly.', 2);
+  },
+  async H() { // Qwen 3.5 : le GABARIT ouvre <think> — direct, réflexion (repliée, sans « </think> » en clair), mémoire
+    await open(Q35);
+    await reflection('off'); await turn('H', 1, 'What is the capital of France? Answer in one short sentence.', 1);
+    await reflection('medium'); await turn('H', 2, 'Is 17 a prime number? Answer briefly.', 2);
+    await reflection('off'); await turn('H', 3, 'Which number did I ask about? Answer with the number only.', 3);
   },
   async G() { // recherche web (Wikipédia) injectée dans le tour
     await open(QWEN + '&web1=1'); await reflection('off');

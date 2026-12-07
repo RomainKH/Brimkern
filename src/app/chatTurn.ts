@@ -96,6 +96,7 @@ export interface TurnPrompt {
   q35Direct: boolean;   // mode direct par la convention « /no_think » (Qwen 3.5, LFM3)
   isReasoning: boolean; // architecture à <think> natif
   thinkBudget: number;  // tokens de réflexion permis avant fermeture forcée (0 = sans objet)
+  thinkPrefix: string;  // « <think>\n » quand le GABARIT a ouvert la réflexion (Qwen 3.5, LFM3), sinon ''
 }
 
 // `messages` = l'historique AVANT ce tour (l'état React du rendu qui a envoyé le message).
@@ -120,7 +121,13 @@ export function buildTurnPrompt(messages: Message[], modelText: string, modelArc
   const isReasoning = modelArchType === 'deepseek' || modelArchType === 'qwen3' || modelArchType === 'qwen35' || modelArchType === 'lfm3'; // <think> natif, même budget
   const thinkBudget = isReasoning ? THINK_BUDGETS[reflectionLevel] : 0;
   if (isReasoning && reflectionLevel === 'off' && !q35Direct) prompt += '<think>\n\n</think>\n\n';
-  return { prompt, q35Direct, isReasoning, thinkBudget };
+  // Qwen 3.5 et LFM3 : le gabarit OUVRE lui-même la réflexion, le texte généré commence donc DANS le
+  // bloc, sans « <think> ». Sans le lui rendre, l'aperçu des 16 premiers tokens concluait « réponse
+  // directe » : budget de réflexion jamais appliqué, plafond de réponse décompté dès la réflexion,
+  // raisonnement affiché comme réponse avec un « </think> » littéral, et renvoyé tel quel dans
+  // l'historique (stripReasoning ne voit pas de bloc).
+  const thinkPrefix = isReasoning && reflectionLevel !== 'off' && /<think>\s*$/.test(prompt) ? '<think>\n' : '';
+  return { prompt, q35Direct, isReasoning, thinkBudget, thinkPrefix };
 }
 
 // ── Kill-switches de diagnostic (régression device-specific, surtout mobile) ─
@@ -261,7 +268,10 @@ export interface ReplyArgs {
 // par un `update` complet (texte final + statistiques définitives).
 export async function generateReply(a: ReplyArgs): Promise<void> {
   const { activeModel, activeTokenizer, modelArchType, stopIds, reflectionLevel, maxTokens, promptTokens, sessionId, fed, pastLen, gpuTopkOn, runInfo, t, show } = a;
-  const { q35Direct, isReasoning, thinkBudget } = a.turn;
+  const { q35Direct, isReasoning, thinkBudget, thinkPrefix } = a.turn;
+  // Texte du tour tel que l'affichage et l'historique le voient : préfixé du « <think> » que le
+  // gabarit a ouvert (cf. thinkPrefix). La queue brute de détection d'arrêt (tailRaw) n'en a pas besoin.
+  const decodeTurn = async (ids: number[]): Promise<string> => thinkPrefix + await activeTokenizer.decode(ids, { skip_special_tokens: true });
   // Token ids that close the thinking phase (no BOS/specials), tokenized lazily on first use.
   let closeThinkIds: number[] | null = null;
   const getCloseThinkIds = async (): Promise<number[]> => {
@@ -323,7 +333,7 @@ export async function generateReply(a: ReplyArgs): Promise<void> {
   const prefillTimeMs = tPrefill1 - tPrefill0;
 
   // Detokenize first token
-  let assistantText = stripTurnMarkers(await activeTokenizer.decode([currentToken], { skip_special_tokens: true }));
+  let assistantText = stripTurnMarkers(await decodeTurn([currentToken]));
   let loopCut = false; // vrai si la génération a été coupée sur une boucle de lignes répétées
   let stoppedNaturally = false; // vrai si le modèle a produit sa marque de fin de tour
   const generatedTokens = [currentToken];
@@ -408,7 +418,7 @@ export async function generateReply(a: ReplyArgs): Promise<void> {
         answerStartIndex = generatedTokens.length;
       } else if (thinkBudget > 0 && generatedTokens.length >= thinkBudget) {
         // Budget de réflexion atteint sans fermeture spontanée : on force la fermeture </think>
-        const rawText = await activeTokenizer.decode(generatedTokens, { skip_special_tokens: true });
+        const rawText = await decodeTurn(generatedTokens);
         if (rawText.includes('</think>') || !rawText.includes('<think>')) {
           thinkClosed = true; // fermé tout seul (ou jamais ouvert) → plus rien à forcer
           answerStartIndex = generatedTokens.length;
@@ -432,13 +442,13 @@ export async function generateReply(a: ReplyArgs): Promise<void> {
           pushPenalty(currentToken);
           stepCount = generatedTokens.length;
           answerStartIndex = generatedTokens.length;
-          assistantText = stripTurnMarkers(await activeTokenizer.decode(generatedTokens, { skip_special_tokens: true }));
+          assistantText = stripTurnMarkers(await decodeTurn(generatedTokens));
           show(assistantText);
           continue;
         }
       } else if (generatedTokens.length >= 16) {
         // Si après 16 tokens aucun <think> n'est apparu, le modèle a répondu directement
-        const preview = await activeTokenizer.decode(generatedTokens.slice(0, 16), { skip_special_tokens: true });
+        const preview = await decodeTurn(generatedTokens.slice(0, 16));
         if (!preview.includes('<think>')) {
           thinkClosed = true;
           answerStartIndex = 0;
@@ -473,7 +483,7 @@ export async function generateReply(a: ReplyArgs): Promise<void> {
     const nowMs = performance.now();
     if (nowMs - lastUiMs > 120) {
       lastUiMs = nowMs;
-      assistantText = stripTurnMarkers(await activeTokenizer.decode(generatedTokens, { skip_special_tokens: true }));
+      assistantText = stripTurnMarkers(await decodeTurn(generatedTokens));
       pushUi(assistantText);
     }
 
@@ -485,7 +495,7 @@ export async function generateReply(a: ReplyArgs): Promise<void> {
     // des tokens de décodage sur un appareil léger). Vérifié une fois sur 24 tokens, pas à chaque
     // token : le décodage complet coûte, et une boucle se voit largement dans cette fenêtre.
     if (generatedTokens.length % 24 === 0) {
-      const soFar = stripTurnMarkers(await activeTokenizer.decode(generatedTokens, { skip_special_tokens: true }));
+      const soFar = stripTurnMarkers(await decodeTurn(generatedTokens));
       const lines = soFar.split('\n').map((l) => l.trim()).filter((l) => l.length > 12);
       if (lines.length >= 3) {
         const counts = new Map<string, number>();
@@ -506,7 +516,7 @@ export async function generateReply(a: ReplyArgs): Promise<void> {
 
   // Rendu final complet + stats définitives (la boucle s'arrête presque toujours entre deux
   // ticks d'affichage — sans ça, la fin du message manquerait).
-  assistantText = stripTurnMarkers(await activeTokenizer.decode(generatedTokens, { skip_special_tokens: true }));
+  assistantText = stripTurnMarkers(await decodeTurn(generatedTokens));
   // Boucle coupée : on retire aussi les copies déjà produites (garder « Source : … » quinze fois
   // n'apporte rien) en dédupliquant les lignes consécutives identiques.
   if (loopCut) {

@@ -160,10 +160,11 @@ node scripts/e2e/chat-smoke.mjs --model=unsloth/gemma-4-E2B-it-GGUF --file=gemma
 
 ### `chat-replay.mjs` — la boucle du chat a-t-elle changé de comportement ?
 
-Le juge d'une refonte de `handleSendMessage` / `src/app/chatTurn.ts`. Il rejoue 7 scénarios
+Le juge d'une refonte de `handleSendMessage` / `src/app/chatTurn.ts`. Il rejoue 8 scénarios
 (multi-tours avec réutilisation KV, calculatrice, réflexion off / low avec fermeture forcée,
 `?gputopk=0&kvreuse=0&tokcache=0`, plafond de 512 tokens puis « Continuer », arrêt, file d'attente,
-LFM3 direct et réflexion, recherche Wikipédia) avec `Math.random` **à graine fixe**, réinitialisée
+LFM3 puis Qwen 3.5 en direct et en réflexion — leur gabarit ouvre lui-même `<think>` —, recherche
+Wikipédia) avec `Math.random` **à graine fixe**, réinitialisée
 avant chaque envoi : l'échantillonnage devient déterministe, et deux builds se comparent au
 caractère près (texte, bandeau, coupure). Toujours deux passes sur la référence d'abord — si elles
 ne s'accordent pas entre elles, la comparaison ne prouve rien.
@@ -177,7 +178,8 @@ node scripts/e2e/chat-replay.mjs --compare /tmp/ref1.jsonl,/tmp/ref2.jsonl /tmp/
 ⚠️ La graine fixe vaut aussi pour les entrées aléatoires de `selfValidate` au chargement : avec
 elle, le gate non bloquant « GEMV 4 colonnes » tombe à CHAQUE chargement (q4 m=1 k=2560 n=33) —
 c'est la reproduction déterministe d'un KO intermittent connu (ROADMAP § 34.4), pas un défaut du
-banc. Le scénario D (arrêt minuté) ne se compare qu'en forme.
+banc. Le scénario D (arrêt minuté) ne se compare qu'en forme. Une balise `<think>` / `</think>`
+rendue en clair dans une bulle est un écart, quelle que soit la référence.
 
 ### `bench-classify.mjs` — classify()/generate() de la classe pure (résident vs JS)
 
