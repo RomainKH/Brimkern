@@ -16,6 +16,7 @@ import { unpackQ8 } from '../brik/q8web';
 import { unpackQ3 } from '../brik/q3web';
 import { urlFlag } from './urlFlags';
 import { GateError } from './gateError';
+import { dequantQ4KCpu, dequantQ8_0Cpu, dequantQ5_0Cpu, dequantQ4_0Cpu, dequantQ5_KCpu, dequantQ6KCpu, dequantQ3KCpu, dequantQ4_1Cpu, dequantPQ2_0Cpu } from './cpuRef';
 
 // Layer-weight precision tiers, fastest-loading → smallest-VRAM: f32 (1×), f16 (½), q8 (~¼,
 // near-f16 quality), q4 (⅛, int4). q8/q4 keep the weights quantized in VRAM and dequant on-the-fly.
@@ -146,6 +147,15 @@ export class CustomWebModel {
 	static timingOn = (() => { try { return urlFlag('timing') === '1'; } catch { return false; } })();
 	static ropeNormOn = (() => { try { return urlFlag('ropenorm') !== '0'; } catch { return true; } })();
 	static unpermOn = (() => { try { return urlFlag('unperm') !== '0'; } catch { return true; } })();
+	// ?embedcpu=0 → lignes d'embedding GGUF déquantifiées sur le GPU, une soumission + une relecture
+	// PAR LIGNE (l'ancien chemin, bras témoin du banc). Cf. embed().
+	static embedCpuOn = (() => { try { return urlFlag('embedcpu') !== '0'; } catch { return true; } })();
+	// Références CPU des déquantifications GGUF (cpuRef.ts) : celles contre lesquelles selfValidate
+	// juge les kernels dequant_* au démarrage. Type GGUF → (octets, nombre de blocs) → f32.
+	private static readonly EMBED_CPU: Record<string, (b: Uint8Array, nBlocks: number) => Float32Array> = {
+		Q4_K: dequantQ4KCpu, Q8_0: dequantQ8_0Cpu, Q5_0: dequantQ5_0Cpu, Q4_0: dequantQ4_0Cpu, Q5_K: dequantQ5_KCpu,
+		Q6_K: dequantQ6KCpu, Q3_K: dequantQ3KCpu, Q4_1: dequantQ4_1Cpu, PQ2_0: dequantPQ2_0Cpu,
+	};
 	private maybeUnpermuteLlamaQk(name: string, raw: Uint8Array): Uint8Array {
 		if (!CustomWebModel.unpermOn) return raw;
 		// Le kernel tourne les paires ADJACENTES comme ggml : les poids se lisent alors TELS QUELS,
@@ -613,7 +623,13 @@ export class CustomWebModel {
 			const rowBytes = isQ8 ? CustomWebModel.q8RowsBlob(raw, info.nElems, r, 1, d)
 				: isQ4 ? CustomWebModel.q4RowsBlob(raw, info.nElems, r, 1, d)
 				: raw.subarray(r * bytesPerRow, (r + 1) * bytesPerRow);
-			const row = await this.engine.dequantizeByType(info.type, rowBytes, d);
+			// Une ligne de d valeurs : la référence CPU la rend en quelques µs. Le GPU coûtait UNE
+			// soumission + UNE relecture PAR LIGNE — à chaque jeton décodé (2 trames annexes, 1,35 ms
+			// sur ~48 ms par jeton, Qwen3 0.6B Q8_0, mesuré par ?encstat=1 le 2026-12-07) et à chaque
+			// jeton de PROMPT au prefill. Les types BRIK (Q8W/Q4W/Q3W) et f16/f32 passaient déjà par
+			// le CPU dans dequantizeByType.
+			const cpu = CustomWebModel.embedCpuOn ? CustomWebModel.EMBED_CPU[info.type] : undefined;
+			const row = cpu ? cpu(rowBytes, d / WebGpuEngine.BLOCK_ELEMS[info.type]) : await this.engine.dequantizeByType(info.type, rowBytes, d);
 			if (embedScale !== 1) for (let j = 0; j < d; j++) row[j] *= embedScale;
 			out.set(row, i * d);
 		}
