@@ -30,6 +30,10 @@ const PRE_SPLIT: Record<string, string> = {
 	'llama-bpe': "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
 	'qwen2': "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
 	'gpt2': "'(?:[sdmt]|ll|ve|re)| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+",
+	// LFM2, LFM2.5 et LFM3 : llama.cpp les range dans PRE_TYPE_LLAMA3 (llama-vocab.cpp) — le motif
+	// llama-bpe, chiffres par 1 à 3. Absent de cette table jusqu'au 2026-12-07 : repli gpt2, qui
+	// découpe autrement les nombres et les contractions.
+	'lfm2': "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
 	// Qwen 3.5 : motif Qwen 2 élargi aux marques combinantes (\p{M}) — llama-vocab.cpp, PRE_TYPE_QWEN35.
 	// Spark-X2.5 : llama.cpp applique QUATRE regex en cascade, chacune redécoupant les morceaux de la
 	// précédente (\\p{N}{1,3}, kana/kanji, le motif principal, \\p{N}) : chiffres isolés, blocs CJK, puis

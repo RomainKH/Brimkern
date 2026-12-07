@@ -40,6 +40,8 @@ const MODELES = {
   'qwen3.5-0.8b': { url: 'https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf', label: 'Qwen3.5 0.8B' },
   'qwen3-1.7b': { url: 'https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/d7f544eead698dbd1f15126ef60b45a1e1933222/Qwen3-1.7B-Q4_K_M.gguf', label: 'Qwen3 1.7B' },
   'qwen3.5-2b': { url: 'https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf', label: 'Qwen3.5 2B' },
+  // 2026-12-07 : LFM3 1.7B (hybride shortconv + attention à porte, § 34.3), contre Qwen3.5 2B.
+  'lfm3-1.7b': { url: 'https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-Q4_K_M.gguf', label: 'LFM3 1.7B' },
   'bonsai-4b': { url: 'https://huggingface.co/prism-ml/Ternary-Bonsai-4B-gguf/resolve/a3eb42bafe873f9686bc97486c43b72ef7d75ec8/Ternary-Bonsai-4B-PQ2_0.gguf', label: 'Ternary Bonsai 4B' },
   'qwen3-4b': { url: 'https://huggingface.co/romainkh14/Qwen3-4B_BRIK/resolve/main/qwen3-4b-q4.brik', label: 'Qwen3 4B (BRIK)' },
   'qwen3.5-4b': { url: 'https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf', label: 'Qwen3.5 4B' },

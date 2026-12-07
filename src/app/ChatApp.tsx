@@ -17,7 +17,7 @@ import {
 import { cachedModelUrls, pruneRedundantRanges } from '@/lib/storage';
 import { TOKENIZER_PRESETS, findPresetByUrl, type ArchType } from '@/lib/presets';
 import { cacheUrl } from '@/lib/hfCacheKey';
-import { stripTurnMarkers, formatPrompt, isStopToken, declaredStopIds, templateWritesBos, THINK_BUDGETS, type ReflectionLevel } from '@/lib/chatFormat';
+import { stripTurnMarkers, formatPrompt, isStopToken, declaredStopIds, templateWritesBos, THINK_BUDGETS, type ReflectionLevel, finDirecteSurThink } from '@/lib/chatFormat';
 import { MOBILE_BRIK_URL, QWEN_MOBILE_BRIK_URL, IMAGE_BRIK, VIDEO_BRIK, VIDEO_MOTION, VIDEO_STEPS_DEFAULT, VIDEO_INTERP_DEFAULT, LTX_BRIK, TAESD_DECODER, SD_TURBO_REV, pickAutoPrecision, PREC_LABEL } from '@/lib/modelCatalog';
 import { sampleNextToken, sampleFromTopK } from '@/lib/webgpu/sampling';
 import { detectCalcs, formatCalc, currentDateLine } from '@/lib/localTools';
@@ -2653,7 +2653,7 @@ function App() {
       // Qwen 3.5 : son gabarit OUVRE la réflexion (« <think>\n »). « Direct » passe par la convention
       // « /no_think » que formatPrompt traduit en bloc vide — ajouter un 2e bloc derrière, comme pour
       // Qwen 3, laisserait le premier ouvert et la réflexion s'afficherait en clair.
-      const q35Direct = modelArchType === 'qwen35' && reflectionLevel === 'off';
+      const q35Direct = (modelArchType === 'qwen35' || modelArchType === 'lfm3') && reflectionLevel === 'off'; // LFM3 : même convention
       const chatHistory = [...prevHistory, { role: 'user' as const, content: q35Direct ? `${modelText} /no_think` : modelText }];
       let prompt = formatPrompt(chatHistory, modelArchType, systemPrompt);
 
@@ -2662,9 +2662,9 @@ function App() {
       // close. Non-reasoning archs ignore all of this (thinkBudget stays 0).
       // Le budget de réponse (maxTokens) est STRICTEMENT DÉCOUPLÉ du budget de réflexion :
       // le modèle dispose de l'intégralité de maxTokens pour sa réponse une fois <think> fermé.
-      const isReasoning = modelArchType === 'deepseek' || modelArchType === 'qwen3' || modelArchType === 'qwen35'; // <think> natif, même budget
+      const isReasoning = modelArchType === 'deepseek' || modelArchType === 'qwen3' || modelArchType === 'qwen35' || modelArchType === 'lfm3'; // <think> natif, même budget
       const thinkBudget = isReasoning ? THINK_BUDGETS[reflectionLevel] : 0;
-      if (isReasoning && reflectionLevel === 'off' && modelArchType !== 'qwen35') prompt += '<think>\n\n</think>\n\n';
+      if (isReasoning && reflectionLevel === 'off' && !q35Direct) prompt += '<think>\n\n</think>\n\n';
       // Token ids that close the thinking phase (no BOS/specials), tokenized lazily on first use.
       let closeThinkIds: number[] | null = null;
       const getCloseThinkIds = async (): Promise<number[]> => {
@@ -2939,6 +2939,13 @@ function App() {
               answerStartIndex = 0;
             }
           }
+        }
+
+        // Mode direct de LFM3 : son « </think> » orphelin est une fin de réponse (cf. finDirecteSurThink).
+        if (q35Direct && finDirecteSurThink(modelArchType) && tailRaw.includes('</think>')) {
+          while (generatedTokens.length && (await activeTokenizer.decode(generatedTokens.slice(-8), { skip_special_tokens: true })).includes('</think>')) generatedTokens.pop();
+          stoppedNaturally = true;
+          break;
         }
 
         // Check for stop tokens — scan the raw tail (markers can be ~22 chars wide). Les ids

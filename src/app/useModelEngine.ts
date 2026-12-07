@@ -34,7 +34,7 @@ import type { Message } from './types';
 // que par le chemin générique de CustomWebModel. `config.qwen35` couvre qwen35, qwen3_5 et qwen35moe
 // (posé par le parseur GGUF). Ces modèles lisent les tenseurs GGUF tels quels : pas de conversion
 // BRIK (le builder ne connaît que les couches llama), pas de préchauffe générique.
-const graphArch = (m: Manifest) => m.arch === 'gemma4' || !!m.config?.qwen35;
+const graphArch = (m: Manifest) => m.arch === 'gemma4' || !!m.config?.qwen35 || !!m.config?.lfm3;
 
 export interface ModelEngineDeps {
   isMobile: boolean;
@@ -334,13 +334,16 @@ export function useModelEngine(deps: ModelEngineDeps) {
         model = new RwkvChatAdapter(core);
         (globalThis as unknown as { __rwkvAdapter?: unknown }).__rwkvAdapter = model; // hook diagnostic (harnais Playwright)
       } else if (graphArch(manifest)) {
-        // Gemma 4 et Qwen 3.5 (dont qwen35moe et les Bonsai ternaires) : graphes propres, déjà servis
+        // Gemma 4, Qwen 3.5 (dont qwen35moe et les Bonsai ternaires) et LFM3 : graphes propres, déjà servis
         // par le SDK (engineCore). CustomWebModel lit chaque couche comme une couche llama : sur
         // Qwen 3.5 il mourait à la 1re couche d'attention (« tensor absent du manifeste:
         // blk.3.ffn_norm.weight », constaté en prod le 2026-12-07), ROADMAP § 29 lot C5.
         if (manifest.arch === 'gemma4') {
           const { Gemma4Model } = await import('@/lib/webgpu/gemma4Model');
           model = new Gemma4Model(engine, fileBlob, manifest);
+        } else if (manifest.config?.lfm3) {
+          const { Lfm3Model } = await import('@/lib/webgpu/lfm3Model');
+          model = new Lfm3Model(engine, fileBlob, manifest);
         } else {
           const { Qwen35Model } = await import('@/lib/webgpu/qwen35Model');
           model = new Qwen35Model(engine, fileBlob, manifest);

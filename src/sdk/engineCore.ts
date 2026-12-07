@@ -14,10 +14,11 @@ import { Gemma4Model } from '../lib/webgpu/gemma4Model';
 import { SparkModel } from '../lib/webgpu/sparkModel';
 import { K2hModel } from '../lib/webgpu/k2hModel';
 import { Qwen35Model } from '../lib/webgpu/qwen35Model';
+import { Lfm3Model } from '../lib/webgpu/lfm3Model';
 import { gemma4TokenizerFromGguf } from '../lib/gemma4Tokenizer';
 import { loadBrikStream, loadGgufStream, prefetchBrik, prefetchGguf, fetchFullCached, fetchRange } from '../lib/webgpu/source';
 import { spanRawTensor } from '../lib/webgpu/layerSpans';
-import { formatPrompt, declaredStopIds, TURN_MARKERS, sansReflexion, masquerReflexion } from '../lib/chatFormat';
+import { formatPrompt, declaredStopIds, TURN_MARKERS, sansReflexion, masquerReflexion, finDirecteSurThink } from '../lib/chatFormat';
 import { BpeTokenizer } from '../lib/bpeTokenizer';
 import { tokenizerFromGguf } from '../lib/ggufTokenizer';
 import { sampleFromTopK } from '../lib/webgpu/sampling';
@@ -29,6 +30,7 @@ import { ggufArchFamilyFor, SDK_DEFAULT_BRIK_URL } from '../lib/modelCatalog';
 // Dédit de prompt selon l'architecture
 function inferArchType(manifest: { arch?: string; metadata?: Record<string, unknown>; tensors?: Record<string, any>; config?: any }): ArchType {
   const arch = manifest.arch || '';
+  if (arch === 'lfm3') return 'lfm3'; // graphe propre (lfm3Model.ts), pas le moteur LFM2
   if (arch === 'lfm2' || manifest.config?.lfm2) return 'lfm2';
   if (arch === 'rwkv7' || manifest.config?.rwkv) return 'rwkv7';
   if (arch === 'qwen2' || arch.includes('qwen2')) return 'qwen';
@@ -449,6 +451,7 @@ async function buildModel(url: string, onProgress: (s: LoadPhase, p?: LoadProgre
 
     const customModel = archType === 'gemma4' ? new Gemma4Model(engine, source, manifest)
       : archType === 'qwen35' ? new Qwen35Model(engine, source, manifest)
+      : archType === 'lfm3' ? new Lfm3Model(engine, source, manifest)
       : archType === 'spark' ? new SparkModel(engine, source, manifest)
       : archType === 'k2h' ? new K2hModel(engine, source, manifest)
       : new CustomWebModel(engine, source, manifest);
@@ -689,6 +692,13 @@ function cutAtTurnMarker(t: string): { text: string; hit: boolean } {
   return best === -1 ? { text: t, hit: false } : { text: t.slice(0, best), hit: true };
 }
 
+// Mode direct de LFM3 : « </think> » orphelin = fin de réponse (cf. finDirecteSurThink).
+function cutDirectThink(t: string, arch: string, reasoning: boolean): { text: string; hit: boolean } {
+  if (reasoning || !finDirecteSurThink(arch)) return { text: t, hit: false };
+  const k = t.indexOf('</think>');
+  return k === -1 ? { text: t, hit: false } : { text: t.slice(0, k), hit: true };
+}
+
 // ── Génération partagée (widget ET sessions) : fenêtre d'historique + résident + nettoyage ──
 export async function runTurn(
   core: PureModel,
@@ -717,8 +727,9 @@ export async function runTurn(
   // indentations et identifiants qu'un code répète légitimement).
   await run(prompt, maxTokens, (t: string) => {
     const cut = cutAtTurnMarker(t);
-    if (cut.hit) turnHit = true;
-    acc = cleanOutput(reasoning ? cut.text : masquerReflexion(cut.text), greeted);
+    const direct = cutDirectThink(cut.text, arch, reasoning);
+    if (cut.hit || direct.hit) turnHit = true;
+    acc = cleanOutput(reasoning ? direct.text : masquerReflexion(direct.text), greeted);
     onToken?.(acc);
   }, () => turnHit || !!isStopped?.(), {
     sample: temperature > 0, temperature, topK: 40, repeatPenalty,
@@ -750,7 +761,7 @@ export async function runTurnBatch(
   });
   const raw = await tr.generateBatch(prompts, maxTokens, { sample: temperature > 0, temperature, topK: 40, repeatPenalty });
   return raw.map((t, i) => {
-    const txt = cutAtTurnMarker(t).text;
+    const txt = cutDirectThink(cutAtTurnMarker(t).text, tr.arch, reasoning).text;
     return cleanOutput(reasoning ? txt : masquerReflexion(txt), reqs[i].history.some((m) => m.role === 'assistant'));
   });
 }

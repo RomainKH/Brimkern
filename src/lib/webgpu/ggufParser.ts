@@ -45,6 +45,10 @@ export interface Manifest {
     // LFM2/LFM2.5 (moteur v2, hybride) : fenêtre de la conv courte + têtes KV par couche
     // (0 = bloc shortconv, >0 = bloc attention GQA).
     lfm2?: { lCache: number; kvHeadsPerLayer: number[] };
+    // LFM3 (lfm3Model.ts) : hybride shortconv (attn[i] = false) / attention GQA gatée par tête
+    // (attn[i] = true) ; parmi les couches d'attention, swa[i] = fenêtre glissante (θ ropeThetaSwa,
+    // RoPE sans facteurs), sinon globale (θ ropeTheta + rope_freqs). Normes en sandwich.
+    lfm3?: { attn: boolean[]; swa: boolean[]; window: number; ropeThetaSwa: number; lCache: number };
     // Qwen 3.5 (moteur v2, hybride SSM Gated DeltaNet + full attention).
     qwen35?: { fullAttnInterval: number; dConv: number; dInner: number; dState: number; dtRank: number; nGroup: number; nRot: number; nLayer: number;
       // qwen35moe : FFN à experts (E routés, K actifs, ffn d'expert ffExp) + expert partagé (ffShexp).
@@ -421,6 +425,23 @@ export async function parseGguf(file: Blob | File): Promise<Manifest> {
     config.lfm2 = {
       lCache: getMetaU32('shortconv.l_cache', 3),
       kvHeadsPerLayer: arr.length ? arr : Array(blockCount).fill(config.nKvHeads),
+    };
+  }
+
+  // LFM3 (2026-10, LiquidAI) : cf. llama.cpp src/models/lfm3.cpp + lfm-base.cpp. head_count_kv est
+  // un TABLEAU (0 = shortconv), sliding_window_pattern un tableau de booléens par couche.
+  if (arch === 'lfm3') {
+    const kvArr = metadata['lfm3.attention.head_count_kv'];
+    const arr = Array.isArray(kvArr) ? kvArr.map(Number) : [];
+    const pat = metadata['lfm3.attention.sliding_window_pattern'];
+    config.nKvHeads = arr.length ? Math.max(...arr) : nHeads;
+    config.headDim = headDim || 128;
+    config.lfm3 = {
+      attn: arr.length === blockCount ? arr.map((n) => n > 0) : Array(blockCount).fill(true),
+      swa: Array.isArray(pat) && pat.length === blockCount ? pat.map((v) => v === true || v === 1) : Array(blockCount).fill(false),
+      window: getMetaU32('attention.sliding_window', 256),
+      ropeThetaSwa: getMetaF32('rope.freq_base_swa', 10000),
+      lCache: getMetaU32('shortconv.l_cache', 7),
     };
   }
 

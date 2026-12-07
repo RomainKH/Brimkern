@@ -330,7 +330,7 @@ export function Composer({
             </button>)}
 
             {/* Reflection selector (reasoning models: Qwen3, Qwen 3.5, DeepSeek) */}
-            {!imageMode && !videoMode && (modelArchType === 'deepseek' || modelArchType === 'qwen3' || modelArchType === 'qwen35') && (modelState === 'ready' || modelState === 'generating') && (
+            {!imageMode && !videoMode && (modelArchType === 'deepseek' || modelArchType === 'qwen3' || modelArchType === 'qwen35' || modelArchType === 'lfm3') && (modelState === 'ready' || modelState === 'generating') && (
               <div className="composer-tool-select-wrap" title={t('<think> reasoning budget before answering', 'Budget de réflexion <think> avant de répondre')}>
                 <Brain size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
                 <select

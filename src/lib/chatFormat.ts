@@ -58,7 +58,7 @@ export function stripReasoning(s: string): string {
 // nativement ; Qwen 3.5, Spark et K2-Horizon le reçoivent en bloc de réflexion vide prérempli).
 // Sans lui, Qwen3-0.6B ouvrait « <think> Okay, the user just said "Hello!"… » à CHAQUE tour du
 // widget (banc sdk-dialogue, 2026-09-28) — et ce banc le comptait comme réussi.
-const ARCHS_A_REFLEXION = new Set<string>(['qwen3', 'qwen35', 'spark', 'k2h', 'minicpm']);
+const ARCHS_A_REFLEXION = new Set<string>(['qwen3', 'qwen35', 'spark', 'k2h', 'minicpm', 'lfm3']);
 export function sansReflexion<M extends { role: string; content: string }>(msgs: M[], arch: string): M[] {
   if (!ARCHS_A_REFLEXION.has(arch)) return msgs;
   const i = msgs.length - 1;
@@ -77,6 +77,17 @@ export function masquerReflexion(t: string): string {
   const orphelin = s.lastIndexOf('</think>');
   if (orphelin !== -1) s = s.slice(orphelin + 8);
   return s.replace(/^\s+/, '');
+}
+
+// Mode direct (bloc de réflexion VIDE prérempli dans le prompt) : un « </think> » émis ensuite par
+// le modèle n'ouvre ni ne ferme rien — c'est sa FIN DE RÉPONSE. LFM3 1.7B le fait sur le prompt du
+// chat : « The capital of France is Paris.</think> » puis il répète sa réponse ; llama.cpp donne la
+// même chose (</think> 0,992 contre <|im_end|> 0,008, 2026-12-07), ce n'est donc pas le port. On
+// coupe là et on garde ce qui PRÉCÈDE — masquerReflexion, qui garde ce qui suit un </think>
+// orphelin (gabarit DeepSeek qui ouvre la réflexion), garderait la répétition. Limité aux archs où
+// c'est mesuré.
+export function finDirecteSurThink(arch: string): boolean {
+  return arch === 'lfm3';
 }
 
 // Build the model-ready prompt string from the chat history, per architecture chat template.
@@ -110,6 +121,24 @@ export function formatPrompt(chatMsgs: { role: string; content: string }[], arch
       formatted += `<|ifm|im_start|>${msg.role}\n${c}<|ifm|im_end|>`;
     });
     formatted += `<|ifm|im_start|>assistant\n<ifm|think>\n${think ? '' : '</ifm|think>\n'}`;
+    return formatted;
+  }
+
+  if (archType === 'lfm3') {
+    // LFM3 (gabarit du GGUF) : il écrit LUI-MÊME « <|startoftext|> » (add_bos_token = false), puis du
+    // ChatML. Les tours assistant de l'historique (avant le dernier tour utilisateur) portent
+    // « <think></think> » devant leur contenu : la réflexion n'est pas conservée. Réflexion ouverte
+    // par défaut (« <think> », enable_thinking=true) ; « /no_think » final la ferme d'emblée
+    // (« <think></think> », enable_thinking=false), même convention que Qwen 3.5.
+    let think = true;
+    formatted += '<|startoftext|>';
+    if (systemText.trim()) formatted += `<|im_start|>system\n${systemText}<|im_end|>\n`;
+    chatMsgs.forEach((msg, i) => {
+      let c = msg.content;
+      if (msg.role === 'user' && i === chatMsgs.length - 1 && /\s*\/no_think\s*$/.test(c)) { c = c.replace(/\s*\/no_think\s*$/, ''); think = false; }
+      formatted += `<|im_start|>${msg.role}\n${msg.role === 'assistant' ? '<think></think>' : ''}${c}<|im_end|>\n`;
+    });
+    formatted += `<|im_start|>assistant\n${think ? '<think>' : '<think></think>'}`;
     return formatted;
   }
 
@@ -225,7 +254,7 @@ export function formatPrompt(chatMsgs: { role: string; content: string }[], arch
 // 2026-08-13 sur Llama 3.2 1B, symptôme identique à des poids corrompus, d'où le temps perdu à
 // soupçonner la dé-permutation Q/K et les kernels). Même piège pour Ministral 3 avec « <s> ».
 export function templateWritesBos(archType: ArchType): boolean {
-  return archType === 'llama3' || archType === 'mistral3' || archType === 'spark' || archType === 'minicpm';
+  return archType === 'llama3' || archType === 'mistral3' || archType === 'spark' || archType === 'minicpm' || archType === 'lfm3';
 }
 
 // Les ids d'arrêt DÉCLARÉS PAR LE FICHIER lui-même (GGUF : tokenizer.ggml.eos_token_id, et l'id de

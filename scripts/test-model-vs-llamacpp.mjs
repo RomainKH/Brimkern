@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Modèle à graphe propre (Gemma 4, Qwen 3.5) dans le moteur (Dawn natif, comme la CLI) contre
+// Modèle à graphe propre (Gemma 4, Qwen 3.5, LFM3…) dans le moteur (Dawn natif, comme la CLI) contre
 // llama.cpp, sur le MÊME GGUF local.
 //
 //   node scripts/test-model-vs-llamacpp.mjs <fichier.gguf> [--tokens=48] [--llama] [--long]
@@ -35,6 +35,7 @@ const fmt = (arch, sys, user) => arch === 'gemma4'
   ? `<|turn>system\n${sys}<turn|>\n<|turn>user\n${user}<turn|>\n<|turn>model\n`
   : arch === 'k2-horizon' ? `<|ifm|im_start|>system\n${sys}<|ifm|im_end|><|ifm|im_start|>user\n${user}<|ifm|im_end|><|ifm|im_start|>assistant\n<ifm|think>\n</ifm|think>\n`
   : arch === 'spark2_5' ? `<｜start▁of▁sentence｜><|System|>\nyou are a helpful assistant.\n\n${sys}<｜end▁of▁sentence｜><｜start▁of▁sentence｜><|User|>${user}<｜end▁of▁sentence｜><｜start▁of▁sentence｜><|Bot|></think>`
+  : arch === 'lfm3' ? `<|startoftext|><|im_start|>system\n${sys}<|im_end|>\n<|im_start|>user\n${user}<|im_end|>\n<|im_start|>assistant\n<think></think>`
   : arch === 'qwen35' ? `<|im_start|>system\n${sys}<|im_end|>\n<|im_start|>user\n${user}<|im_end|>\n<|im_start|>assistant\n<think>\n`
   : `<|im_start|>system\n${sys}<|im_end|>\n<|im_start|>user\n${user} /no_think<|im_end|>\n<|im_start|>assistant\n`;
 // --long : > 1 000 tokens, pour exercer la fenêtre glissante (512) et les positions longues du
@@ -52,6 +53,7 @@ export { Gemma4Model } from ${src('src/lib/webgpu/gemma4Model.ts')};
 export { Qwen35Model } from ${src('src/lib/webgpu/qwen35Model.ts')};
 export { SparkModel } from ${src('src/lib/webgpu/sparkModel.ts')};
 export { K2hModel } from ${src('src/lib/webgpu/k2hModel.ts')};
+export { Lfm3Model } from ${src('src/lib/webgpu/lfm3Model.ts')};
 export { CustomWebModel } from ${src('src/lib/webgpu/model.ts')};
 export { gemma4TokenizerFromGguf } from ${src('src/lib/gemma4Tokenizer.ts')};
 export { tokenizerFromGguf } from ${src('src/lib/ggufTokenizer.ts')};
@@ -86,6 +88,7 @@ console.log = quiet;
 if (ARCH === 'gemma4' && !engine.gemma4Ok) throw new Error('gate gemma4Ok tombé');
 if (ARCH === 'spark2_5' && !engine.sparkOk) throw new Error('gate sparkOk tombé');
 if (ARCH === 'qwen35' && !engine.qwen35SsmOk) throw new Error('gate qwen35SsmOk tombé');
+if (ARCH === 'lfm3' && !engine.lfm3Ok) throw new Error('gate lfm3Ok tombé');
 // Autres archs (qwen3, llama, qwen2…) : le chemin transformer classique, CustomWebModel.
 if (!engine.attnWideOk) console.log('⚠️ attention large KO : repli un-thread-par-tête');
 fp('après selfValidate');
@@ -107,11 +110,14 @@ async function llamaRef(nPredict) {
     return { content, completion_probabilities: tok.encode(content).slice(0, nPredict).map((id) => ({ id })) };
   }
   if (REF_FILE && exists(REF_FILE)) return JSON.parse(readF(REF_FILE, 'utf8'));
+  // Pénalités annulées EXPLICITEMENT : depuis la 1.1 (build 12977), llama-server reprend les
+  // réglages recommandés du GGUF (LFM3 : repeat_penalty 1.1) — la « référence gloutonne » ne l'était
+  // plus, et 5 des 8 « écarts » d'un forçage long étaient des choix pénalisés de llama.cpp.
   const port = 18000 + Math.floor(Math.random() * 1000);
   const srv = spawn(process.env.LLAMA_SERVER || 'llama-server', ['-m', gguf, '--port', String(port), '-ngl', '99', '-c', '4096', '--log-disable', ...(process.env.LLAMA_ARGS || '').split(' ').filter(Boolean)], { stdio: 'ignore' });
   try {
     for (let i = 0; i < 240; i++) { try { const r = await fetch(`http://127.0.0.1:${port}/health`); if (r.ok) break; } catch {} await new Promise((r) => setTimeout(r, 500)); }
-    const r = await fetch(`http://127.0.0.1:${port}/completion`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: ids, n_predict: nPredict, temperature: 0, top_k: 1, n_probs: 10, cache_prompt: false }) });
+    const r = await fetch(`http://127.0.0.1:${port}/completion`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: ids, n_predict: nPredict, temperature: 0, top_k: 1, repeat_penalty: 1, presence_penalty: 0, frequency_penalty: 0, dry_multiplier: 0, n_probs: 10, cache_prompt: false }) });
     const j = await r.json();
     if (REF_FILE) writeF(REF_FILE, JSON.stringify(j));
     return j;
@@ -124,7 +130,7 @@ if (process.argv.includes('--llama-ref-only')) {
 }
 
 if (process.env.G4_LAYERFP) { const orig = engine.settleGpu.bind(engine); let nSettle = 0; engine.settleGpu = async () => { await orig(); if (++nSettle % 4 === 0 || nSettle > 31) fp(`après ${nSettle} vidanges`); }; }
-const model = ARCH === 'gemma4' ? new M.Gemma4Model(engine, source, manifest) : ARCH === 'qwen35' ? new M.Qwen35Model(engine, source, manifest) : ARCH === 'spark2_5' ? new M.SparkModel(engine, source, manifest) : ARCH === 'k2-horizon' ? new M.K2hModel(engine, source, manifest) : new M.CustomWebModel(engine, source, manifest);
+const model = ARCH === 'gemma4' ? new M.Gemma4Model(engine, source, manifest) : ARCH === 'qwen35' ? new M.Qwen35Model(engine, source, manifest) : ARCH === 'spark2_5' ? new M.SparkModel(engine, source, manifest) : ARCH === 'k2-horizon' ? new M.K2hModel(engine, source, manifest) : ARCH === 'lfm3' ? new M.Lfm3Model(engine, source, manifest) : new M.CustomWebModel(engine, source, manifest);
 let t0 = performance.now();
 await model.prewarmGpu();
 console.log(`poids en VRAM : ${((performance.now() - t0) / 1000).toFixed(1)} s`);

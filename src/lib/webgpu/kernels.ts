@@ -196,6 +196,10 @@ export class WebGpuEngine {
 	gemma4Ok = true;
 	// Spark-X2.5 (sparkModel.ts) : porte par tête + RoPE partiel 64/256 des couches globales.
 	sparkOk = true;
+	// LFM3 (lfm3Model.ts) : shortconv à noyau 7 (mono-jeton, déroulée et batchée, avec son état),
+	// porte par tête 16×128, RoPE NEOX à facteurs hd 128 — aux formes du 1.7B. false → une archi
+	// lfm3 refuse de charger avec un message clair. Posé par selfValidate, ou forcé par ?lfm3=0.
+	lfm3Ok = true;
 	// MoE (qwen35moe) : routage top-K, GEMV K-quant indexés par expert, somme pondérée.
 	moeOk = true;
 	// Prefill MoE : GEMM groupé par expert (repli : le GEMV par case, correct mais relit les poids).
@@ -379,6 +383,10 @@ export class WebGpuEngine {
 			if (urlFlag('lfm2') === '0') {
 				this.lfm2ShortConvOk = false;
 				console.warn('[webgpu] kernel shortconv LFM2 COUPÉ par ?lfm2=0');
+			}
+			if (urlFlag('lfm3') === '0') {
+				this.lfm3Ok = false;
+				console.warn('[webgpu] chemin LFM3 COUPÉ par ?lfm3=0 : un modèle lfm3 refusera de charger');
 			}
 			if (urlFlag('lfm2resident') === '0') {
 				this.lfm2ResidentOk = false;
@@ -2749,6 +2757,23 @@ export class WebGpuEngine {
 		const out = this.storage(T * d * 4);
 		this.recordPass(enc, 'moe_sum', [p, y, w, out], this.grid1D(T * d));
 		trash.push(p, out);
+		return out;
+	}
+
+	// Shortconv LFM sur T jetons pour les modèles à graphe propre (lfm3Model.ts) : batchée dès que
+	// T ≥ LC-1 (gate lfm2BatchOk), sinon déroulée jeton par jeton — le kernel mono-jeton lit SA
+	// ligne en tête de tampon, chaque ligne de bcx [T][3D] est donc recopiée à part. L'état
+	// stateBuf [(LC-1)·D] persiste (mis à jour en place, jamais mis au trash).
+	recShortConv(enc: GPUAny, trash: GPUAny[], bcx: GPUAny, stateBuf: GPUAny, wConv: GPUAny, D: number, LC: number, T: number): GPUAny {
+		if (T >= LC - 1 && this.lfm2BatchOk) return this.recLfm2ShortConvBatch(enc, trash, bcx, stateBuf, wConv, D, LC, T);
+		if (T === 1) return this.recLfm2ShortConv(enc, trash, bcx, stateBuf, wConv, D, LC);
+		const out = this.storage(T * D * 4); trash.push(out);
+		for (let t = 0; t < T; t++) {
+			const row = this.storage(3 * D * 4); trash.push(row);
+			enc.copyBufferToBuffer(bcx, t * 3 * D * 4, row, 0, 3 * D * 4);
+			const o = this.recLfm2ShortConv(enc, trash, row, stateBuf, wConv, D, LC);
+			enc.copyBufferToBuffer(o, 0, out, t * D * 4, D * 4);
+		}
 		return out;
 	}
 
@@ -5257,6 +5282,89 @@ export class WebGpuEngine {
 			} catch (e) {
 				this.sparkOk = false;
 				console.error('[selfValidate] Spark-X2.5 KO :', e);
+			}
+		}
+
+		// LFM3 (non bloquant) : ce que son graphe ajoute, aux formes du 1.7B (D 2 048, noyau 7, 16 têtes
+		// de 128), contre la sémantique de llama.cpp (lfm-base.cpp : bx = b·x, conv causale sur l'état,
+		// y = c·conv). Shortconv mono-jeton (T = 1), déroulée (T = 3 < LC-1) et batchée (T = 9), depuis
+		// un état NON nul : sortie ET état final. Porte par tête. RoPE NEOX à facteurs (division par ff,
+		// comme ggml) à position non nulle.
+		if (this.lfm3Ok) {
+			const rel = (x: Float32Array, y: Float32Array) => x.length === y.length && x.every((v, i) => Math.abs(v - y[i]) <= 1e-3 * (1 + Math.abs(y[i])));
+			const G = globalThis as any;
+			const up = (a: Float32Array) => { const b = this.storage(a.byteLength); this.device.queue.writeBuffer(b, 0, a); return b; };
+			// Enregistre, soumet, relit plusieurs tampons (sortie, état…) de la même soumission.
+			const runRead = async (lens: number[], record: (enc: GPUAny, trash: GPUAny[]) => GPUAny[]): Promise<Float32Array[]> => {
+				const trash: GPUAny[] = [];
+				const enc = this.device.createCommandEncoder();
+				const srcs = record(enc, trash);
+				const reads = srcs.map((src, j) => {
+					const r = this.device.createBuffer({ size: lens[j] * 4, usage: G.GPUBufferUsage.COPY_DST | G.GPUBufferUsage.MAP_READ });
+					enc.copyBufferToBuffer(src, 0, r, 0, lens[j] * 4);
+					return r;
+				});
+				this.device.queue.submit([enc.finish()]);
+				const outs: Float32Array[] = [];
+				for (const r of reads) { await r.mapAsync(G.GPUMapMode.READ); outs.push(new Float32Array(r.getMappedRange().slice(0))); r.unmap(); r.destroy(); }
+				this.release(trash);
+				return outs;
+			};
+			const lfm3Fail = async (): Promise<string | null> => {
+				const D = 2048, LC = 7;
+				for (const T of [1, 3, 9]) {
+					const bcx = rand(T * 3 * D), st0 = rand((LC - 1) * D), wc = rand(D * LC);
+					const st = st0.slice(), outRef = new Float32Array(T * D);
+					for (let t = 0; t < T; t++) {
+						const r = t * 3 * D;
+						for (let i = 0; i < D; i++) {
+							const bxn = bcx[r + i] * bcx[r + 2 * D + i];
+							let y = wc[i * LC + (LC - 1)] * bxn;
+							for (let k = 0; k < LC - 1; k++) y += wc[i * LC + k] * st[k * D + i];
+							for (let k = 0; k + 2 < LC; k++) st[k * D + i] = st[(k + 1) * D + i];
+							st[(LC - 2) * D + i] = bxn;
+							outRef[t * D + i] = y * bcx[r + D + i];
+						}
+					}
+					const bb = up(bcx), sb = up(st0), wb = up(wc);
+					const [o, so] = await runRead([T * D, (LC - 1) * D], (enc, trash) => [this.recShortConv(enc, trash, bb, sb, wb, D, LC, T), sb]);
+					this.release([bb, sb, wb]);
+					if (!rel(o, outRef)) return `shortconv T=${T} (sortie)`;
+					if (!rel(so, st)) return `shortconv T=${T} (état)`;
+				}
+				{
+					const T = 3, H = 16, hd = 128, n = T * H * hd, x = rand(n), g = rand(T * H);
+					const xb = up(x), gb = up(g);
+					const [got] = await runRead([n], (enc, trash) => [this.recHeadGate(enc, trash, xb, gb, n, hd)]);
+					this.release([xb, gb]);
+					if (!rel(got, x.map((v, i) => v / (1 + Math.exp(-g[Math.floor(i / hd)]))))) return 'head_gate 16×128';
+				}
+				{
+					const T = 2, H = 4, hd = 128, past = 41, base = 1e6, rows = T * H, half = hd / 2, x = rand(rows * hd);
+					const ff = Float32Array.from({ length: half }, (_, i) => (i < half / 2 ? 1 : 1 + i));
+					const xb = up(x), fb = up(ff);
+					const [got] = await runRead([rows * hd], (enc, trash) => [this.recRopeFactors(enc, trash, xb, fb, rows, hd, H, past, base, false)]);
+					this.release([xb, fb]);
+					const ref = x.slice();
+					for (let r = 0; r < rows; r++) {
+						const pos = past + Math.floor(r / H), o = r * hd;
+						for (let i = 0; i < half; i++) {
+							const a = pos / (Math.pow(base, (2 * i) / hd) * ff[i]), c = Math.cos(a), s2 = Math.sin(a);
+							ref[o + i] = x[o + i] * c - x[o + i + half] * s2;
+							ref[o + i + half] = x[o + i + half] * c + x[o + i] * s2;
+						}
+					}
+					if (!rel(got, ref)) return 'rope_factors NEOX hd 128';
+				}
+				return null;
+			};
+			try {
+				const f = await lfm3Fail();
+				if (f) { this.lfm3Ok = false; console.error(`[selfValidate] LFM3 KO (${f}) : un modèle lfm3 refuserait de charger (non bloquant pour le reste).`); }
+				else console.log('[selfValidate] LFM3 OK (shortconv noyau 7 mono/déroulée/batchée, porte par tête, RoPE à facteurs)');
+			} catch (e) {
+				this.lfm3Ok = false;
+				console.error('[selfValidate] LFM3 KO :', e);
 			}
 		}
 

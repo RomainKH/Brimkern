@@ -1,0 +1,173 @@
+// LFM3 (LiquidAI, 1.7B) — graphe propre, 100 % résident, une soumission GPU par appel.
+//
+// Référence : llama.cpp src/models/lfm3.cpp + lfm-base.cpp (ajoutés le 2026-10-27, #31252). Un
+// hybride à la LFM2, avec trois différences qui empêchent de réutiliser lfm2Model.ts :
+//   1. couches shortconv (head_count_kv = 0) à noyau 7 (LFM2 : 3) — bx = b·x, conv causale sur un
+//      état de 6 lignes, y = c·conv, puis out_proj ;
+//   2. couches d'attention GQA (16 têtes de 128, 4 KV ; une couche sur deux, 2, 4…22) avec q/k-norm
+//      par tête, RoPE NEOX sur toute la tête, PORTE SCALAIRE par tête sigmoid(attn_norm(x)·Wg) avant
+//      attn_output (kernel head_gate de Spark-X2.5). Le motif du GGUF met 5 d'entre elles (4, 8…20) à
+//      fenêtre glissante (256, θ 1e4, sans facteurs), les 6 autres globales (θ 1e6 + rope_freqs) ;
+//   3. normes EN SANDWICH : post_attention_norm sur la sortie du bloc (conv OU attention) avant le
+//      résiduel, post_ffw_norm sur celle du FFN (SwiGLU). Tête liée à token_embd, pas d'échelle
+//      d'embedding.
+// L'état de conv ne se rembobine pas : `recurrentState` (cf. Qwen35Model) — le chat ne reprend une
+// session que sur une continuation exacte.
+
+import { CustomWebModel, type TensorSource } from './model';
+import { type WebGpuEngine } from './kernels';
+import { type Manifest } from './ggufParser';
+import { GraphModel, type Gpu } from './graphModel';
+
+interface Lfm3Layer {
+	attnNorm: Gpu; postAttnNorm?: Gpu; ffnNorm: Gpu; postFfnNorm?: Gpu;
+	wgate: Gpu; wup: Gpu; wdown: Gpu;
+	// shortconv
+	inProj?: Gpu; convW?: Gpu; outProj?: Gpu;
+	// attention
+	wq?: Gpu; wk?: Gpu; wv?: Gpu; wg?: Gpu; wo?: Gpu; qNorm?: Gpu; kNorm?: Gpu;
+}
+
+export class Lfm3Model extends GraphModel<null> {
+	private layers: Lfm3Layer[] = [];
+	private ropeFf: Gpu = null;
+	private convState = new Map<number, Gpu>();
+
+	constructor(engine: WebGpuEngine, file: Blob | File | TensorSource, manifest: Manifest) {
+		super(engine, file, manifest);
+		if (!manifest.config.lfm3) throw new Error('Lfm3Model : manifeste sans config lfm3');
+	}
+
+	get recurrentState(): boolean { return true; }
+
+	private get l3() { return this.manifest.config.lfm3!; }
+
+	private async loadLayer(i: number): Promise<Lfm3Layer> {
+		await this.ensureLayerSpan(i);
+		const p = `blk.${i}`;
+		const has = (n: string) => !!this.manifest.tensors[`${p}.${n}.weight`];
+		const vec = async (n: string) => this.up(await this.dequant(`${p}.${n}.weight`));
+		const [attnNorm, ffnNorm, postAttnNorm, postFfnNorm] = await Promise.all([
+			vec('attn_norm'), vec('ffn_norm'),
+			has('post_attention_norm') ? vec('post_attention_norm') : Promise.resolve(undefined),
+			has('post_ffw_norm') ? vec('post_ffw_norm') : Promise.resolve(undefined),
+		]);
+		const l: Lfm3Layer = {
+			attnNorm, ffnNorm, postAttnNorm, postFfnNorm,
+			wgate: await this.mat(`${p}.ffn_gate.weight`),
+			wup: await this.mat(`${p}.ffn_up.weight`),
+			wdown: await this.mat(`${p}.ffn_down.weight`),
+		};
+		if (this.l3.attn[i]) {
+			l.wq = await this.mat(`${p}.attn_q.weight`);
+			l.wk = await this.mat(`${p}.attn_k.weight`);
+			l.wv = await this.mat(`${p}.attn_v.weight`);
+			l.wg = await this.mat(`${p}.attn_gate.weight`);
+			l.wo = await this.mat(`${p}.attn_output.weight`);
+			l.qNorm = await vec('attn_q_norm');
+			l.kNorm = await vec('attn_k_norm');
+		} else {
+			// conv.weight [LC, D] en F32 : w[i·LC + k], k = LC-1 = le jeton courant (ggml_ssm_conv).
+			l.convW = await vec('shortconv.conv');
+			l.inProj = await this.mat(`${p}.shortconv.in_proj.weight`);
+			l.outProj = await this.mat(`${p}.shortconv.out_proj.weight`);
+		}
+		this.dropLayerBytes(i);
+		return l;
+	}
+
+	async prewarmGpu(onProgress?: (doneBytes: number, totalBytes: number) => void): Promise<void> {
+		if (!this.engine.lfm3Ok) throw new Error('LFM3 indisponible sur ce GPU (selfValidate, ou ?lfm3=0).');
+		const { blockCount, d, headDim } = this.manifest.config;
+		const layerBytes = this.layerBytes(blockCount);
+		const total = layerBytes.reduce((a, b) => a + b, 0);
+		let done = 0;
+		const ff = this.manifest.tensors['rope_freqs.weight'] ? await this.dequant('rope_freqs.weight') : new Float32Array(headDim / 2).fill(1);
+		this.ropeFf = this.up(ff);
+		for (let i = 0; i < blockCount; i++) {
+			this.layers[i] = await this.loadLayer(i);
+			await this.engine.settleGpu(); // cf. Gemma4Model.prewarmGpu : sans ça le pic double
+			done += layerBytes[i];
+			onProgress?.(done, total);
+		}
+		await this.getFinalNormGpu();
+		await this.getProjectionQ8(d);
+		await this.engine.settleGpu();
+	}
+
+	protected prepareInputs(): Promise<null> { return Promise.resolve(null); }
+
+	// État de conv : remis à zéro avec le KV (createBuffer rend un tampon à zéro, garanti par WebGPU).
+	protected resetState(): void {
+		super.resetState();
+		for (const b of this.convState.values()) b.destroy?.();
+		this.convState.clear();
+	}
+	private convFor(i: number): Gpu {
+		let b = this.convState.get(i);
+		if (!b) {
+			const G = globalThis as any;
+			b = this.engine.device.createBuffer({ size: (this.l3.lCache - 1) * this.manifest.config.d * 4, usage: G.GPUBufferUsage.STORAGE | G.GPUBufferUsage.COPY_DST | G.GPUBufferUsage.COPY_SRC });
+			this.convState.set(i, b);
+		}
+		return b;
+	}
+
+	public unload(): void {
+		this.resetState();
+		for (const l of this.layers) for (const b of Object.values(l)) if (b) CustomWebModel.destroyWeight(b);
+		this.layers = [];
+		this.ropeFf?.destroy?.();
+		this.ropeFf = null;
+		super.unload();
+	}
+
+	protected recordForward(enc: Gpu, trash: Gpu[], embeds: Float32Array, _extra: null, T: number, pastLen: number, taps?: Gpu[]): Gpu {
+		const e = this.engine;
+		const c = this.manifest.config, l3 = this.l3;
+		const { d, nHeads, nKvHeads, headDim: hd, ffn, rmsEps: eps } = c;
+		const qDim = nHeads * hd, kvDim = nKvHeads * hd, kvLen = pastLen + T;
+		const x0 = e.storage(embeds.byteLength); trash.push(x0);
+		e.device.queue.writeBuffer(x0, 0, embeds);
+		let x: Gpu = x0;
+		for (let i = 0; i < c.blockCount; i++) {
+			const layerStart = trash.length;
+			const w = this.layers[i];
+			const n1 = e.recRmsnorm(enc, trash, x, w.attnNorm, T, d, eps);
+			let o: Gpu;
+			if (!l3.attn[i]) {
+				const bcx = e.recMM(enc, trash, n1, w.inProj, T, d, 3 * d, false);
+				const conv = e.recShortConv(enc, trash, bcx, this.convFor(i), w.convW, d, l3.lCache, T);
+				o = e.recMM(enc, trash, conv, w.outProj, T, d, d, false);
+			} else {
+				const swa = l3.swa[i];
+				const rope = (v: Gpu, nH: number) => swa
+					? e.recRope(enc, trash, v, T * nH, hd, nH, pastLen, l3.ropeThetaSwa, false)
+					: e.recRopeFactors(enc, trash, v, this.ropeFf, T * nH, hd, nH, pastLen, c.ropeTheta, false);
+				const q = rope(e.recRmsnorm(enc, trash, e.recMM(enc, trash, n1, w.wq, T, d, qDim, false), w.qNorm, T * nHeads, hd, eps), nHeads);
+				const k = rope(e.recRmsnorm(enc, trash, e.recMM(enc, trash, n1, w.wk, T, d, kvDim, false), w.kNorm, T * nKvHeads, hd, eps), nKvHeads);
+				const v = e.recMM(enc, trash, n1, w.wv, T, d, kvDim, false);
+				const cache = this.ensureKv(i, kvLen, kvDim);
+				enc.copyBufferToBuffer(k, 0, cache.k, pastLen * kvDim * 4, T * kvDim * 4);
+				enc.copyBufferToBuffer(v, 0, cache.v, pastLen * kvDim * 4, T * kvDim * 4);
+				const attn = e.recAttention(enc, trash, q, cache.k, cache.v, T, nHeads, nKvHeads, hd, kvLen, pastLen, 1 / Math.sqrt(hd), 0, swa ? l3.window : 0);
+				const gate = e.recMM(enc, trash, n1, w.wg, T, d, nHeads, false);
+				o = e.recMM(enc, trash, e.recHeadGate(enc, trash, attn, gate, T * qDim, hd), w.wo, T, qDim, d, false);
+			}
+			if (w.postAttnNorm) o = e.recRmsnorm(enc, trash, o, w.postAttnNorm, T, d, eps);
+			const h = e.recBinary(enc, trash, 'add', o, x, T * d);
+
+			const n2 = e.recRmsnorm(enc, trash, h, w.ffnNorm, T, d, eps);
+			const g = e.recBinary(enc, trash, 'swiglu', e.recMM(enc, trash, n2, w.wgate, T, d, ffn, false), e.recMM(enc, trash, n2, w.wup, T, d, ffn, false), T * ffn);
+			let f = e.recMM(enc, trash, g, w.wdown, T, ffn, d, false);
+			if (w.postFfnNorm) f = e.recRmsnorm(enc, trash, f, w.postFfnNorm, T, d, eps);
+			x = e.recBinary(enc, trash, 'add', f, h, T * d);
+			taps?.push(x);
+			if (!taps) e.recycleStorage(trash.slice(layerStart).filter((b) => b !== x));
+		}
+		const normed = e.recRmsnorm(enc, trash, x, this.finalNormGpu, T, d, eps);
+		const last = e.storage(d * 4); trash.push(last);
+		enc.copyBufferToBuffer(normed, (T - 1) * d * 4, last, 0, d * 4);
+		return last;
+	}
+}

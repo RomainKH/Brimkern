@@ -365,6 +365,8 @@ export const GGUF_ARCH_FAMILY: Partial<Record<string, { archType: ArchType; toke
   qwen3: { archType: 'qwen3', tokenizerId: 'Qwen/Qwen3-0.6B' },
   qwen35: { archType: 'qwen35', tokenizerId: 'Qwen/Qwen2.5-Coder-3B-Instruct' },
   qwen3_5: { archType: 'qwen35', tokenizerId: 'Qwen/Qwen2.5-Coder-3B-Instruct' },
+  // LFM3 : vocab 128 000 propre (lu dans le GGUF ; ce dépôt public ne sert qu'au repli).
+  lfm3: { archType: 'lfm3', tokenizerId: 'LiquidAI/LFM3-1.7B' },
   mistral3: { archType: 'mistral3', tokenizerId: 'unsloth/Ministral-3-3B-Instruct-2512' },
   // `llama` MANQUAIT (ajouté 2026-08-13) : un GGUF llama chargé HORS preset — champ « n'importe quel
   // modèle », deeplink ?model=, URL collée — gardait le tokenizer sélectionné dans l'UI (souvent une
