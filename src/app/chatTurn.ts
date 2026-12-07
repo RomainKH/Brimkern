@@ -55,8 +55,11 @@ export async function augmentTurn(text: string, tools: TurnTools, locale: string
     const { searchWeb } = await import('@/lib/webSearch');
     const results = await searchWeb(text, locale === 'fr' ? 'fr' : 'en');
     if (results.length) {
-      modelText = `${text}\n\n[Contexte issu d'une recherche web (Wikipédia). Appuie-toi sur ces extraits et cite tes sources :]\n` +
-        results.map((r, i) => `(${i + 1}) ${r.title} : ${r.extract}\nSource : ${r.url}`).join('\n');
+      // Consignes injectées dans la langue de la PAGE (comme la langue de Wikipédia ci-dessus) : en
+      // français sur le site anglais, un petit modèle les recopiait dans sa réponse — vu sur le banc
+      // chat-replay : « (Reference: Contexte issu d'une recherche web (Wikipédia)) ».
+      modelText = `${text}\n\n${t('[Context from a web search (Wikipedia). Rely on these extracts and cite your sources:]', "[Contexte issu d'une recherche web (Wikipédia). Appuie-toi sur ces extraits et cite tes sources :]")}\n` +
+        results.map((r, i) => t(`(${i + 1}) ${r.title}: ${r.extract}\nSource: ${r.url}`, `(${i + 1}) ${r.title} : ${r.extract}\nSource : ${r.url}`)).join('\n');
       webNote = ` · 🌐 ${results.length} ${results.length > 1 ? t('Wikipedia sources', 'sources Wikipédia') : t('Wikipedia source', 'source Wikipédia')}`;
     }
     show('');
@@ -70,7 +73,7 @@ export async function augmentTurn(text: string, tools: TurnTools, locale: string
       const { readUrl } = await import('@/lib/webSearch');
       const page = await readUrl(urlMatch[0]);
       if (page) {
-        modelText += `\n\n[Contenu de la page ${page.url} :]\n${page.content}`;
+        modelText += `\n\n${t(`[Content of the page ${page.url}:]`, `[Contenu de la page ${page.url} :]`)}\n${page.content}`;
         webNote += t(' · 🔗 link read', ' · 🔗 lien lu');
       }
       show('');
@@ -82,6 +85,10 @@ export async function augmentTurn(text: string, tools: TurnTools, locale: string
   if (tools.localTools) {
     const calcs = detectCalcs(text);
     if (calcs.length) {
+      // Consigne laissée en français sur les deux sites, contrairement à celles du web : la version
+      // anglaise a dégradé le seul tirage mesuré (chat-replay A/3, Qwen3 0.6B : « The product of
+      // 12345678 is 7006652* » au lieu de « The product of 1234 and 5678 is 7006652 »). La passer en
+      // anglais demande une comparaison sur plusieurs graines (ROADMAP § 34.5).
       modelText += `\n\n[Calculatrice. Résultats exacts, utilise-les tels quels : ${calcs.map((c) => `${c.expr} = ${formatCalc(c.value)}`).join(' ; ')}]`;
       webNote += t(' · 🧮 calc', ' · 🧮 calcul');
     }
