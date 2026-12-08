@@ -14,6 +14,7 @@ import { SHADERS, MATMUL_T_F16W } from "./shaders";
 import { generatedShader } from "./wgsl/gemv";
 import { GpuProfiler } from "./gpuProfile";
 import { installEncStat } from "./encStat";
+import { GpuBusyMeter } from "./gpuBusy";
 import { urlFlag } from "./urlFlags";
 // Ré-exportées : graphModel, gemma4Model et qwen35Model les importent depuis ./kernels.
 import { dequantQ4KCpu, dequantQ6KCpu, fwhtInPlace, hadamardRowsCpu, hadamardInverseRowCpu, bf16ToF32, dequantPQ2_0Cpu } from './cpuRef';
@@ -160,6 +161,19 @@ export class WebGpuEngine {
 	maxStorageBufferBindingSize = 0;
 	// Whether the device supports `shader-f16` (enables the f16-weight matmul for BRIK models).
 	hasF16 = false;
+	// Ce que l'adapter dit de lui-même (GPUAdapterInfo) — affiché dans l'encadré GPU du chat. Chrome
+	// laisse souvent `description` vide (vie privée) ; vendor + architecture restent.
+	adapterInfo: { vendor: string; architecture: string; description: string; subgroupMinSize?: number; subgroupMaxSize?: number } | null = null;
+	private busy: GpuBusyMeter | null = null;
+	/** Mesure d'occupation du GPU par ce moteur (gpuBusy.ts), installée au premier appel ; null sous
+	 *  `?gpumeter=0` (bras témoin) ou sans device. */
+	busyMeter(): GpuBusyMeter | null {
+		if (!this.busy && this.device && !this.lost) {
+			try { if (urlFlag('gpumeter') === '0') return null; } catch { /* hors navigateur */ }
+			this.busy = new GpuBusyMeter(this.device.queue);
+		}
+		return this.busy;
+	}
 	// Set to the name of the selfValidate stage that failed (surfaced in the UI error), else null.
 	validationFailure: string | null = null;
 	// Device perdu (TDR, mémoire reprise par l'OS — fréquent sur mobile en contexte long) : tout
@@ -374,6 +388,10 @@ export class WebGpuEngine {
 			catch { this.device = await adapter.requestDevice(); }
 		}
 		this.instrumentMemory();
+		try {
+			const ai = adapter.info;
+			if (ai) this.adapterInfo = { vendor: ai.vendor || '', architecture: ai.architecture || '', description: ai.description || '', subgroupMinSize: ai.subgroupMinSize, subgroupMaxSize: ai.subgroupMaxSize };
+		} catch { /* navigateur sans GPUAdapterInfo */ }
 		if (WebGpuEngine.encStatOn) installEncStat(this.device);
 		this.maxStorageBufferBindingSize = this.device.limits?.maxStorageBufferBindingSize ?? 134217728;
 		this.hasF16 = !!this.device.features?.has?.('shader-f16');

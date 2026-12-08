@@ -53,6 +53,7 @@ import { nextMsgId } from './ids';
 import { CONTEXT_SOFT_CAP, approxTokens, type PastedAttachment, type QueuedMessage } from './composer-shared';
 import type { Message } from './types';
 import { gateErrorText } from '@/lib/webgpu/gateError';
+import GpuBox from './GpuBox';
 
 // Sentinel "model URL" marking a conversation as an image (text→image) session, so auto-resume loads
 // the image model instead of trying to fetch it as an LLM (no real URL — PRESET_MODELS won't match it).
@@ -2451,6 +2452,19 @@ function App() {
             </div>
           </div>
           <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            {/* Encadré GPU (§ 34 étape 6) : bureau seulement, quand un moteur tourne. */}
+            {!isMobile && activeEngine && (
+              <GpuBox
+                engine={activeEngine}
+                decodeTps={(() => {
+                  for (let i = messages.length - 1; i >= 0; i--) {
+                    const tm = messages[i].timings;
+                    if (messages[i].role === 'assistant' && tm && tm.decode_tokens > 1 && tm.decode_speed_ts > 0) return tm.decode_speed_ts;
+                  }
+                  return null;
+                })()}
+              />
+            )}
             <button
               type="button"
               className="chat-header-icon-btn"
