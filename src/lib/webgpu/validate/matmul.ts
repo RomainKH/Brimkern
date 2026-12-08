@@ -348,6 +348,10 @@ export async function checkGemvMulti(eng: WebGpuEngine, kit: Kit): Promise<boole
 	if (eng.gemvMOk) {
 		const G = globalThis as any;
 		let bad: string | null = null;
+		// Ces formes (m = 2 à 8) passeraient par le GEMV tuilé (§ 34.8) : il a son propre test,
+		// celui-ci juge les « 4 colonnes », qui restent le repli quand gemvRtOk tombe.
+		const rtSaved = eng.gemvRtOk;
+		eng.gemvRtOk = false;
 		try {
 			for (const [kind, m, k, n] of [['q8', 1, 2560, 37], ['q8', 2, 2560, 37], ['q4k', 2, 10240, 7], ['q8', 2, 10240, 7], ['q8', 8, 10240, 5], ['q4k', 1, 2560, 29], ['q4k', 3, 2560, 29], ['q4k', 8, 10240, 5], ['q8', 5, 2560, 11], ['q4', 1, 2560, 33], ['q4', 4, 10240, 6]] as ['q8' | 'q4k' | 'q4', number, number, number][]) {
 				let w: GPUAny, wf: Float32Array;
@@ -393,10 +397,62 @@ export async function checkGemvMulti(eng: WebGpuEngine, kit: Kit): Promise<boole
 				let mx = 0; for (const v of ref) mx = Math.max(mx, Math.abs(v));
 				if (!got.every((v, i) => Math.abs(v - ref[i]) <= 2e-3 * (mx + 1))) { bad = `${kind} m=${m} k=${k} n=${n}`; break; }
 			}
-		} catch (e) { bad = String(e); }
+		} catch (e) { bad = String(e); } finally { eng.gemvRtOk = rtSaved; }
 		if (bad) { eng.gemvMOk = false; console.error(`[selfValidate] GEMV 4 colonnes KO (${bad}) : repli sur matmul_t_*_vec (m = 1) et les kernels de prefill (m ≥ 2).`); }
 		else console.log('[selfValidate] GEMV 4 colonnes OK (int8, q4, Q4_K natif, m = 1 à 8)');
 	}
+	return true;
+}
+
+// GEMV tuilé en registres (§ 34.8, gate non bloquant) : int8 et Q4_K natif, m = 2 à 16, n NON
+// multiple de C (colonnes de bord), k sur un et plusieurs tours de voies, contre le CPU sur les
+// MÊMES poids déquantifiés. Les formes réelles de LFM2.5-1.2B (k 2 048 / 8 192) y sont.
+export async function checkGemvTiled(eng: WebGpuEngine, kit: Kit): Promise<boolean> {
+	const { rand } = kit;
+	if (!eng.gemvRtOk) return true;
+	const G = globalThis as any;
+	let bad: string | null = null;
+	try {
+		const cases: ['q8' | 'q4k', number, number, number][] = [
+			['q4k', 2, 2048, 9], ['q4k', 3, 2048, 7], ['q4k', 5, 10240, 6], ['q4k', 8, 2048, 13], ['q4k', 9, 2048, 5], ['q4k', 12, 4096, 3], ['q4k', 16, 2048, 5],
+			['q8', 2, 2048, 11], ['q8', 4, 8192, 6], ['q8', 7, 2048, 9], ['q8', 8, 2560, 5], ['q8', 10, 8192, 3], ['q8', 16, 2048, 7],
+		];
+		for (const [kind, m, k, n] of cases) {
+			let w: GPUAny, wf: Float32Array;
+			if (kind === 'q8') {
+				wf = rand(n * k);
+				const f = eng.uploadGpu(wf);
+				w = eng.f32ToQ8Gpu(f, n * k);
+				f.destroy?.();
+				wf = dequantizeQ8(quantizeQ8(wf));
+			} else {
+				const nb = (n * k) / 256, b = new Uint8Array(nb * 144);
+				for (let i = 0; i < b.length; i++) b[i] = (Math.random() * 256) | 0;
+				for (let j = 0; j < nb; j++) { const dv = new DataView(b.buffer, j * 144); dv.setUint16(0, f32ToF16(0.01 + Math.random() * 0.02), true); dv.setUint16(2, f32ToF16(0.005 + Math.random() * 0.01), true); }
+				wf = dequantQ4KCpu(b, nb);
+				w = eng.uploadKq('Q4_K', b);
+			}
+			const a = rand(m * k);
+			const ref = new Float32Array(m * n);
+			for (let r = 0; r < m; r++) for (let c = 0; c < n; c++) { let acc = 0; for (let i = 0; i < k; i++) acc += a[r * k + i] * wf[c * k + i]; ref[r * n + c] = acc; }
+			const ab = eng.storage(a.byteLength); eng.device.queue.writeBuffer(ab, 0, a);
+			const trash: GPUAny[] = [];
+			const enc = eng.device.createCommandEncoder();
+			const out = eng.recMM(enc, trash, ab, w, m, k, n, false);
+			const read = eng.device.createBuffer({ size: m * n * 4, usage: G.GPUBufferUsage.COPY_DST | G.GPUBufferUsage.MAP_READ });
+			enc.copyBufferToBuffer(out, 0, read, 0, m * n * 4);
+			eng.device.queue.submit([enc.finish()]);
+			await read.mapAsync(G.GPUMapMode.READ);
+			const got = new Float32Array(read.getMappedRange().slice(0));
+			read.unmap(); read.destroy();
+			destroyWeightHandle(w);
+			eng.release([...trash, ab]);
+			let mx = 0; for (const v of ref) mx = Math.max(mx, Math.abs(v));
+			if (!got.every((v, i) => Math.abs(v - ref[i]) <= 2e-3 * (mx + 1))) { bad = `${kind} m=${m} k=${k} n=${n}`; break; }
+		}
+	} catch (e) { bad = String(e); }
+	if (bad) { eng.gemvRtOk = false; console.error(`[selfValidate] GEMV tuilé KO (${bad}) : repli sur les GEMV 4 colonnes et les kernels de prefill (m = 2 à 16).`); }
+	else console.log('[selfValidate] GEMV tuilé OK (int8, Q4_K natif, m = 2 à 16)');
 	return true;
 }
 

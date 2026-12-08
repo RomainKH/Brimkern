@@ -42,7 +42,7 @@ const fmt = (arch, sys, user) => arch === 'gemma4'
 // --long : > 1 000 tokens, pour exercer la fenêtre glissante (512) et les positions longues du
 // RoPE ; le prefill part alors par tranches de 256 comme dans le SDK (pastLen > 0, T > 1).
 const userMsg = LONG ? `Explain what this TypeScript module does, function by function.\n\n\`\`\`ts\n${LONG_CODE}\n\`\`\`` : 'Write a Python function is_prime(n) that returns True if n is prime.';
-const CHUNK = process.env.G4_NOCHUNK ? 1e9 : 256;
+const CHUNK = process.env.G4_NOCHUNK ? 1e9 : Number(process.env.CHUNK) || 256; // CHUNK=7 : prefill en tranches de 7 (GEMV multi-lignes)
 const prefill = async (m, toks, sid) => { let lg; for (let i = 0; i < toks.length; i += CHUNK) lg = await m.logitsKV(toks.slice(i, i + CHUNK), i, sid); return lg; };
 
 const dir = mkdtempSync(join(tmpdir(), 'g4nat-'));

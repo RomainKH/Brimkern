@@ -11,6 +11,7 @@
 // full pre-norm transformer layer, also checked against a CPU reference.
 
 import { SHADERS, MATMUL_T_F16W } from "./shaders";
+import { generatedShader } from "./wgsl/gemv";
 import { GpuProfiler } from "./gpuProfile";
 import { installEncStat } from "./encStat";
 import { urlFlag } from "./urlFlags";
@@ -259,6 +260,11 @@ export class WebGpuEngine {
 	// des kernels de prefill (un forward de 2 tokens coûtait 5× celui d'un token sur Qwen 3.5 4B).
 	// Brique du décodage spéculatif et des appels par lots. Gate selfValidate, ou ?gemvm=0 → repli.
 	gemvMOk = true;
+	// GEMV TUILÉ EN REGISTRES (m = 2 à 16, int8 et Q4_K natif, § 34.8) : M lignes × C colonnes par
+	// voie, chaque vec4 d'activations sert C colonnes. Prend la place des GEMV « 4 colonnes » et du
+	// GEMM Q4_K de prefill (déquantifié puis requantifié À CHAQUE APPEL dès m ≥ 9). Gate posé par
+	// selfValidate (checkGemvTiled, contre le CPU), ou ?gemvrt=0 → les chemins précédents.
+	gemvRtOk = true;
 	// Chemin LFM2 100 % RÉSIDENT (forwardToken → une soumission/un readback, état conv + K/V GPU) :
 	// true par défaut ; false → repli sur le forwardToken JS (correct, lent). Forcé par ?lfm2resident=0.
 	lfm2ResidentOk = true;
@@ -411,6 +417,10 @@ export class WebGpuEngine {
 			if (urlFlag('lfm3') === '0') {
 				this.lfm3Ok = false;
 				console.warn('[webgpu] chemin LFM3 COUPÉ par ?lfm3=0 : un modèle lfm3 refusera de charger');
+			}
+			if (urlFlag('gemvrt') === '0') {
+				this.gemvRtOk = false;
+				console.warn('[webgpu] GEMV tuilé (m = 2 à 16) COUPÉ par ?gemvrt=0 : GEMV 4 colonnes / prefill');
 			}
 			if (urlFlag('lfm2gguf') === '0') {
 				this.lfm2GraphOk = false;
@@ -680,6 +690,8 @@ export class WebGpuEngine {
 	private pipeline(name: string): GPUAny {
 		let p = this.pipelines[name];
 		if (!p) {
+			// Variantes générées (GEMV tuilés par m) : compilées au premier usage, pas à l'init.
+			if (!this.modules[name]) { const code = generatedShader(name); if (code) this.modules[name] = this.device.createShaderModule({ code }); }
 			p = this.device.createComputePipeline({ layout: 'auto', compute: { module: this.modules[name], entryPoint: 'main' } });
 			this.pipelines[name] = p;
 		}

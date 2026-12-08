@@ -8,8 +8,8 @@ import { quantizeQ4, dequantizeQ4 } from '../brik/q4web';
 import { quantizeQ8, dequantizeQ8 } from '../brik/q8web';
 import { f16ToF32, f32ToF16, conv3dCpu, ltxNormActCpu, ltxD2sCpu, ltxUnpatchifyCpu, convTranspose2dCpu, pixelShuffle2Cpu, resizeBilinearCpu, warpCpu } from './cpuRef';
 import type { WebGpuEngine } from './kernels';
-import { makeKit } from './validate/kit';
-import { checkMatmul, checkGemvMulti } from './validate/matmul';
+import { makeKit, type Kit } from './validate/kit';
+import { checkMatmul, checkGemvMulti, checkGemvTiled } from './validate/matmul';
 import { checkElementwise, checkRope, checkAttention, checkAttentionSplit, checkRmsnormVec, checkLayerForward, checkAttentionWide } from './validate/transformer';
 import { checkTopKPar, checkDecodePath } from './validate/decode';
 import { checkDequant, checkNativeKQuant, checkPq2 } from './validate/quant';
@@ -22,6 +22,17 @@ export async function selfValidate(eng: WebGpuEngine): Promise<boolean> {
 	const kit = makeKit(eng);
 	// Les sections, dans l'ordre d'origine : l'ordre compte (un gate en conditionne d'autres, le premier
 	// échec bloquant arrête tout et donne son nom à validationFailure).
+	// GEMV tuilé (§ 34.8) : coupé pendant les sections qui le précèdent — leurs formes m = 2 à 16
+	// (K-quant natifs, archis) passeraient sinon par lui AVANT son propre test, sans le dire. Elles
+	// jugent donc les kernels de repli ; checkGemvTiled juge le nouveau, contre le CPU.
+	// (Un échec bloquant avant son test le laisse coupé : le moteur refuse alors tout modèle.)
+	const gemvRtWanted = eng.gemvRtOk;
+	eng.gemvRtOk = false;
+	if (!(await selfValidateSections(eng, kit, gemvRtWanted))) return false;
+	return selfValidateTail(eng);
+}
+
+async function selfValidateSections(eng: WebGpuEngine, kit: Kit, gemvRtWanted: boolean): Promise<boolean> {
 	if (!(await checkMatmul(eng, kit))) return false;
 	if (!(await checkElementwise(eng, kit))) return false;
 	if (!(await checkRope(eng, kit))) return false;
@@ -44,6 +55,12 @@ export async function selfValidate(eng: WebGpuEngine): Promise<boolean> {
 	if (!(await checkNativeKQuant(eng, kit))) return false;
 	if (!(await checkPq2(eng, kit))) return false;
 	if (!(await checkGemvMulti(eng, kit))) return false;
+	eng.gemvRtOk = gemvRtWanted;
+	if (!(await checkGemvTiled(eng, kit))) return false;
+	return true;
+}
+
+async function selfValidateTail(eng: WebGpuEngine): Promise<boolean> {
 
 	// Image-gen primitives (jalon 1) are checked NON-blocking: they're not on the text path yet, so
 	// a bug in the new (browser-unvalidated) WGSL must NOT prevent loading an LLM. Logs pass/fail.

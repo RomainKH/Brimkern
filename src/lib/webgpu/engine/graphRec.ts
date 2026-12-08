@@ -6,6 +6,7 @@
 // L'import de la classe en valeur (constantes statiques) est circulaire mais ne sert qu'à l'appel.
 
 import { WG } from '../limits';
+import { GEMV_RT_MAX, gemvRtName, gemvRtCols } from '../wgsl/gemv';
 import { WebGpuEngine } from '../kernels';
 import type { LayerCfg } from '../kernels';
 
@@ -60,6 +61,10 @@ export function recMatmulQ8(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[], a:
 	if (m === 1 && this.gemvOk) {
 		const g = this.gemvGrid(n);
 		this.recordPass(enc, 'matmul_t_q8_vec', [this.uniform([m, k, n, g.stride]), a, q8.codes, q8.sc, out], g.grid);
+	} else if (m >= 2 && m <= GEMV_RT_MAX && this.gemvRtOk && k % 32 === 0) {
+		// Petits lots (vérification spéculative, appels groupés) : GEMV tuilé en registres (§ 34.8).
+		const g = this.gemvGrid(Math.ceil(n / gemvRtCols(m)));
+		this.recordPass(enc, gemvRtName('q8', m), [this.uniform([m, k, n, g.stride]), a, q8.codes, q8.sc, out], g.grid);
 	} else if (m === 2 && this.gemvMOk && k % 32 === 0) {
 		const g = this.gemvGrid(n);
 		this.recordPass(enc, 'matmul_t_q8_vec2', [this.uniform([m, k, n, g.stride]), a, q8.codes, q8.sc, out], g.grid);
@@ -92,6 +97,14 @@ export function recMatmulKq(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[], a:
 		const out = this.storage(n * 4);
 		const dims = this.uniform([1, k, n, g.stride]);
 		this.recordPass(enc, w.kq === 'Q4_K' ? 'matmul_t_q4k_vec' : w.kq === 'Q6_K' ? 'matmul_t_q6k_vec' : 'matmul_t_pq2_vec', [dims, a, w.buf, out], g.grid);
+		trash.push(dims, out);
+		return out;
+	}
+	if (m >= 2 && m <= GEMV_RT_MAX && w.kq === 'Q4_K' && this.gemvRtOk) {
+		const g = this.gemvGrid(Math.ceil(n / gemvRtCols(m)));
+		const out = this.storage(m * n * 4);
+		const dims = this.uniform([m, k, n, g.stride]);
+		this.recordPass(enc, gemvRtName('q4k', m), [dims, a, w.buf, out], g.grid);
 		trash.push(dims, out);
 		return out;
 	}

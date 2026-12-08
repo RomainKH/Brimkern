@@ -588,3 +588,91 @@ export const GEMV_WGSL = {
 			if (tid == 0u && col < d.n) { c[col] = part[0]; }
 		}`,
 };
+
+// ── GEMV TUILÉ EN REGISTRES (m = 2 à 16) : int8 et Q4_K natif — ROADMAP § 34.8 ──────────────────
+// Les GEMV « 4 colonnes » ci-dessus relisent les activations POUR CHAQUE COLONNE : à m = 8, chaque
+// mot de poids (4 poids, 2 o en Q4_K) coûte 8 lectures vec4 d'activations (128 o). Un forward de
+// LFM2.5-1.2B à 8 jetons coûtait 3,0× celui d'un jeton (Dawn natif, 2026-12-07), là où les poids
+// ne sont lus qu'une fois : le décodage spéculatif à blocs (DSpark, 6-10 positions vérifiées par
+// passe) n'y gagnait rien. Ici un thread porte M lignes × C colonnes : chaque vec4 d'activations
+// lu sert C colonnes, chaque mot de poids déquantifié sert M lignes. Un workgroup de 64 voies
+// partage C colonnes ; la voie g prend les sous-blocs de 32 poids g, g+64… (k = 2 048 : un chacun).
+// Réduction : chaque voie dépose ses M·C sommes (pas M·C+1 : sans conflit de bancs), puis M·C
+// voies additionnent chacune une colonne de 64. Accumulateurs NOMMÉS, code DÉROULÉ par le
+// générateur (pas de tableau privé indexé : spill/miscompile Adreno/Mali, cf. vecm). Un kernel
+// par (M, C) exact, compilé à la demande (generatedShader). Grille : ⌈n / C⌉ workgroups (foulée).
+export const GEMV_RT_MAX = 16;
+export const gemvRtCols = (m: number): number => (m <= 8 ? 4 : 2);
+export const gemvRtName = (fmt: 'q8' | 'q4k', m: number, cols = gemvRtCols(m)): string => `matmul_t_${fmt}_rt${m}x${cols}`;
+
+export function gemvRtWgsl(fmt: 'q8' | 'q4k', M: number, C: number): string {
+	const R = [...Array(M).keys()], Cs = [...Array(C).keys()], MC = M * C, P = MC + 1;
+	const q4k = fmt === 'q4k';
+	const bindings = q4k
+		? `@group(0) @binding(2) var<storage, read> q: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+		fn byteAt(base: u32, k: u32) -> u32 { return (q[base + (k >> 2u)] >> ((k & 3u) * 8u)) & 0xFFu; }`
+		: `@group(0) @binding(2) var<storage, read> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read_write> y: array<f32>;`;
+	const colHead = Cs.map((c) => q4k ? `
+				let b${c} = (cc${c} * nSb + sb) * 36u;
+				var sc${c}: u32; var mn${c}: u32;
+				if (j8 < 4u) { sc${c} = byteAt(b${c}, 4u + j8) & 63u; mn${c} = byteAt(b${c}, 8u + j8) & 63u; }
+				else { sc${c} = (byteAt(b${c}, 8u + j8) & 0xFu) | ((byteAt(b${c}, j8) >> 6u) << 4u); mn${c} = (byteAt(b${c}, 8u + j8) >> 4u) | ((byteAt(b${c}, 4u + j8) >> 6u) << 4u); }
+				let dm${c} = unpack2x16float(q[b${c}]);
+				let dd${c} = dm${c}.x * f32(sc${c}); let mm${c} = vec4<f32>(dm${c}.y * f32(mn${c}));
+				let w${c} = b${c} + 4u + (j8 >> 1u) * 8u;` : `
+				let si${c} = cc${c} * nSub + g;
+				let s${c} = unpack2x16float(sc[si${c} >> 1u])[si${c} & 1u];
+				let w${c} = cc${c} * kv + g * 8u;`).join('');
+	const perWord = Cs.map((c) => `
+					{
+						${q4k
+		? `let word = q[w${c} + w] >> sh;
+						let v = vec4<f32>(f32(word & 0xFu), f32((word >> 8u) & 0xFu), f32((word >> 16u) & 0xFu), f32((word >> 24u) & 0xFu)) * dd${c} - mm${c};`
+		: `let word = codes[w${c} + w];
+						let v = vec4<f32>(f32(i32(word << 24u) >> 24u), f32(i32(word << 16u) >> 24u), f32(i32(word << 8u) >> 24u), f32(i32(word) >> 24u)) * s${c};`}
+						${R.map((r) => `a${r}_${c} = a${r}_${c} + dot(x${r}, v);`).join(' ')}
+					}`).join('');
+	return `
+		struct Dims { m: u32, k: u32, n: u32, stride: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		${bindings}
+		var<workgroup> part: array<f32, ${64 * P}>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let tid = lid.x;
+			let col0 = (wid.y * d.stride + wid.x) * ${C}u;
+			let kv = d.k / 4u; let nSub = d.k / 32u;${q4k ? ' let nSb = d.k / 256u;' : ''}
+			${Cs.map((c) => `let cc${c} = min(col0 + ${c}u, d.n - 1u);`).join(' ')}
+			${R.map((r) => Cs.map((c) => `var a${r}_${c} = 0.0;`).join(' ')).join('\n\t\t\t')}
+			for (var g = tid; g < nSub; g = g + 64u) {${q4k ? `
+				let j8 = g & 7u; let sb = g >> 3u; let sh = (j8 & 1u) * 4u;` : ''}${colHead}
+				let aBase = g * 8u;
+				for (var w = 0u; w < 8u; w = w + 1u) {
+					let o = aBase + w;
+					${R.map((r) => `let x${r} = a[${r}u * kv + o];`).join(' ')}${perWord}
+				}
+			}
+			${R.map((r) => Cs.map((c) => `part[tid * ${P}u + ${r * C + c}u] = a${r}_${c};`).join(' ')).join('\n\t\t\t')}
+			workgroupBarrier();
+			if (tid < ${MC}u) {
+				var acc = 0.0;
+				for (var i = 0u; i < 64u; i = i + 1u) { acc = acc + part[i * ${P}u + tid]; }
+				let col = col0 + tid % ${C}u;
+				if (col < d.n) { y[(tid / ${C}u) * d.n + col] = acc; }
+			}
+		}`;
+}
+
+// Shaders produits à la demande (kernels.ts : pipeline()) — les variantes tuilées ci-dessus.
+export function generatedShader(name: string): string | null {
+	const m = /^matmul_t_(q8|q4k)_rt(\d+)x(\d+)$/.exec(name);
+	if (!m) return null;
+	const M = Number(m[2]), C = Number(m[3]);
+	// M·C ≤ 32 : la mémoire partagée de la réduction (64 × (M·C+1) f32) reste sous les 16 Kio garantis.
+	if (M < 1 || M > GEMV_RT_MAX || C < 1 || M * C > 32) return null;
+	return gemvRtWgsl(m[1] as 'q8' | 'q4k', M, C);
+}
