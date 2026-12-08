@@ -321,7 +321,7 @@ export default function StoragePanel({ onClose, onHistoryCleared, onCacheChanged
           {evictReport && (
             <div style={{ flexBasis: '100%', fontSize: 10.5, color: 'var(--text-muted)' }}>
               {evictReport.models.length > 0
-                ? `${t('Last clean:', 'Dernier nettoyage :')} ${new Date(evictReport.at).toLocaleDateString()} — ${fmt(evictReport.freedBytes)} (${evictReport.models.join(', ')})`
+                ? `${t('Last clean:', 'Dernier nettoyage :')} ${new Date(evictReport.at).toLocaleDateString(locale === 'fr' ? 'fr-FR' : 'en-US')} — ${fmt(evictReport.freedBytes)} (${evictReport.models.join(', ')})`
                 : t('Nothing to clean: no cached model has been unused that long.', 'Rien à nettoyer : aucun modèle en cache n’est resté inutilisé aussi longtemps.')}
             </div>
           )}
@@ -373,8 +373,8 @@ export default function StoragePanel({ onClose, onHistoryCleared, onCacheChanged
                         )}
                         {/* Dernier usage : c'est ce qui décide de l'éviction, donc ça doit être visible. */}
                         {usage[modelKey(g.key)] && (
-                          <span style={{ color: 'var(--text-muted)', fontSize: 10.5, flexShrink: 0 }} title={new Date(usage[modelKey(g.key)]).toLocaleString()}>
-                            {t('used', 'utilisé')} {new Date(usage[modelKey(g.key)]).toLocaleDateString()}
+                          <span style={{ color: 'var(--text-muted)', fontSize: 10.5, flexShrink: 0 }} title={new Date(usage[modelKey(g.key)]).toLocaleString(locale === 'fr' ? 'fr-FR' : 'en-US')}>
+                            {t('used', 'utilisé')} {new Date(usage[modelKey(g.key)]).toLocaleDateString(locale === 'fr' ? 'fr-FR' : 'en-US')}
                           </span>
                         )}
                         <span style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', flexShrink: 0 }}>{fmt(g.bytes)}</span>

@@ -29,6 +29,14 @@ async function openCache(): Promise<Cache | null> {
 	try { return await caches.open(CACHE_NAME); } catch { return null; }
 }
 
+// Plage lue dans le cache SEULEMENT (jamais de réseau, rien d'écrit) ; null si elle n'y est pas entière.
+async function cachedRangeOnly(cache: Cache, url: string, offset: number, length: number): Promise<Uint8Array | null> {
+	const hit = await cache.match(rangeKey(url, offset, offset + length - 1));
+	if (!hit) return null;
+	const bytes = new Uint8Array(await hit.arrayBuffer());
+	return bytes.byteLength === length ? bytes : null;
+}
+
 async function evictCachedRange(url: string, offset: number, length: number): Promise<void> {
 	const cache = await openCache();
 	if (!cache) return;
@@ -306,15 +314,21 @@ export async function streamImageBrik(
 }
 
 // Plan des plages d'un BRIK image (un span par shard de manifest.shards).
-async function planImageBrikRanges(url: string, signal?: AbortSignal): Promise<{ cache: NonNullable<Awaited<ReturnType<typeof openCache>>>; ranges: { off: number; len: number }[] } | null> {
+// L'EN-TÊTE se lit dans le cache SEULEMENT : cette fonction ne sert qu'à répondre « est-il en cache ? »,
+// et un en-tête absent veut déjà dire non. Elle passait par fetchRange, qui télécharge ET met en
+// cache : rouvrir une conversation vidéo (ou ouvrir la console de dev) re-créait les en-têtes de
+// modèles déjà purgés (~61 Ko chacun). Le panneau Stockage les listait comme des modèles, et
+// « Nettoyer maintenant » « supprimait » six modèles vidéo pour 365 Ko (signalé le 2026-12-08).
+async function planImageBrikRanges(url: string): Promise<{ cache: NonNullable<Awaited<ReturnType<typeof openCache>>>; ranges: { off: number; len: number }[] } | null> {
 	const cache = await openCache();
 	if (!cache) return null;
-	const head = await fetchRange(url, 0, 12, signal);
-	if (!head.ranged) return null;
-	const manifestLen = readBrikManifestLength(head.bytes);
-	const header = await fetchRange(url, 0, 12 + manifestLen, signal);
-	await verifyManifestDigest(url, manifestBytes(header.bytes));
-	const { manifest, dataStart } = parseBrikHeader(header.bytes);
+	const head = await cachedRangeOnly(cache, url, 0, 12);
+	if (!head) return null;
+	const manifestLen = readBrikManifestLength(head);
+	const headerBytes = await cachedRangeOnly(cache, url, 0, 12 + manifestLen);
+	if (!headerBytes) return null;
+	await verifyManifestDigest(url, manifestBytes(headerBytes));
+	const { manifest, dataStart } = parseBrikHeader(headerBytes);
 	if (!manifest.shards) return null;
 	const bases = computeShardBases(manifest.shards);
 	const ranges = manifest.shards.map((s) => ({ off: dataStart + bases[s.id], len: s.byteLength }));
