@@ -367,6 +367,10 @@ export const GGUF_ARCH_FAMILY: Partial<Record<string, { archType: ArchType; toke
   qwen3_5: { archType: 'qwen35', tokenizerId: 'Qwen/Qwen2.5-Coder-3B-Instruct' },
   // LFM3 : vocab 128 000 propre (lu dans le GGUF ; ce dépôt public ne sert qu'au repli).
   lfm3: { archType: 'lfm3', tokenizerId: 'LiquidAI/LFM3-1.7B' },
+  // LFM2 / LFM2.5 GGUF (graphe LFM3, profil lfm2) : MANQUAIT. Hors preset, l'arch restait celle de
+  // l'UI (« qwen » par défaut) — même ChatML, mais <|im_end|> (7) n'est un arrêt que pour `lfm2` :
+  // la première réponse allait jusqu'au plafond de tokens et inventait la suite du dialogue.
+  lfm2: { archType: 'lfm2', tokenizerId: 'LiquidAI/LFM2.5-1.2B-Instruct' },
   mistral3: { archType: 'mistral3', tokenizerId: 'unsloth/Ministral-3-3B-Instruct-2512' },
   // `llama` MANQUAIT (ajouté 2026-08-13) : un GGUF llama chargé HORS preset — champ « n'importe quel
   // modèle », deeplink ?model=, URL collée — gardait le tokenizer sélectionné dans l'UI (souvent une
