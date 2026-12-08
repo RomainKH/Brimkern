@@ -22,10 +22,50 @@ const RELEASES: Release[] = [
   {
     date: { en: 'December 8, 2026', fr: '8 décembre 2026' },
     tagline: {
-      en: 'LFM2 and LFM2.5 GGUFs from the Hub now open in the chat.',
-      fr: 'Les GGUF LFM2 et LFM2.5 du Hub s’ouvrent désormais dans le chat.',
+      en: 'LFM2 and LFM2.5 GGUFs open in the chat, LFM2.5 1.2B with a DSpark drafter (about twice as fast on code), SDK 0.8.6 with the same speculative decoding, a live GPU box in the chat, and a storage cleanup that says what it kept.',
+      fr: 'Les GGUF LFM2 et LFM2.5 s’ouvrent dans le chat, LFM2.5 1.2B avec un drafter DSpark (environ deux fois plus rapide en code), le SDK 0.8.6 avec le même décodage spéculatif, un encadré GPU en direct dans le chat, et un nettoyage du stockage qui dit ce qu’il garde.',
     },
     groups: [
+      {
+        title: { en: 'Chat: LFM2.5 1.2B, faster with DSpark', fr: 'Chat : LFM2.5 1.2B, plus rapide avec DSpark' },
+        items: [
+          {
+            en: 'LFM2.5 1.2B Instruct is now in the model picker. On a computer, Liquid AI’s 176 MB DSpark drafter loads alongside it and proposes 5 tokens at a time; the model checks them in one pass and keeps each one only if it would have picked it itself, so the reply does not change, only its speed. Measured in Chrome, alternated arms: code 69.5 → 133.7 tok/s, a recipe 66.6 → 83.0, prose 67.3 → 68.3. ?dspark=0 turns it off.',
+            fr: 'LFM2.5 1.2B Instruct est désormais dans le sélecteur de modèles. Sur ordinateur, le drafter DSpark de Liquid AI (176 Mo) se charge à côté et propose 5 jetons à la fois ; le modèle les vérifie en une passe et ne garde chacun que s’il l’aurait choisi lui-même : la réponse ne change pas, seule sa vitesse. Mesuré dans Chrome, bras alternés : code 69,5 → 133,7 jetons/s, une recette 66,6 → 83,0, de la prose 67,3 → 68,3. ?dspark=0 le désactive.',
+          },
+        ],
+      },
+      {
+        title: { en: 'SDK 0.8.6: speculative decoding', fr: 'SDK 0.8.6 : décodage spéculatif' },
+        items: [
+          {
+            en: 'New speculative option, off by default because it costs a download: with the new model key \'lfm2.5-1.2b\', it brings the 176 MB DSpark drafter along with the model. Greedy, the text is identical with and without it on code, prose and a recipe; the whole ask() is 1.64× faster on code, 1.13× on a recipe and 1.09× on prose (Chrome, alternated arms). Other models ignore it.',
+            fr: 'Nouvelle option speculative, désactivée par défaut parce qu’elle coûte un téléchargement : avec la nouvelle clé de modèle \'lfm2.5-1.2b\', elle apporte le drafter DSpark de 176 Mo avec le modèle. En glouton, le texte est identique avec et sans elle sur du code, de la prose et une recette ; l’appel ask() complet est ×1,64 plus rapide sur le code, ×1,13 sur la recette et ×1,09 sur la prose (Chrome, bras alternés). Les autres modèles l’ignorent.',
+          },
+        ],
+      },
+      {
+        title: { en: 'Chat: a GPU box', fr: 'Chat : un encadré GPU' },
+        items: [
+          {
+            en: 'The chat header now shows the GPU at work: its name, a live chart of how busy it is with this site’s work over the last 30 seconds, and a bar that moves from 0 to 100 %. Click it for the details: shader-f16, subgroups, the GPU memory the site holds and the last reply’s speed. Measured figures only: WebGPU gives neither the overall GPU load nor the VRAM size, so neither is shown. Measuring costs nothing visible: 48.4 tok/s without it, 47.7 with it, within the spread between runs.',
+            fr: 'L’en-tête du chat montre désormais le GPU au travail : son nom, une courbe en direct de son occupation par le travail de ce site sur les 30 dernières secondes, et une barre qui va de 0 à 100 %. Un clic donne le détail : shader-f16, subgroups, la mémoire GPU que tient le site et la vitesse de la dernière réponse. Que des mesures : WebGPU ne donne ni la charge globale du GPU ni la taille de la VRAM, aucune des deux n’est donc affichée. La mesure ne coûte rien de visible : 48,4 jetons/s sans elle, 47,7 avec, dans l’écart entre deux tirs.',
+          },
+        ],
+      },
+      {
+        title: { en: 'Storage', fr: 'Stockage' },
+        items: [
+          {
+            en: '“Clean now” only deletes models unused for the chosen delay, so when every model had been used recently the bar did not move and nothing said why. It now says how many models it kept and how much they weigh, and a new “Delete all model weights” button frees the space at once; conversations, converted .brik packages and tokenizers stay.',
+            fr: '« Nettoyer maintenant » ne supprime que les modèles inutilisés depuis le délai choisi : quand tous avaient servi récemment, la barre ne bougeait pas et rien ne disait pourquoi. Il dit désormais combien de modèles il a gardés et ce qu’ils pèsent, et un nouveau bouton « Supprimer tous les poids » libère la place tout de suite ; conversations, paquets .brik convertis et tokenizers restent.',
+          },
+          {
+            en: 'Checking whether an image or video model was already cached downloaded its header again, so a cleanup refilled a few hundred KB right away. The check now only reads the cache. Sizes in the panel follow the page’s number format.',
+            fr: 'Vérifier si un modèle image ou vidéo était déjà en cache retéléchargeait son en-tête : un nettoyage reremplissait aussitôt quelques centaines de Ko. La vérification ne lit plus que le cache. Les tailles du panneau suivent le format de nombres de la page.',
+          },
+        ],
+      },
       {
         title: { en: 'Chat: LFM2 and LFM2.5 as GGUF', fr: 'Chat : LFM2 et LFM2.5 en GGUF' },
         items: [
