@@ -670,8 +670,9 @@ export async function checkLfm3(eng: WebGpuEngine, kit: Kit): Promise<boolean> {
 	// de 128), contre la sémantique de llama.cpp (lfm-base.cpp : bx = b·x, conv causale sur l'état,
 	// y = c·conv). Shortconv mono-jeton (T = 1), déroulée (T = 3 < LC-1) et batchée (T = 9), depuis
 	// un état NON nul : sortie ET état final. Porte par tête. RoPE NEOX à facteurs (division par ff,
-	// comme ggml) à position non nulle.
-	if (eng.lfm3Ok) {
+	// comme ggml) à position non nulle. Le même graphe sert les GGUF LFM2/LFM2.5 (profil lfm2) : leur
+	// shortconv à noyau 3 a son propre gate (lfm2GraphOk), testé même quand LFM3 est coupé.
+	if (eng.lfm3Ok || eng.lfm2GraphOk) {
 		const rel = (x: Float32Array, y: Float32Array) => x.length === y.length && x.every((v, i) => Math.abs(v - y[i]) <= 1e-3 * (1 + Math.abs(y[i])));
 		const G = globalThis as any;
 		const up = (a: Float32Array) => { const b = eng.storage(a.byteLength); eng.device.queue.writeBuffer(b, 0, a); return b; };
@@ -691,9 +692,10 @@ export async function checkLfm3(eng: WebGpuEngine, kit: Kit): Promise<boolean> {
 			eng.release(trash);
 			return outs;
 		};
-		const lfm3Fail = async (): Promise<string | null> => {
-			const D = 2048, LC = 7;
-			for (const T of [1, 3, 9]) {
+		// Shortconv enregistrée (recShortConv) au noyau LC, sur T jetons depuis un état non nul.
+		const convFail = async (LC: number, Ts: number[]): Promise<string | null> => {
+			const D = 2048;
+			for (const T of Ts) {
 				const bcx = rand(T * 3 * D), st0 = rand((LC - 1) * D), wc = rand(D * LC);
 				const st = st0.slice(), outRef = new Float32Array(T * D);
 				for (let t = 0; t < T; t++) {
@@ -710,9 +712,25 @@ export async function checkLfm3(eng: WebGpuEngine, kit: Kit): Promise<boolean> {
 				const bb = up(bcx), sb = up(st0), wb = up(wc);
 				const [o, so] = await runRead([T * D, (LC - 1) * D], (enc, trash) => [eng.recShortConv(enc, trash, bb, sb, wb, D, LC, T), sb]);
 				eng.release([bb, sb, wb]);
-				if (!rel(o, outRef)) return `shortconv T=${T} (sortie)`;
-				if (!rel(so, st)) return `shortconv T=${T} (état)`;
+				if (!rel(o, outRef)) return `shortconv LC=${LC} T=${T} (sortie)`;
+				if (!rel(so, st)) return `shortconv LC=${LC} T=${T} (état)`;
 			}
+			return null;
+		};
+		// LFM2/LFM2.5 en GGUF (même graphe, profil lfm2) : noyau 3 — mono-jeton, puis batché dès T = 2.
+		if (eng.lfm2GraphOk) {
+			try {
+				const f = eng.lfm2ShortConvOk ? await convFail(3, [1, 2, 9]) : 'kernel shortconv LFM2 coupé';
+				if (f) { eng.lfm2GraphOk = false; console.error(`[selfValidate] LFM2 GGUF KO (${f}) : un GGUF lfm2 refuserait de charger (non bloquant pour le reste).`); }
+				else console.log('[selfValidate] LFM2 GGUF OK (shortconv noyau 3 mono/batchée)');
+			} catch (e) {
+				eng.lfm2GraphOk = false;
+				console.error('[selfValidate] LFM2 GGUF KO :', e);
+			}
+		}
+		const lfm3Fail = async (): Promise<string | null> => {
+			const cf = await convFail(7, [1, 3, 9]);
+			if (cf) return cf;
 			{
 				const T = 3, H = 16, hd = 128, n = T * H * hd, x = rand(n), g = rand(T * H);
 				const xb = up(x), gb = up(g);
@@ -739,13 +757,15 @@ export async function checkLfm3(eng: WebGpuEngine, kit: Kit): Promise<boolean> {
 			}
 			return null;
 		};
-		try {
-			const f = await lfm3Fail();
-			if (f) { eng.lfm3Ok = false; console.error(`[selfValidate] LFM3 KO (${f}) : un modèle lfm3 refuserait de charger (non bloquant pour le reste).`); }
-			else console.log('[selfValidate] LFM3 OK (shortconv noyau 7 mono/déroulée/batchée, porte par tête, RoPE à facteurs)');
-		} catch (e) {
-			eng.lfm3Ok = false;
-			console.error('[selfValidate] LFM3 KO :', e);
+		if (eng.lfm3Ok) {
+			try {
+				const f = await lfm3Fail();
+				if (f) { eng.lfm3Ok = false; console.error(`[selfValidate] LFM3 KO (${f}) : un modèle lfm3 refuserait de charger (non bloquant pour le reste).`); }
+				else console.log('[selfValidate] LFM3 OK (shortconv noyau 7 mono/déroulée/batchée, porte par tête, RoPE à facteurs)');
+			} catch (e) {
+				eng.lfm3Ok = false;
+				console.error('[selfValidate] LFM3 KO :', e);
+			}
 		}
 	}
 	return true;

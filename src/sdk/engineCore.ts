@@ -447,11 +447,13 @@ async function buildModel(url: string, onProgress: (s: LoadPhase, p?: LoadProgre
     // faux tour suivant (mêmes ids que isStopToken dans chatFormat).
     if (archType === 'gemma3') stopIds.push(106, 1);
     if (archType === 'gemma4') stopIds.push(106, 1, 50);
+    // LFM2 GGUF : mêmes arrêts que le chemin .brik (<|endoftext|> + ouvertures de blocs outil).
+    if (archType === 'lfm2') stopIds.push(7, 2, 8, 10, 12);
     if (archType === 'gemma') stopIds.push(107, 1);
 
     const customModel = archType === 'gemma4' ? new Gemma4Model(engine, source, manifest)
       : archType === 'qwen35' ? new Qwen35Model(engine, source, manifest)
-      : archType === 'lfm3' ? new Lfm3Model(engine, source, manifest)
+      : archType === 'lfm3' || archType === 'lfm2' ? new Lfm3Model(engine, source, manifest) // lfm2 GGUF : même graphe, profil lfm2
       : archType === 'spark' ? new SparkModel(engine, source, manifest)
       : archType === 'k2h' ? new K2hModel(engine, source, manifest)
       : new CustomWebModel(engine, source, manifest);

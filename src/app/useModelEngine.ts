@@ -35,7 +35,10 @@ import { gateErrorText } from '@/lib/webgpu/gateError';
 // que par le chemin générique de CustomWebModel. `config.qwen35` couvre qwen35, qwen3_5 et qwen35moe
 // (posé par le parseur GGUF). Ces modèles lisent les tenseurs GGUF tels quels : pas de conversion
 // BRIK (le builder ne connaît que les couches llama), pas de préchauffe générique.
-const graphArch = (m: Manifest) => m.arch === 'gemma4' || !!m.config?.qwen35 || !!m.config?.lfm3;
+// LFM2 : un .brik (dtypes maison Q4W/Q8W/Q3W, aplatis par loadBrikStream) garde lfm2Model.ts ; un
+// GGUF (Q4_K, Q6_K…) passe par le graphe de lfm3Model.ts, profil lfm2.
+const lfm2Brik = (m: Manifest) => m.arch === 'lfm2' && Object.values(m.tensors).some((tt) => /^Q[348]W$/.test(tt.type));
+const graphArch = (m: Manifest) => m.arch === 'gemma4' || !!m.config?.qwen35 || !!m.config?.lfm3 || (m.arch === 'lfm2' && !lfm2Brik(m));
 
 export interface ModelEngineDeps {
   isMobile: boolean;
@@ -280,7 +283,7 @@ export function useModelEngine(deps: ModelEngineDeps) {
       // Ici le manifeste est GGUF-shaped (loadBrikStream l'a aplati : offsets absolus, arch = chaîne,
       // profil lfm2 porté dans config par brikToGgufManifest). On reconstruit le profil BRIK attendu
       // par Lfm2Model. BRIK uniquement (les dtypes GGUF F16/K-quants n'ont pas de chemin ici).
-      const isLfm2 = manifest.arch === 'lfm2';
+      const isLfm2 = lfm2Brik(manifest);
       let model: any;
       if (isLfm2) {
         if (fileBlob instanceof Blob || !('bytes' in (fileBlob as object))) throw new Error(t('LFM2 loads from a streamed .brik (convert the GGUF first).', 'LFM2 se charge depuis un .brik streamé (convertissez le GGUF d’abord).'));
@@ -342,7 +345,7 @@ export function useModelEngine(deps: ModelEngineDeps) {
         if (manifest.arch === 'gemma4') {
           const { Gemma4Model } = await import('@/lib/webgpu/gemma4Model');
           model = new Gemma4Model(engine, fileBlob, manifest);
-        } else if (manifest.config?.lfm3) {
+        } else if (manifest.config?.lfm3 || manifest.config?.lfm2) {
           const { Lfm3Model } = await import('@/lib/webgpu/lfm3Model');
           model = new Lfm3Model(engine, fileBlob, manifest);
         } else {

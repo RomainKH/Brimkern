@@ -13,6 +13,11 @@
 //      d'embedding.
 // L'état de conv ne se rembobine pas : `recurrentState` (cf. Qwen35Model) — le chat ne reprend une
 // session que sur une continuation exacte.
+//
+// Le MÊME graphe sert les GGUF LFM2/LFM2.5 (profil `lfm2` du parseur, llama.cpp src/models/lfm2.cpp) :
+// shortconv à noyau 3, toutes les attentions globales (θ 1e6, pas de rope_freqs), PAS de porte par
+// tête ni de normes en sandwich, norme finale nommée `token_embd_norm`. Les .brik LFM2 gardent
+// lfm2Model.ts (leurs dtypes q4/q8 maison n'ont pas de chemin ici).
 
 import { CustomWebModel, type TensorSource } from './model';
 import { type WebGpuEngine } from './kernels';
@@ -29,19 +34,36 @@ interface Lfm3Layer {
 	wq?: Gpu; wk?: Gpu; wv?: Gpu; wg?: Gpu; wo?: Gpu; qNorm?: Gpu; kNorm?: Gpu;
 }
 
+// Profil commun : LFM3 tel que le parseur le donne, LFM2 ramené à la même forme.
+interface LfmProfile { attn: boolean[]; swa: boolean[]; window: number; ropeThetaSwa: number; lCache: number }
+
 export class Lfm3Model extends GraphModel<null> {
 	private layers: Lfm3Layer[] = [];
 	private ropeFf: Gpu = null;
 	private convState = new Map<number, Gpu>();
+	private readonly l3: LfmProfile;
+	protected readonly isLfm2: boolean;
 
 	constructor(engine: WebGpuEngine, file: Blob | File | TensorSource, manifest: Manifest) {
 		super(engine, file, manifest);
-		if (!manifest.config.lfm3) throw new Error('Lfm3Model : manifeste sans config lfm3');
+		const c = manifest.config;
+		if (c.lfm3) { this.l3 = c.lfm3; this.isLfm2 = false; }
+		else if (c.lfm2) {
+			this.isLfm2 = true;
+			this.l3 = { attn: c.lfm2.kvHeadsPerLayer.map((n) => n > 0), swa: c.lfm2.kvHeadsPerLayer.map(() => false), window: 0, ropeThetaSwa: c.ropeTheta, lCache: c.lfm2.lCache };
+		} else throw new Error('Lfm3Model : manifeste sans config lfm3 ni lfm2');
 	}
 
 	get recurrentState(): boolean { return true; }
 
-	private get l3() { return this.manifest.config.lfm3!; }
+	// LFM2 : la norme finale s'appelle token_embd_norm dans le GGUF (llama.cpp : model.tok_norm).
+	protected async getFinalNormGpu(): Promise<any> {
+		if (!this.finalNormGpu) {
+			const name = this.manifest.tensors['output_norm.weight'] ? 'output_norm.weight' : 'token_embd_norm.weight';
+			this.finalNormGpu = this.engine.uploadGpu(await this.dequant(name));
+		}
+		return this.finalNormGpu;
+	}
 
 	private async loadLayer(i: number): Promise<Lfm3Layer> {
 		await this.ensureLayerSpan(i);
@@ -63,7 +85,7 @@ export class Lfm3Model extends GraphModel<null> {
 			l.wq = await this.mat(`${p}.attn_q.weight`);
 			l.wk = await this.mat(`${p}.attn_k.weight`);
 			l.wv = await this.mat(`${p}.attn_v.weight`);
-			l.wg = await this.mat(`${p}.attn_gate.weight`);
+			if (has('attn_gate')) l.wg = await this.mat(`${p}.attn_gate.weight`); // LFM3 seulement
 			l.wo = await this.mat(`${p}.attn_output.weight`);
 			l.qNorm = await vec('attn_q_norm');
 			l.kNorm = await vec('attn_k_norm');
@@ -78,7 +100,9 @@ export class Lfm3Model extends GraphModel<null> {
 	}
 
 	async prewarmGpu(onProgress?: (doneBytes: number, totalBytes: number) => void): Promise<void> {
-		if (!this.engine.lfm3Ok) throw new GateError('LFM3 is not available on this GPU (startup self-check failed, or ?lfm3=0).', 'LFM3 indisponible sur ce GPU (selfValidate, ou ?lfm3=0).');
+		if (this.isLfm2 ? !this.engine.lfm2GraphOk : !this.engine.lfm3Ok) throw this.isLfm2
+			? new GateError('LFM2 GGUF is not available on this GPU (startup self-check failed, or ?lfm2gguf=0).', 'LFM2 en GGUF indisponible sur ce GPU (selfValidate, ou ?lfm2gguf=0).')
+			: new GateError('LFM3 is not available on this GPU (startup self-check failed, or ?lfm3=0).', 'LFM3 indisponible sur ce GPU (selfValidate, ou ?lfm3=0).');
 		const { blockCount, d, headDim } = this.manifest.config;
 		const layerBytes = this.layerBytes(blockCount);
 		const total = layerBytes.reduce((a, b) => a + b, 0);
@@ -152,8 +176,8 @@ export class Lfm3Model extends GraphModel<null> {
 				enc.copyBufferToBuffer(k, 0, cache.k, pastLen * kvDim * 4, T * kvDim * 4);
 				enc.copyBufferToBuffer(v, 0, cache.v, pastLen * kvDim * 4, T * kvDim * 4);
 				const attn = e.recAttention(enc, trash, q, cache.k, cache.v, T, nHeads, nKvHeads, hd, kvLen, pastLen, 1 / Math.sqrt(hd), 0, swa ? l3.window : 0);
-				const gate = e.recMM(enc, trash, n1, w.wg, T, d, nHeads, false);
-				o = e.recMM(enc, trash, e.recHeadGate(enc, trash, attn, gate, T * qDim, hd), w.wo, T, qDim, d, false);
+				const gated = w.wg ? e.recHeadGate(enc, trash, attn, e.recMM(enc, trash, n1, w.wg, T, d, nHeads, false), T * qDim, hd) : attn;
+				o = e.recMM(enc, trash, gated, w.wo, T, qDim, d, false);
 			}
 			if (w.postAttnNorm) o = e.recRmsnorm(enc, trash, o, w.postAttnNorm, T, d, eps);
 			const h = e.recBinary(enc, trash, 'add', o, x, T * d);

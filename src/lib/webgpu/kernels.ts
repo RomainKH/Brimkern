@@ -209,6 +209,10 @@ export class WebGpuEngine {
 	// porte par tête 16×128, RoPE NEOX à facteurs hd 128 — aux formes du 1.7B. false → une archi
 	// lfm3 refuse de charger avec un message clair. Posé par selfValidate, ou forcé par ?lfm3=0.
 	lfm3Ok = true;
+	// LFM2/LFM2.5 en GGUF (lfm3Model.ts, profil lfm2 : le même graphe sans porte ni fenêtre) : shortconv
+	// à noyau 3 enregistrée, mono-jeton et batchée, avec son état. false → un GGUF lfm2 refuse de
+	// charger (les .brik LFM2 gardent lfm2Model.ts). Posé par selfValidate, ou forcé par ?lfm2gguf=0.
+	lfm2GraphOk = true;
 	// MoE (qwen35moe) : routage top-K, GEMV K-quant indexés par expert, somme pondérée.
 	moeOk = true;
 	// Prefill MoE : GEMM groupé par expert (repli : le GEMV par case, correct mais relit les poids).
@@ -407,6 +411,10 @@ export class WebGpuEngine {
 			if (urlFlag('lfm3') === '0') {
 				this.lfm3Ok = false;
 				console.warn('[webgpu] chemin LFM3 COUPÉ par ?lfm3=0 : un modèle lfm3 refusera de charger');
+			}
+			if (urlFlag('lfm2gguf') === '0') {
+				this.lfm2GraphOk = false;
+				console.warn('[webgpu] chemin LFM2 GGUF COUPÉ par ?lfm2gguf=0 : un GGUF lfm2 refusera de charger');
 			}
 			if (urlFlag('lfm2resident') === '0') {
 				this.lfm2ResidentOk = false;

@@ -36,6 +36,7 @@ const fmt = (arch, sys, user) => arch === 'gemma4'
   : arch === 'k2-horizon' ? `<|ifm|im_start|>system\n${sys}<|ifm|im_end|><|ifm|im_start|>user\n${user}<|ifm|im_end|><|ifm|im_start|>assistant\n<ifm|think>\n</ifm|think>\n`
   : arch === 'spark2_5' ? `<｜start▁of▁sentence｜><|System|>\nyou are a helpful assistant.\n\n${sys}<｜end▁of▁sentence｜><｜start▁of▁sentence｜><|User|>${user}<｜end▁of▁sentence｜><｜start▁of▁sentence｜><|Bot|></think>`
   : arch === 'lfm3' ? `<|startoftext|><|im_start|>system\n${sys}<|im_end|>\n<|im_start|>user\n${user}<|im_end|>\n<|im_start|>assistant\n<think></think>`
+  : arch === 'lfm2' ? `<|startoftext|><|im_start|>system\n${sys}<|im_end|>\n<|im_start|>user\n${user}<|im_end|>\n<|im_start|>assistant\n`
   : arch === 'qwen35' ? `<|im_start|>system\n${sys}<|im_end|>\n<|im_start|>user\n${user}<|im_end|>\n<|im_start|>assistant\n<think>\n`
   : `<|im_start|>system\n${sys}<|im_end|>\n<|im_start|>user\n${user} /no_think<|im_end|>\n<|im_start|>assistant\n`;
 // --long : > 1 000 tokens, pour exercer la fenêtre glissante (512) et les positions longues du
@@ -89,6 +90,7 @@ if (ARCH === 'gemma4' && !engine.gemma4Ok) throw new Error('gate gemma4Ok tombé
 if (ARCH === 'spark2_5' && !engine.sparkOk) throw new Error('gate sparkOk tombé');
 if (ARCH === 'qwen35' && !engine.qwen35SsmOk) throw new Error('gate qwen35SsmOk tombé');
 if (ARCH === 'lfm3' && !engine.lfm3Ok) throw new Error('gate lfm3Ok tombé');
+if (ARCH === 'lfm2' && !engine.lfm2GraphOk) throw new Error('gate lfm2GraphOk tombé');
 // Autres archs (qwen3, llama, qwen2…) : le chemin transformer classique, CustomWebModel.
 if (!engine.attnWideOk) console.log('⚠️ attention large KO : repli un-thread-par-tête');
 fp('après selfValidate');
@@ -130,7 +132,7 @@ if (process.argv.includes('--llama-ref-only')) {
 }
 
 if (process.env.G4_LAYERFP) { const orig = engine.settleGpu.bind(engine); let nSettle = 0; engine.settleGpu = async () => { await orig(); if (++nSettle % 4 === 0 || nSettle > 31) fp(`après ${nSettle} vidanges`); }; }
-const model = ARCH === 'gemma4' ? new M.Gemma4Model(engine, source, manifest) : ARCH === 'qwen35' ? new M.Qwen35Model(engine, source, manifest) : ARCH === 'spark2_5' ? new M.SparkModel(engine, source, manifest) : ARCH === 'k2-horizon' ? new M.K2hModel(engine, source, manifest) : ARCH === 'lfm3' ? new M.Lfm3Model(engine, source, manifest) : new M.CustomWebModel(engine, source, manifest);
+const model = ARCH === 'gemma4' ? new M.Gemma4Model(engine, source, manifest) : ARCH === 'qwen35' ? new M.Qwen35Model(engine, source, manifest) : ARCH === 'spark2_5' ? new M.SparkModel(engine, source, manifest) : ARCH === 'k2-horizon' ? new M.K2hModel(engine, source, manifest) : ARCH === 'lfm3' || ARCH === 'lfm2' ? new M.Lfm3Model(engine, source, manifest) : new M.CustomWebModel(engine, source, manifest);
 let t0 = performance.now();
 await model.prewarmGpu();
 console.log(`poids en VRAM : ${((performance.now() - t0) / 1000).toFixed(1)} s`);
