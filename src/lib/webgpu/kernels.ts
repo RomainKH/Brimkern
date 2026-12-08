@@ -214,6 +214,10 @@ export class WebGpuEngine {
 	// à noyau 3 enregistrée, mono-jeton et batchée, avec son état. false → un GGUF lfm2 refuse de
 	// charger (les .brik LFM2 gardent lfm2Model.ts). Posé par selfValidate, ou forcé par ?lfm2gguf=0.
 	lfm2GraphOk = true;
+	// Décodage spéculatif DSpark (§ 34.8) : la tête de Markov du drafter (dspark_markov, Q4_K natif,
+	// w1[prev] lu sur le GPU). false → pas de drafter, décodage jeton par jeton. Posé par selfValidate
+	// (checkDsparkMarkov, contre le CPU), ou forcé par ?dspark=0 — le bras témoin du banc.
+	dsparkOk = true;
 	// MoE (qwen35moe) : routage top-K, GEMV K-quant indexés par expert, somme pondérée.
 	moeOk = true;
 	// Prefill MoE : GEMM groupé par expert (repli : le GEMV par case, correct mais relit les poids).
@@ -421,6 +425,10 @@ export class WebGpuEngine {
 			if (urlFlag('gemvrt') === '0') {
 				this.gemvRtOk = false;
 				console.warn('[webgpu] GEMV tuilé (m = 2 à 16) COUPÉ par ?gemvrt=0 : GEMV 4 colonnes / prefill');
+			}
+			if (urlFlag('dspark') === '0') {
+				this.dsparkOk = false;
+				console.warn('[webgpu] drafter DSpark COUPÉ par ?dspark=0 : décodage jeton par jeton');
 			}
 			if (urlFlag('lfm2gguf') === '0') {
 				this.lfm2GraphOk = false;

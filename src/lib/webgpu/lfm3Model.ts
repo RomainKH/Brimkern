@@ -37,12 +37,20 @@ interface Lfm3Layer {
 // Profil commun : LFM3 tel que le parseur le donne, LFM2 ramené à la même forme.
 interface LfmProfile { attn: boolean[]; swa: boolean[]; window: number; ropeThetaSwa: number; lCache: number }
 
+// Passe de VÉRIFICATION du décodage spéculatif (DSpark, § 34.8) : ce que recordForward laisse en plus.
+// taps = la sortie de CHAQUE couche (entrée de la suivante) ; bcx / snap = par couche conv, l'entrée
+// de la conv sur les T lignes et l'état d'AVANT la passe — de quoi rembobiner l'état sur les lignes
+// acceptées (recordConvRewind) ; normed = les T lignes après la norme finale [T, d].
+// Tout vit dans le `trash` de la passe : ne le relâcher qu'APRÈS avoir soumis le rembobinage.
+export interface VerifyHook { taps: Gpu[]; bcx: Map<number, Gpu>; snap: Map<number, Gpu>; normed: Gpu | null }
+
 export class Lfm3Model extends GraphModel<null> {
 	private layers: Lfm3Layer[] = [];
 	private ropeFf: Gpu = null;
 	private convState = new Map<number, Gpu>();
 	private readonly l3: LfmProfile;
 	protected readonly isLfm2: boolean;
+	private hook: VerifyHook | null = null;
 
 	constructor(engine: WebGpuEngine, file: Blob | File | TensorSource, manifest: Manifest) {
 		super(engine, file, manifest);
@@ -162,6 +170,12 @@ export class Lfm3Model extends GraphModel<null> {
 			let o: Gpu;
 			if (!l3.attn[i]) {
 				const bcx = e.recMM(enc, trash, n1, w.inProj, T, d, 3 * d, false);
+				if (this.hook) {
+					const st = this.convFor(i), bytes = (l3.lCache - 1) * d * 4;
+					const snap = e.storage(bytes); trash.push(snap);
+					enc.copyBufferToBuffer(st, 0, snap, 0, bytes);
+					this.hook.snap.set(i, snap); this.hook.bcx.set(i, bcx);
+				}
 				const conv = e.recShortConv(enc, trash, bcx, this.convFor(i), w.convW, d, l3.lCache, T);
 				o = e.recMM(enc, trash, conv, w.outProj, T, d, d, false);
 			} else {
@@ -191,8 +205,71 @@ export class Lfm3Model extends GraphModel<null> {
 			if (!taps) e.recycleStorage(trash.slice(layerStart).filter((b) => b !== x));
 		}
 		const normed = e.recRmsnorm(enc, trash, x, this.finalNormGpu, T, d, eps);
+		if (this.hook) this.hook.normed = normed;
 		const last = e.storage(d * 4); trash.push(last);
 		enc.copyBufferToBuffer(normed, (T - 1) * d * 4, last, 0, d * 4);
 		return last;
+	}
+
+	// ── Décodage spéculatif DSpark (§ 34.8, dsparkSpec.ts) ─────────────────────────────────────────
+	// Seulement l'état de conv à noyau 3 (LFM2) est rembobiné par lfm2_shortconv_state ; le KV
+	// d'attention, lui, est simplement réécrit au tour suivant (kvLen le borne).
+
+	/** Embeddings des jetons + session (remise à zéro si pastLen = 0 ou autre session). */
+	public async specPrepare(tokens: number[], pastLen: number, sessionId: string): Promise<Float32Array> {
+		return (await this.prepare(tokens, pastLen, sessionId)).embeds;
+	}
+
+	public headTiles(): Promise<{ w: any; rows: number; r0: number }[]> { return this.getProjectionQ8(this.manifest.config.d); }
+
+	/** Forward sur T lignes avec les sorties gardées dans `hook` ; rend les T lignes normées. */
+	public recordVerify(enc: Gpu, trash: Gpu[], embeds: Float32Array, T: number, pastLen: number, hook: VerifyHook): Gpu {
+		this.hook = hook;
+		try { this.recordForward(enc, trash, embeds, null, T, pastLen, hook.taps); } finally { this.hook = null; }
+		return hook.normed;
+	}
+
+	/** Tête + top-K par ligne : `rows` = une seule ligne de `normed` ([*, d]), ou toutes ses lignes
+	 *  0..T-1 — alors UNE tête sur T lignes (GEMV tuilé) plutôt que T têtes d'une ligne (la tête int8
+	 *  fait 134 Mo sur LFM2.5). recents[i] = jetons pénalisés de la ligne i. */
+	public recordRowsTopK(enc: Gpu, trash: Gpu[], normed: Gpu, rows: number[], recents: number[][], penalty: number, K: number): Gpu[] {
+		const e = this.engine, { d } = this.manifest.config, vocab = this.projVocab;
+		const tiles = this.projQ8!;
+		if (rows.length === 1) {
+			const row = e.storage(d * 4); trash.push(row);
+			enc.copyBufferToBuffer(normed, rows[0] * d * 4, row, 0, d * 4);
+			return [this.recordTopK(enc, trash, this.recordHead(enc, trash, row, 1, tiles), vocab, recents[0] ?? [], penalty, K)];
+		}
+		if (!rows.every((r, i) => r === i)) throw new Error('recordRowsTopK : une ligne, ou les lignes 0..T-1');
+		const all = this.recordHead(enc, trash, normed, rows.length, tiles);
+		return rows.map((r, i) => {
+			const lg = e.storage(vocab * 4); trash.push(lg);
+			enc.copyBufferToBuffer(all, r * vocab * 4, lg, 0, vocab * 4);
+			return this.recordTopK(enc, trash, lg, vocab, recents[i] ?? [], penalty, K);
+		});
+	}
+
+	public readRows(enc: Gpu, outs: Gpu[], K: number): Promise<{ ids: Uint32Array; vals: Float32Array }[]> { return this.readTopKs(enc, outs, K); }
+
+	/** Ramène l'état de conv à « après les A premières lignes » d'une vérification de T lignes. */
+	public recordConvRewind(enc: Gpu, trash: Gpu[], hook: VerifyHook, A: number, T: number): void {
+		if (A >= T) return;
+		const e = this.engine, { d } = this.manifest.config, LC = this.l3.lCache;
+		for (const [i, bcx] of hook.bcx) {
+			const state = this.convFor(i);
+			if (A >= LC - 1 && e.lfm2BatchOk) {
+				// état[k] = bx de la ligne A + k + 1 - LC : tout vient des lignes acceptées
+				const p = e.uniform([d, LC, A]); trash.push(p);
+				e.recordPass(enc, 'lfm2_shortconv_state', [p, bcx, state], e.grid1D((LC - 1) * d));
+			} else {
+				// moins de LC-1 lignes : l'état d'avant, puis les A lignes jeton par jeton
+				enc.copyBufferToBuffer(hook.snap.get(i), 0, state, 0, (LC - 1) * d * 4);
+				for (let t = 0; t < A; t++) {
+					const row = e.storage(3 * d * 4); trash.push(row);
+					enc.copyBufferToBuffer(bcx, t * 3 * d * 4, row, 0, 3 * d * 4);
+					e.recLfm2ShortConv(enc, trash, row, state, this.layers[i].convW, d, LC);
+				}
+			}
+		}
 	}
 }

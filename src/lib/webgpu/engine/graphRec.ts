@@ -518,3 +518,13 @@ export function recLfm2ShortConv(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[
 	trash.push(p, out); // stateBuf persiste
 	return out;
 }
+
+// Un pas de la chaîne de Markov DSpark (wgsl/dspark.ts) : col = logits[row] + w2 · w1[prevBuf[prevOff]].
+// w1, w2 : tampons Q4_K bruts (uploadKq(...).buf), `n` lignes de 256. Rend col [n] (au trash).
+export function recDsparkMarkov(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[], prevBuf: GPUAny, prevOff: number, w1: GPUAny, w2: GPUAny, logits: GPUAny, row: number, n: number): GPUAny {
+	const p = this.uniform([n, row, prevOff, 0]);
+	const col = this.storage(n * 4);
+	this.recordPass(enc, 'dspark_markov', [p, prevBuf, w1, w2, logits, col], this.grid1D(n));
+	trash.push(p, col);
+	return col;
+}

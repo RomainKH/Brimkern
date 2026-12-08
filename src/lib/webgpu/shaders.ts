@@ -18,6 +18,7 @@ import { RWKV_WGSL } from './wgsl/rwkv';
 import { SSM_WGSL } from './wgsl/ssm';
 import { DIFFUSION_WGSL } from './wgsl/diffusion';
 import { VIDEO_WGSL } from './wgsl/video';
+import { DSPARK_WGSL } from './wgsl/dspark';
 
 export { MATMUL_T_F16W };
 
@@ -35,6 +36,7 @@ export const SHADERS = {
 	...SSM_WGSL,
 	...DIFFUSION_WGSL,
 	...VIDEO_WGSL,
+	...DSPARK_WGSL,
 };
 
 // Variantes MoE des GEMV K-quant natifs, DÉRIVÉES du source des kernels denses (mêmes maths — seule

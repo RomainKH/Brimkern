@@ -10,6 +10,7 @@ import { f16ToF32, f32ToF16, conv3dCpu, ltxNormActCpu, ltxD2sCpu, ltxUnpatchifyC
 import type { WebGpuEngine } from './kernels';
 import { makeKit, type Kit } from './validate/kit';
 import { checkMatmul, checkGemvMulti, checkGemvTiled } from './validate/matmul';
+import { checkDsparkMarkov } from './validate/dspark';
 import { checkElementwise, checkRope, checkAttention, checkAttentionSplit, checkRmsnormVec, checkLayerForward, checkAttentionWide } from './validate/transformer';
 import { checkTopKPar, checkDecodePath } from './validate/decode';
 import { checkDequant, checkNativeKQuant, checkPq2 } from './validate/quant';
@@ -57,6 +58,7 @@ async function selfValidateSections(eng: WebGpuEngine, kit: Kit, gemvRtWanted: b
 	if (!(await checkGemvMulti(eng, kit))) return false;
 	eng.gemvRtOk = gemvRtWanted;
 	if (!(await checkGemvTiled(eng, kit))) return false;
+	if (!(await checkDsparkMarkov(eng, kit))) return false;
 	return true;
 }
 
