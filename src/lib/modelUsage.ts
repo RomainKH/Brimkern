@@ -69,7 +69,10 @@ export function setEvictDays(days: number): void {
   try { localStorage.setItem(POLICY_KEY, JSON.stringify(days)); } catch { /* ignore */ }
 }
 
-export interface EvictReport { at: number; freedBytes: number; models: string[] }
+// `kept` : ce qui RESTE en cache après la purge (modèles utilisés dans le délai). Sans lui, un clic qui
+// ne trouve rien de périmé laissait la barre pleine sans dire pourquoi (« le bouton ne marche pas »,
+// Romain, 2026-12-08). Absent des bilans écrits avant cette date.
+export interface EvictReport { at: number; freedBytes: number; models: string[]; kept?: { models: number; bytes: number } }
 
 export function getLastEvictReport(): EvictReport | null {
   return readJson<EvictReport | null>(REPORT_KEY, null);
@@ -98,28 +101,31 @@ export async function evictStaleModels(keepUrls: string[] = [], now = Date.now()
   let freedBytes = 0;
   const evicted: string[] = [];
   const seen: UsageMap = {};
+  const kept = { models: 0, bytes: 0 };
 
   for (const cacheName of [BRIK_RANGE_CACHE, GGUF_CACHE]) {
     const groups = groupCacheEntries(await cacheEntries(cacheName));
     const candidates: EvictInput[] = groups.map((g) => ({ key: g.key, bytes: g.bytes, lastUsed: usage[g.key] }));
     // Premier passage : on DATE les modèles inconnus au lieu de les supprimer.
     for (const c of candidates) if (c.lastUsed === undefined) seen[c.key] = now;
-    for (const stale of pickStaleModels(candidates, days, now, keep)) {
-      await deleteCacheEntriesFor(cacheName, stale.key);
-      freedBytes += stale.bytes;
-      evicted.push(stale.key.split('/').pop() || stale.key);
-      delete usage[stale.key];
+    const stale = pickStaleModels(candidates, days, now, keep);
+    for (const m of stale) {
+      await deleteCacheEntriesFor(cacheName, m.key);
+      freedBytes += m.bytes;
+      evicted.push(m.key.split('/').pop() || m.key);
+      delete usage[m.key];
     }
+    for (const c of candidates) if (!stale.includes(c)) { kept.models++; kept.bytes += c.bytes; }
   }
 
   try {
     localStorage.setItem(USAGE_KEY, JSON.stringify({ ...usage, ...seen }));
     if (evicted.length) {
-      const report: EvictReport = { at: now, freedBytes, models: evicted };
+      const report: EvictReport = { at: now, freedBytes, models: evicted, kept };
       localStorage.setItem(REPORT_KEY, JSON.stringify(report));
       console.info(`[stockage] ${evicted.length} modèle(s) inutilisé(s) depuis ${days} j purgé(s). ${(freedBytes / 1e6).toFixed(0)} Mo libérés :`, evicted.join(', '));
       return report;
     }
   } catch { /* ignore */ }
-  return { at: now, freedBytes, models: evicted };
+  return { at: now, freedBytes, models: evicted, kept };
 }

@@ -10,16 +10,17 @@ import { X, Trash2, HardDrive, Database, Package, MessageSquare, ChevronDown, Sh
 import BrandMark from './BrandMark';
 import { listBrik, deleteBrik, type BrikCacheMeta } from '@/lib/brikCache';
 import { clearAllConversations } from '@/lib/chatStore';
-import { allCaches, cacheEntries, clearCache, deleteCacheEntriesFor, groupCacheEntries, historyUsage, storageEstimate, isStoragePersisted, requestPersistentStorage, type NamedUsage, type Usage, type CacheEntry } from '@/lib/storage';
+import { allCaches, cacheEntries, clearCache, deleteCacheEntriesFor, groupCacheEntries, historyUsage, storageEstimate, isStoragePersisted, requestPersistentStorage, BRIK_RANGE_CACHE, GGUF_CACHE, type NamedUsage, type Usage, type CacheEntry } from '@/lib/storage';
 import { useT, useLocale } from '@/lib/i18n';
 import ConfirmDialog from './ConfirmDialog';
 import { getEvictDays, setEvictDays, getLastEvictReport, evictStaleModels, getUsageMap, modelKey } from '@/lib/modelUsage';
 
-const fmtBytes = (n: number, u: string[]): string => {
+// Nombre au format de la PAGE (« 20,4 Go » sur /fr), pas du navigateur : « 20.4 Go » sortait en français.
+const fmtBytes = (n: number, u: string[], loc: string): string => {
   if (!n) return `0 ${u[0]}`;
   const k = 1024;
   const i = Math.min(Math.floor(Math.log(n) / Math.log(k)), u.length - 1);
-  return `${parseFloat((n / Math.pow(k, i)).toFixed(1))} ${u[i]}`;
+  return `${(n / Math.pow(k, i)).toLocaleString(loc, { maximumFractionDigits: 1 })} ${u[i]}`;
 };
 
 const tierLabel = (t: string) => (t === 'q4' ? 'int4' : t === 'q8' ? 'int8' : t === 'f16' ? 'f16' : t);
@@ -27,7 +28,7 @@ const tierLabel = (t: string) => (t === 'q4' ? 'int4' : t === 'q8' ? 'int8' : t 
 export default function StoragePanel({ onClose, onHistoryCleared, onCacheChanged }: { onClose: () => void; onHistoryCleared?: () => void; onCacheChanged?: () => void }) {
   const t = useT();
   const { locale } = useLocale();
-  const fmt = (n: number) => fmtBytes(n, locale === 'fr' ? ['o', 'Ko', 'Mo', 'Go'] : ['B', 'KB', 'MB', 'GB']);
+  const fmt = (n: number) => fmtBytes(n, locale === 'fr' ? ['o', 'Ko', 'Mo', 'Go'] : ['B', 'KB', 'MB', 'GB'], locale === 'fr' ? 'fr-FR' : 'en-US');
   const [loading, setLoading] = useState(true);
   const [estimate, setEstimate] = useState<{ usage: number; quota: number } | null>(null);
   const [persisted, setPersisted] = useState<boolean | null>(null);
@@ -38,7 +39,7 @@ export default function StoragePanel({ onClose, onHistoryCleared, onCacheChanged
   const [expanded, setExpanded] = useState<string | null>(null); // which cache bucket is expanded
   // Quelle confirmation est ouverte (null = aucune). Un état, pas deux booléens : les deux dialogues
   // sont mutuellement exclusifs et un seul peut être monté à la fois.
-  const [confirming, setConfirming] = useState<'history' | 'all' | null>(null);
+  const [confirming, setConfirming] = useState<'history' | 'all' | 'weights' | null>(null);
   const [entries, setEntries] = useState<Record<string, CacheEntry[]>>({}); // lazily-loaded per-bucket detail
   // Politique d'éviction des POIDS inutilisés + bilan de la dernière purge (lus au montage : ce sont
   // des valeurs localStorage, pas un état serveur).
@@ -126,6 +127,13 @@ export default function StoragePanel({ onClose, onHistoryCleared, onCacheChanged
   // lieu de `confirm()`. On ne garde donc ici que L'ACTION ; le texte, lui, vit dans le rendu, où il
   // peut enfin être structuré (titre / ce qui part / la nuance) plutôt qu'empilé dans une ligne.
   const doClearHistory = () => run('history', async () => { await clearAllConversations(); onHistoryCleared?.(); });
+  // Les POIDS seulement (les deux buckets que purge l'éviction) : conversations, .brik convertis et
+  // tokenizers restent. C'est l'action que « Nettoyer maintenant » laissait attendre quand tous les
+  // modèles avaient servi dans le délai — la barre ne bougeait pas et rien ne disait pourquoi.
+  const doClearWeights = () => run('weights', async () => {
+    await Promise.all([BRIK_RANGE_CACHE, GGUF_CACHE].map((n) => clearCache(n)));
+    setEvictReport(null);
+  });
   const doClearAll = () => run('all', async () => {
     await Promise.all(cacheList.map((c) => clearCache(c.name)));
     await Promise.all(packages.map((p) => deleteBrik(p.key)));
@@ -134,6 +142,7 @@ export default function StoragePanel({ onClose, onHistoryCleared, onCacheChanged
   });
 
   const packagesBytes = packages.reduce((a, p) => a + p.byteLength, 0);
+  const weightsBytes = cacheList.filter((c) => c.name === BRIK_RANGE_CACHE || c.name === GGUF_CACHE).reduce((a, c) => a + c.bytes, 0);
   const cachesBytes = cacheList.reduce((a, c) => a + c.bytes, 0);
   const brikkernTotal = cachesBytes + packagesBytes + history.bytes;
 
@@ -229,7 +238,7 @@ export default function StoragePanel({ onClose, onHistoryCleared, onCacheChanged
                     </div>
                   )}
                   <div style={{ fontSize: 10.5, color: near ? 'var(--warning, #f59e0b)' : 'var(--text-muted)', lineHeight: 1.4, marginBottom: 4 }}>
-                    {t('Browser quota for this site: ', 'Quota du navigateur pour ce site : ')}<strong>{fmt(usage)} / {fmt(quota)}</strong>{': '}
+                    {t('Browser quota for this site: ', 'Quota du navigateur pour ce site : ')}<strong>{fmt(usage)} / {fmt(quota)}</strong>{t(': ', '\u00a0: ')}
                     {t('the browser sets this limit (not Brimkern), and it counts everything this site occupies, not only Brimkern data. A model larger than the free space won’t cache.', 'c’est le navigateur qui fixe cette limite (pas Brimkern), et il compte tout ce que ce site occupe, pas seulement les données Brimkern. Un modèle plus gros que l’espace libre ne pourra pas être mis en cache.')}
                     {near ? ' ' + t('Nearly full: clear a few models below.', 'Presque plein : vide quelques modèles ci-dessous.') : ''}
                   </div>
@@ -319,10 +328,33 @@ export default function StoragePanel({ onClose, onHistoryCleared, onCacheChanged
             {busy === 'evict' ? <BrandMark size={12} busy /> : t('Clean now', 'Nettoyer maintenant')}
           </button>
           {evictReport && (
-            <div style={{ flexBasis: '100%', fontSize: 10.5, color: 'var(--text-muted)' }}>
+            <div style={{ flexBasis: '100%', fontSize: 10.5, color: 'var(--text-muted)', lineHeight: 1.4 }}>
               {evictReport.models.length > 0
                 ? `${t('Last clean:', 'Dernier nettoyage :')} ${new Date(evictReport.at).toLocaleDateString(locale === 'fr' ? 'fr-FR' : 'en-US')} — ${fmt(evictReport.freedBytes)} (${evictReport.models.join(', ')})`
-                : t('Nothing to clean: no cached model has been unused that long.', 'Rien à nettoyer : aucun modèle en cache n’est resté inutilisé aussi longtemps.')}
+                : evictReport.kept && evictReport.kept.models > 0
+                  ? t(`Nothing to clean: the ${evictReport.kept.models} cached model(s) (${fmt(evictReport.kept.bytes)}) were all used within ${evictDays} days, so the bar stays as it is.`,
+                      `Rien à nettoyer : les ${evictReport.kept.models} modèle(s) en cache (${fmt(evictReport.kept.bytes)}) ont tous servi depuis moins de ${evictDays} jours, la barre ne bouge donc pas.`)
+                  : t('Nothing to clean: no cached model has been unused that long.', 'Rien à nettoyer : aucun modèle en cache n’est resté inutilisé aussi longtemps.')}
+              {evictReport.models.length > 0 && evictReport.kept && evictReport.kept.models > 0 &&
+                t(` Still cached: ${evictReport.kept.models} model(s) used within ${evictDays} days (${fmt(evictReport.kept.bytes)}).`,
+                  ` Encore en cache : ${evictReport.kept.models} modèle(s) utilisé(s) depuis moins de ${evictDays} jours (${fmt(evictReport.kept.bytes)}).`)}
+            </div>
+          )}
+          {/* Libérer TOUT de suite, quel que soit le délai : les poids seulement. */}
+          {!loading && weightsBytes > 0 && (
+            <div style={{ flexBasis: '100%', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11, color: 'var(--text-muted)' }}>
+              <span style={{ flex: 1, minWidth: 160 }}>
+                {t('To free the space now, whatever the delay:', 'Pour libérer la place tout de suite, quel que soit le délai :')}
+              </span>
+              <button
+                className="btn btn-danger"
+                style={{ fontSize: 11, padding: '5px 10px', flexShrink: 0, gap: 6 }}
+                disabled={busy !== null}
+                onClick={() => setConfirming('weights')}
+              >
+                {busy === 'weights' ? <BrandMark size={12} busy /> : <Trash2 size={12} />}
+                {t(`Delete all model weights (${fmt(weightsBytes)})`, `Supprimer tous les poids (${fmt(weightsBytes)})`)}
+              </button>
             </div>
           )}
         </div>
@@ -459,6 +491,24 @@ export default function StoragePanel({ onClose, onHistoryCleared, onCacheChanged
           </p>
           <p style={{ margin: '8px 0 0' }}>
             {t('Your downloaded models are NOT affected.', 'Tes modèles téléchargés ne sont PAS touchés.')}
+          </p>
+        </ConfirmDialog>
+      )}
+
+      {confirming === 'weights' && (
+        <ConfirmDialog
+          title={t('Delete all model weights?', 'Supprimer tous les poids des modèles ?')}
+          confirmLabel={t('Delete the weights', 'Supprimer les poids')}
+          onCancel={() => setConfirming(null)}
+          onConfirm={() => { setConfirming(null); void doClearWeights(); }}
+        >
+          <p style={{ margin: 0 }}>
+            {t('About to be deleted: ', 'Va être supprimé : ')}<strong>{fmt(weightsBytes)}</strong>
+            {t(' of downloaded weights (streamed models and GGUFs). Each model downloads again the next time you open it.',
+               ' de poids téléchargés (modèles streamés et GGUF). Chaque modèle se re-télécharge la prochaine fois que tu l’ouvres.')}
+          </p>
+          <p style={{ margin: '8px 0 0' }}>
+            {t('Conversations, converted .brik packages and tokenizers stay.', 'Les conversations, les paquets .brik convertis et les tokenizers restent.')}
           </p>
         </ConfirmDialog>
       )}
