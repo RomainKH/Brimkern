@@ -18,7 +18,7 @@
 // Sans elle — build ESM importé par un bundler, ou `workerUrl` non fourni — on ne peut pas fabriquer
 // le stub : le backend refuse de se construire et l'appelant retombe sur le thread principal.
 
-import type { EngineBackend, ModelState, TurnRequest } from './backend';
+import type { EngineBackend, ModelState, PreloadOptions, TurnRequest } from './backend';
 import type { LoadProgress } from './engineCore';
 import { workerScriptUrl } from './selfUrl';
 
@@ -99,11 +99,11 @@ export class WorkerBackend implements EngineBackend {
 		return { id, done };
 	}
 
-	async preload(url: string, onProgress?: (s: string, p?: LoadProgress) => void): Promise<void> {
+	async preload(url: string, onProgress?: (s: string, p?: LoadProgress) => void, opts?: PreloadOptions): Promise<void> {
 		await this.hello;
 		if (this.states.get(url) !== 'ready') this.states.set(url, 'loading');
 		try {
-			await this.send<string>({ type: 'preload', url }, { onProgress }).done;
+			await this.send<string>({ type: 'preload', url, speculative: opts?.speculative }, { onProgress }).done;
 			this.states.set(url, 'ready');
 		} catch (e) {
 			this.states.set(url, 'error');

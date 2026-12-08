@@ -212,6 +212,7 @@ the conversation.
 | `theme`, `position`, `width`, `height`, `labels` | The widget's look and wording — see "Make it yours" above. |
 | `maxTokens`, `temperature` | Generation limits. `temperature` defaults to 0.25 when you pass `knowledge` (copying a figure out of a note has nothing to gain from sampling wide) and 0.55 otherwise. |
 | `worker`, `workerUrl` | Run inference in a Web Worker. Only takes effect before the first load: the engine is shared by the page. |
+| `speculative` | Speculative decoding (DSpark), off by default. For a model that has a drafter (today `'lfm2.5-1.2b'`, 731 MB), it also downloads the 176 MB drafter with the model; the drafter proposes 5 tokens, the model checks them in one pass and keeps each one only if it would have picked it itself, so the output is unchanged (identical at temperature 0). Measured in Chrome, greedy, whole `ask()` time: 1.64× on code, 1.13× on a recipe, 1.09× on prose. Ignored, without an error, for other models. |
 
 ## One engine per page
 

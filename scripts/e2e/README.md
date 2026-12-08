@@ -251,6 +251,21 @@ node scripts/e2e/bench-classify.mjs 3 --rounds=2   # 3 tirs mesurés par cas, 2 
 le ratio affiché est un MINORANT. Relevé du 2026-08-24 (LFM2.5 230M q4) : classify 4,2 s → ≤0,2 s
 (×20,6), extraction 2,8 s → ≤0,2 s (×13,8).
 
+### `sdk-speculative.mjs` — l'option `speculative` du SDK : même texte, combien plus vite ?
+
+Le chat a son A/B DSpark (`bench-decode --flag=dspark --ready='drafter prêt'`) ; le SDK a sa propre
+boucle (`generateDspark`), mesurée ici sur `/sdk-demo` (le `/sdk.js` servi : `npm run build:sdk`
+d'abord). Une session par tir, GLOUTON, bras alternés par prompt (code, prose, recette) ; le banc
+vérifie que le texte est IDENTIQUE entre les bras, donc le rapport des durées est celui des débits.
+
+```bash
+node scripts/e2e/sdk-speculative.mjs 3          # 3 tirs par bras, modèle 'lfm2.5-1.2b', 300 jetons max
+```
+
+Relevé du 2026-12-08 (boucle d'échecs suspendue) : ask() complet code ×1,64, recette ×1,13, prose
+×1,09, textes identiques. Le temps comprend le prefill du prompt système du SDK : le ratio est plus
+bas que celui du décodage seul.
+
 ## Écrire un banc : ce que ces trois-là ont appris
 
 - **Viser le bon dialogue.** Le panneau Stockage ET la confirmation portent tous deux

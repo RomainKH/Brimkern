@@ -118,6 +118,10 @@ import type {
           {t('Run inference in a Web Worker (keeps your page’s main thread free). workerUrl serves the worker from your own origin if needed.',
              'Exécute l’inférence dans un Web Worker (le thread principal de votre page reste libre). workerUrl sert le worker depuis votre propre origine si besoin.')}
         </Param>
+        <Param name="speculative" type="boolean">
+          {t('Speculative decoding (DSpark), off by default. For a model that has a drafter (today \'lfm2.5-1.2b\', LFM2.5 1.2B Instruct, 731 MB), it also downloads that model’s 176 MB drafter, with the model (preload or first question). The drafter proposes 5 tokens, the model checks them in one pass and keeps each one only if it would have picked it itself: the answer stays the same (identical at temperature 0), it just comes faster. Measured in Chrome, greedy, whole ask() time: 1.64× on code, 1.13× on a recipe, 1.09× on prose. Ignored, without an error, for any other model or on a GPU that fails the drafter’s startup check.',
+             'Décodage spéculatif (DSpark), désactivé par défaut. Pour un modèle qui a un drafter (aujourd’hui \'lfm2.5-1.2b\', LFM2.5 1.2B Instruct, 731 Mo), télécharge aussi son drafter de 176 Mo, avec le modèle (preload ou première question). Le drafter propose 5 jetons, le modèle les vérifie en une passe et ne garde chacun que s’il l’aurait choisi lui-même : la réponse reste la même (identique à température 0), elle arrive seulement plus vite. Mesuré dans Chrome, en glouton, sur la durée totale de ask() : ×1,64 sur du code, ×1,13 sur une recette, ×1,09 sur de la prose. Ignoré, sans erreur, pour tout autre modèle ou sur un GPU qui échoue l’auto-test du drafter au démarrage.')}
+        </Param>
         <Param name="history" type="Msg[]">
           {t('Starting conversation, so a visitor finds their thread again after a reload: store widget.history, hand it back here. When it is not empty, greeting is ignored.',
              "Conversation de départ, pour qu'un visiteur retrouve son fil après un rechargement : rangez widget.history, redonnez-le ici. Quand elle n'est pas vide, greeting est ignoré.")}
@@ -363,7 +367,10 @@ widget.on('message', ({ sources }) => trace(sources));  // ${t('or without displ
   },
 });
 
-status()  // 'unavailable' (${t('no WebGPU', 'pas de WebGPU')}) | 'idle' | 'loading' | 'ready' | 'error'`}</Code>
+status()  // 'unavailable' (${t('no WebGPU', 'pas de WebGPU')}) | 'idle' | 'loading' | 'ready' | 'error'
+
+// ${t('with speculative decoding: the drafter downloads with the model', 'avec le décodage spéculatif : le drafter se télécharge avec le modèle')}
+await preload({ model: 'lfm2.5-1.2b', speculative: true });`}</Code>
         <P>
           {t('status() answers synchronously: use it to decide whether to show the widget at all on browsers without WebGPU. runtime() reports where inference actually runs — "worker", "main", or "pending" before anything has started — which is what you check when you passed worker: true and want to know whether the fallback kicked in (a host CSP that forbids blob: makes it fall back to the main thread, silently and on purpose: a widget must never stop working over an execution choice).',
              "status() répond de façon synchrone : utile pour décider d'afficher ou non le widget sur les navigateurs sans WebGPU. runtime() dit où l'inférence tourne réellement — « worker », « main », ou « pending » tant que rien n'a démarré — c'est ce qu'on vérifie après avoir passé worker: true pour savoir si le repli s'est déclenché (une CSP d'hôte qui interdit blob: fait retomber sur le thread principal, en silence et volontairement : un widget ne doit jamais cesser de fonctionner à cause d'un choix d'exécution).")}
@@ -382,11 +389,11 @@ status()  // 'unavailable' (${t('no WebGPU', 'pas de WebGPU')}) | 'idle' | 'load
           {t('Pin a version if you would rather the widget did not change under your feet:',
              'Épinglez une version si vous préférez que le widget ne change pas sous vos pieds :')}
         </P>
-        <Code lang="url">{`${SITE_URL}/sdk-0.8.5.js   ${t('instead of', 'au lieu de')}   ${SITE_URL}/sdk.js
+        <Code lang="url">{`${SITE_URL}/sdk-0.8.6.js   ${t('instead of', 'au lieu de')}   ${SITE_URL}/sdk.js
 
 <!-- ${t('or from the npm CDNs', 'ou depuis les CDN npm')} -->
-https://unpkg.com/brimkern@0.8.5/dist/brimkern.iife.js
-https://cdn.jsdelivr.net/npm/brimkern@0.8.5/dist/brimkern.iife.js`}</Code>
+https://unpkg.com/brimkern@0.8.6/dist/brimkern.iife.js
+https://cdn.jsdelivr.net/npm/brimkern@0.8.6/dist/brimkern.iife.js`}</Code>
       </Section>
 
       <Section id="server" title={t('Servers, licence, links', 'Serveur, licence, liens')}>

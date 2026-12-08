@@ -94,6 +94,7 @@ export interface EmbedConfig {
   lang?: SessionConfig['lang'];
   worker?: SessionConfig['worker'];
   workerUrl?: SessionConfig['workerUrl'];
+  speculative?: SessionConfig['speculative'];
   // Conversation de départ — l'exacte contrepartie de `widget.history` : on relit ce qu'on a rangé
   // (localStorage, base côté hôte) et le visiteur retrouve son fil après un rechargement.
   // Quand elle n'est pas vide, `greeting` est IGNORÉ : un accueil suivi d'un fil déjà entamé sonne
@@ -185,6 +186,13 @@ export interface SessionConfig {
   // URL du fichier sdk.js à charger dans le worker. Déduite de <script src> automatiquement ; à
   // fournir seulement si le SDK est importé par un bundler (il n'y a alors pas de currentScript).
   workerUrl?: string;
+  // DÉCODAGE SPÉCULATIF DSpark (0.8.6). Opt-in parce qu'il COÛTE un téléchargement : pour un modèle
+  // qui a un drafter (aujourd'hui LFM2.5-1.2B-Instruct, clé 'lfm2.5-1.2b'), 176 Mo de plus, chargés
+  // avec le modèle (preload ou premier ask). Le drafter propose 5 jetons, le modèle les vérifie en une
+  // passe et chaque jeton reste tiré dans la loi du modèle : la sortie ne change pas (identique en
+  // glouton), seule la vitesse. Mesuré dans Chrome (ROADMAP § 34.8) : code ×1,9, recette ×1,25,
+  // prose ×1,0. Sans drafter pour ce modèle, ou GPU qui le refuse : ignoré, sans erreur.
+  speculative?: boolean;
   // Historique de départ (cf. EmbedConfig.history). Les tours invalides sont ignorés en silence
   // plutôt que de faire échouer la création : ce qui arrive ici vient souvent d'un stockage
   // persistant écrit par une version antérieure de l'hôte.
@@ -462,9 +470,9 @@ function createSession(cfg: SessionConfig = {}): BrimkernSession {
         // Le chargement passe par preload() (idempotent) AVANT le tour, au lieu de rester implicite
         // dans turn() : c'est le seul moyen de rendre la progression observable côté session. Un
         // premier ask() téléchargeait 149 Mo sans qu'aucun callback ne puisse le dire.
-        await b.preload(url, (phase, pr) => bus.emit('progress', phase, pr));
+        await b.preload(url, (phase, pr) => bus.emit('progress', phase, pr), { speculative: cfg.speculative });
         if (!annonce) { annonce = true; bus.emit('ready'); }
-        const req: TurnRequest = { url, history: envoye, system: promptOf.system(text), maxTokens, temperature: temperature(), pinned: promptOf.pinned, repeatPenalty: cfg.repeatPenalty, reasoning: cfg.reasoning };
+        const req: TurnRequest = { url, history: envoye, system: promptOf.system(text), maxTokens, temperature: temperature(), pinned: promptOf.pinned, repeatPenalty: cfg.repeatPenalty, reasoning: cfg.reasoning, speculative: cfg.speculative };
         let acc = await b.turn(req, opts.onToken, opts.signal);
         if (opts.signal?.aborted) { history.pop(); return ''; } // tour annulé : l'historique reste propre
         // LE FILET. Sur un tour conversationnel, la consigne envoyée disait qu'aucune fiche n'était
@@ -491,11 +499,12 @@ function createSession(cfg: SessionConfig = {}): BrimkernSession {
       busy = true;
       try {
         const b = await backend();
-        await b.preload(url, (phase, pr) => bus.emit('progress', phase, pr));
+        await b.preload(url, (phase, pr) => bus.emit('progress', phase, pr), { speculative: cfg.speculative });
         if (!annonce) { annonce = true; bus.emit('ready'); }
         const reqs: TurnRequest[] = texts.map((text) => ({
           url, history: [{ role: 'user', content: promptOf.userTurn(text, '').text }], system: promptOf.system(text),
           maxTokens: opts.maxTokens ?? maxTokens, temperature: temperature(), pinned: promptOf.pinned, repeatPenalty: cfg.repeatPenalty, reasoning: cfg.reasoning,
+          speculative: cfg.speculative,
         }));
         if (b.turnBatch) return await b.turnBatch(reqs);
         const out: string[] = [];
@@ -696,7 +705,7 @@ function mountWidget(cfg: EmbedConfig, bus: Emitter): MountedWidget {
           bus.emit('progress', m, p);
           const phase = phrasePhase(L, m);
           s.textContent = p?.total ? `${phase} ${Math.round(p.loaded / 1048576)} / ${Math.round(p.total / 1048576)} ${L.mo}` : phase;
-        }))
+        }, { speculative: cfg.speculative }))
         .then(() => { s.remove(); bus.emit('ready'); })
         .catch((e) => {
           s.textContent = L.erreur + phraseErreur(L, e); engaged = false;
@@ -727,7 +736,7 @@ function mountWidget(cfg: EmbedConfig, bus: Emitter): MountedWidget {
       // RECOPIER un chiffre d'une note n'a rien à gagner à échantillonner large — et beaucoup à
       // perdre : à 0,55 la lecture d'une ligne de tableau partait une fois sur trois sur la mauvaise
       // colonne, ou recopiait la valeur de l'exemple de démonstration.
-      const req: TurnRequest = { url, history: envoye, system: promptOf.system(text), maxTokens, temperature: knowledge ? 0.25 : 0.55, pinned: promptOf.pinned };
+      const req: TurnRequest = { url, history: envoye, system: promptOf.system(text), maxTokens, temperature: knowledge ? 0.25 : 0.55, pinned: promptOf.pinned, speculative: cfg.speculative };
       let acc = await (await backend()).turn(req, (t) => {
         bubble.textContent = t || '…'; msgsEl.scrollTop = msgsEl.scrollHeight;
       }, vie.signal);
@@ -965,10 +974,10 @@ export const generate = async (opts: SessionConfig & { prompt: string; onToken?:
  * stable ('init' | 'download' | 'tokenizer' | 'gpu'), pas une phrase : à vous de la libeller dans
  * la langue de votre page (le widget de embed() le fait avec sa propre table, cf. LIBELLES).
  */
-export const preload = (opts: { model?: string; worker?: boolean; workerUrl?: string; onProgress?: (status: string, progress?: LoadProgress) => void } = {}): Promise<boolean> => (
+export const preload = (opts: { model?: string; worker?: boolean; workerUrl?: string; speculative?: boolean; onProgress?: (status: string, progress?: LoadProgress) => void } = {}): Promise<boolean> => (
   appliquerOptions(opts),
   typeof navigator !== 'undefined' && 'gpu' in navigator
-    ? backend().then((b) => b.preload(resolveModelUrl(opts.model), opts.onProgress)).then(() => true).catch(() => false)
+    ? backend().then((b) => b.preload(resolveModelUrl(opts.model), opts.onProgress, { speculative: opts.speculative })).then(() => true).catch(() => false)
     : Promise.resolve(false));
 
 /**

@@ -15,6 +15,8 @@ import { SparkModel } from '../lib/webgpu/sparkModel';
 import { K2hModel } from '../lib/webgpu/k2hModel';
 import { Qwen35Model } from '../lib/webgpu/qwen35Model';
 import { Lfm3Model } from '../lib/webgpu/lfm3Model';
+import { dsparkDrafterUrl, loadDspark } from '../lib/webgpu/dsparkAttach';
+import type { DsparkSpec, SpecRow } from '../lib/webgpu/dsparkSpec';
 import { gemma4TokenizerFromGguf } from '../lib/gemma4Tokenizer';
 import { loadBrikStream, loadGgufStream, prefetchBrik, prefetchGguf, fetchFullCached, fetchRange } from '../lib/webgpu/source';
 import { spanRawTensor } from '../lib/webgpu/layerSpans';
@@ -69,9 +71,41 @@ export class TransformerWebModel {
     private tok: { encode(s: string): number[]; decode(ids: number[]): string },
     arch: ArchType,
     stops?: number[],
+    // Drafter DSpark de ce modèle (dsparkAttach.ts), ou null. Monté seulement sur demande : option
+    // `speculative` de la session, du widget ou de preload() — 176 Mo de plus à télécharger.
+    private drafterUrl: string | null = null,
   ) {
     this.arch = arch;
     this.stops = new Set(stops || []);
+  }
+
+  private dsparkLoad: Promise<DsparkSpec | null> | null = null;
+  dspark: DsparkSpec | null = null;
+
+  /** Monte le drafter DSpark (une seule fois par modèle chargé). null : ce modèle n'en a pas, le GPU
+   *  l'a refusé (selfValidate, `?dspark=0`) ou le chargement a échoué — le décodage reste alors
+   *  jeton par jeton, sans erreur. La progression du téléchargement repasse par la phase 'download'. */
+  ensureDspark(onProgress?: (s: LoadPhase, p?: LoadProgress) => void): Promise<DsparkSpec | null> {
+    const url = this.drafterUrl;
+    if (!url || !this.engine.dsparkOk || !(this.model instanceof Lfm3Model)) return Promise.resolve(null);
+    const target = this.model;
+    this.dsparkLoad ??= (async () => {
+      try {
+        await prefetchGguf(url, (p) => {
+          if (p.doneBytes < p.totalBytes) onProgress?.('download', { loaded: p.doneBytes, total: p.totalBytes });
+        }).catch(() => { /* plages lues à la demande par loadDspark */ });
+        const spec = await loadDspark(this.engine, target, url);
+        if (target.unloaded) { spec.unload(); return null; }
+        target.dspark = spec; // libéré avec le modèle (Lfm3Model.unload)
+        this.dspark = spec;
+        console.info('[brimkern] drafter DSpark prêt : décodage spéculatif actif');
+        return spec;
+      } catch (e) {
+        console.warn('[brimkern] drafter DSpark indisponible, décodage jeton par jeton :', e);
+        return null;
+      }
+    })();
+    return this.dsparkLoad;
   }
 
   residentAvailable(): boolean {
@@ -101,13 +135,16 @@ export class TransformerWebModel {
     maxTokens: number,
     onToken?: (text: string) => void,
     stop?: () => boolean,
-    opts?: { temperature?: number; topK?: number; repeatPenalty?: number; sample?: boolean },
+    opts?: { temperature?: number; topK?: number; repeatPenalty?: number; sample?: boolean; speculative?: boolean },
   ): Promise<string> {
     const sid = 'sdk-gen';
     const penalty = opts?.repeatPenalty ?? (opts?.sample ? 1.3 : 1.0);
     const temp = opts?.temperature ?? 0.55;
     const topK = opts?.topK ?? 40;
     const REPEAT_WINDOW = 64;
+    if (opts?.speculative && this.dspark) {
+      return this.generateDspark(this.dspark, prompt, maxTokens, onToken, stop, { sid, penalty, temp, topK, sample: opts.sample !== false, window: REPEAT_WINDOW });
+    }
     const spec = this.model as unknown as SpeculativeModel;
     if (typeof spec.speculativeReady === 'function' && spec.speculativeReady()) {
       return this.generateSpeculative(spec, prompt, maxTokens, onToken, stop, { sid, penalty, temp, topK, sample: opts?.sample !== false, window: REPEAT_WINDOW });
@@ -249,6 +286,64 @@ export class TransformerWebModel {
   // Dernière génération spéculative : propositions faites / acceptées (banc, diagnostic).
   lastSpecStats: { drafts: number; accepted: number } | null = null;
 
+  // DSpark (ROADMAP § 34.8) : le drafter propose DSPARK_DRAFTS jetons, la cible les vérifie en une
+  // passe et on tire CHAQUE ligne dans sa propre loi (mêmes pénalité, température, top-K que
+  // generateResident) ; un brouillon n'est gardé que s'il est le jeton tiré. La sortie suit donc la
+  // loi du décodage jeton par jeton (identique au glouton) ; seul le nombre de passes change.
+  private async generateDspark(
+    spec: DsparkSpec,
+    prompt: string,
+    maxTokens: number,
+    onToken: ((text: string) => void) | undefined,
+    stop: (() => boolean) | undefined,
+    o: { sid: string; penalty: number; temp: number; topK: number; sample: boolean; window: number },
+  ): Promise<string> {
+    this.model.reset();
+    const promptTokens = this.tok.encode(prompt);
+    if (!promptTokens.length) return '';
+    const draw = (r: SpecRow) => sampleFromTopK(r.ids, r.vals, { temperature: o.sample ? o.temp : 0, topK: o.topK });
+    const K = Math.max(64, o.topK); // lignes lues par jeton : de quoi échantillonner dans le top-K
+    const CHUNK = 256;
+    let row: SpecRow | null = null;
+    for (let i = 0; i < promptTokens.length; i += CHUNK) {
+      if (stop?.()) return '';
+      const last = i + CHUNK >= promptTokens.length;
+      // même fenêtre de pénalité que generateResident sur le premier jeton
+      row = await spec.prefill(promptTokens.slice(i, i + CHUNK), i, o.sid, last, last ? promptTokens.slice(-o.window) : [], last ? o.penalty : 1.0, K);
+    }
+    const first = draw(row!);
+    if (!Number.isInteger(first) || first < 0 || this.stops.has(first)) return '';
+    const out = [first];
+    let hist = [...promptTokens.slice(-o.window), first];
+    onToken?.(this.tok.decode(out));
+    const s0 = { ...spec.stats };
+    let y = first, n = promptTokens.length;
+    try {
+      decode: while (out.length < maxTokens && !stop?.()) {
+        const batch = await spec.step(y, n, o.sid, { B: DSPARK_DRAFTS, K, penalty: o.penalty, window: hist.slice(-o.window), W: o.window, pick: (r) => draw(r) });
+        // keep(k) : la cible ne garde que y et les k-1 premiers jetons rendus (le k-ième, s'il est
+        // un arrêt, n'est jamais écrit).
+        let kept = 0;
+        for (const z of batch) {
+          kept++;
+          if (!Number.isInteger(z) || z < 0 || this.stops.has(z)) { spec.keep(kept); break decode; }
+          out.push(z);
+          hist.push(z);
+          onToken?.(this.tok.decode(out));
+          if (out.length >= maxTokens || stop?.()) { spec.keep(kept); break decode; }
+        }
+        spec.keep(kept);
+        if (hist.length > 4 * o.window) hist = hist.slice(-o.window);
+        n += kept;
+        y = out[out.length - 1];
+      }
+    } finally {
+      spec.finish();
+    }
+    this.lastSpecStats = { drafts: spec.stats.drafted - s0.drafted, accepted: spec.stats.accepted - s0.accepted };
+    return this.tok.decode(out);
+  }
+
   // DÉCODAGE SPÉCULATIF : le MTP propose le token suivant, le modèle principal vérifie DEUX positions
   // par passe (y et la proposition d). On échantillonne TOUJOURS dans la distribution du modèle
   // principal (mêmes pénalités, même température) : si le token tiré à la position de d est d, la
@@ -318,6 +413,9 @@ export class TransformerWebModel {
   }
 }
 
+// Brouillons par tour DSpark : 5, le réglage mesuré dans le chat (chatTurn.ts, SPEC_DRAFTS).
+const DSPARK_DRAFTS = 5;
+
 // Modèle capable de décodage spéculatif (Qwen35Model : couche MTP). Cf. qwen35Model.ts.
 interface SpeculativeModel {
   speculativeReady(): boolean;
@@ -339,6 +437,8 @@ export const MODELS: Record<string, string> = {
   'qwen-0.5b': 'https://huggingface.co/romainkh14/Qwen2.5-0.5B-Instruct_BRIK/resolve/main/qwen2.5-0.5b-instruct-mixed.brik',
   'coder-0.5b': 'https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf',
   'coder-1.5b': 'https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/f86cb2c1fa58255f8052cc32aeede1b7482d4361/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf',
+  // 731 Mo, le seul modèle à drafter DSpark aujourd'hui (option `speculative`, cf. dsparkAttach.ts).
+  'lfm2.5-1.2b': 'https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/resolve/8ed288026e23958ad9dfa92d53ed773a8eee7125/LFM2.5-1.2B-Instruct-Q4_K_M.gguf',
   'rwkv-0.4b': 'https://huggingface.co/romainkh14/RWKV-7-G1a-0.4B_BRIK/resolve/main/rwkv7-g1a-0.4b-q4.brik',
   'rwkv-0.1b': 'https://huggingface.co/romainkh14/RWKV-7-G1-0.1B_BRIK/resolve/main/rwkv7-g1-0.1b-q4.brik',
 };
@@ -462,7 +562,10 @@ async function buildModel(url: string, onProgress: (s: LoadPhase, p?: LoadProgre
       onProgress('gpu', { loaded: done, total });
     });
 
-    const core = new TransformerWebModel(engine, customModel, tok, archType, stopIds);
+    // Nom de fichier : il départage les GGUF dont general.name ne dit rien (cf. dsparkAttach.ts).
+    const fileName = decodeURIComponent(url.split(/[?#]/)[0].split('/').pop() || '');
+    const drafterUrl = customModel instanceof Lfm3Model ? dsparkDrafterUrl(manifest, fileName) : null;
+    const core = new TransformerWebModel(engine, customModel, tok, archType, stopIds, drafterUrl);
     return { core, engine };
   }
 
@@ -613,6 +716,12 @@ export function resolveModelUrl(model?: string): string {
   throw new Error(`[brimkern] model "${model}" cannot be loaded: ${why}`);
 }
 
+/** Monte le drafter DSpark du modèle s'il en a un (option `speculative`). Sans drafter : rien. */
+export async function ensureSpeculative(url: string, onProgress?: (s: LoadPhase, p?: LoadProgress) => void): Promise<boolean> {
+  const { core } = await getModel(url);
+  return core instanceof TransformerWebModel && (await core.ensureDspark(onProgress)) !== null;
+}
+
 export function getModel(url: string, onProgress?: (s: LoadPhase, p?: LoadProgress) => void): Promise<Loaded> {
   let e = models.get(url);
   if (!e) {
@@ -713,6 +822,7 @@ export async function runTurn(
   pinned: Msg[] = [],
   repeatPenalty = 1.3,
   reasoning = false,
+  speculative = false,
 ): Promise<string> {
   // Les exemples few-shot restent EN TÊTE quoi qu'il arrive ; seule la conversation glisse.
   const arch: ArchType = (core as any).arch || (core instanceof RwkvModel ? 'rwkv7' : 'lfm2');
@@ -723,6 +833,8 @@ export async function runTurn(
   let turnHit = false; // marqueur de tour vu → on arrête la génération, pas seulement l'affichage
   // Chemin RÉSIDENT (prefill par tranches + décodage rapide) si dispo, sinon repli forwardToken JS.
   const run = core.residentAvailable?.() ? core.generateResident.bind(core) : core.generate.bind(core);
+  // `speculative` n'est lu que par TransformerWebModel (DSpark) ; les autres classes l'ignorent.
+  const genOpts = { sample: temperature > 0, temperature, topK: 40, repeatPenalty, speculative };
   // Température modérée : 0.7 divague (small-talk halluciné, banc de Romain), 0.45 s'effondre
   // en écho — 0.55 mesuré comme le bon compromis sur la conv-type de la démo. Température 0 =
   // GLOUTON (le réglage des bancs de code, avec repeatPenalty 1 : la pénalité 1,3 punit les
@@ -733,9 +845,7 @@ export async function runTurn(
     if (cut.hit || direct.hit) turnHit = true;
     acc = cleanOutput(reasoning ? direct.text : masquerReflexion(direct.text), greeted);
     onToken?.(acc);
-  }, () => turnHit || !!isStopped?.(), {
-    sample: temperature > 0, temperature, topK: 40, repeatPenalty,
-  });
+  }, () => turnHit || !!isStopped?.(), genOpts);
   return acc;
 }
 

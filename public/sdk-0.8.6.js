@@ -1,0 +1,5811 @@
+"use strict";(()=>{var so=Object.defineProperty;var V=(r,n,t)=>()=>{if(t)throw t[0];try{return r&&(n=r(r=0)),n}catch(e){throw t=[e],e}};var Ze=(r,n)=>{for(var t in n)so(r,t,{get:n[t],enumerable:!0})};var Kr,In,Vn=V(()=>{"use strict";Kr=`
+	enable f16;
+	struct Dims { m: u32, k: u32, n: u32 };
+	@group(0) @binding(0) var<uniform> d: Dims;
+	@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+	@group(0) @binding(2) var<storage, read> w: array<vec4<f16>>;
+	@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+	@compute @workgroup_size(8, 8)
+	fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+		let row = gid.x; let col = gid.y;
+		if (row >= d.m || col >= d.n) { return; }
+		let kv = d.k / 4u;
+		let aBase = row * kv;
+		let wBase = col * kv;
+		var acc = vec4<f32>(0.0);
+		for (var i = 0u; i < kv; i = i + 1u) {
+			acc = acc + a[aBase + i] * vec4<f32>(w[wBase + i]);
+		}
+		c[row * d.n + col] = acc.x + acc.y + acc.z + acc.w;
+	}`,In={matmul:`
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<f32>;
+		@group(0) @binding(2) var<storage, read> b: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+		@compute @workgroup_size(8, 8)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let row = gid.x; let col = gid.y;
+			if (row >= d.m || col >= d.n) { return; }
+			var acc = 0.0;
+			for (var i = 0u; i < d.k; i = i + 1u) {
+				acc = acc + a[row * d.k + i] * b[i * d.n + col];
+			}
+			c[row * d.n + col] = acc;
+		}`,matmul_t:`
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<f32>;
+		@group(0) @binding(2) var<storage, read> w: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+		@compute @workgroup_size(8, 8)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let row = gid.x; let col = gid.y;
+			if (row >= d.m || col >= d.n) { return; }
+			var acc = 0.0;
+			for (var i = 0u; i < d.k; i = i + 1u) {
+				acc = acc + a[row * d.k + i] * w[col * d.k + i];
+			}
+			c[row * d.n + col] = acc;
+		}`,matmul_t_vec4:`
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> w: array<vec4<f32>>;
+		@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+		@compute @workgroup_size(8, 8)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let row = gid.x; let col = gid.y;
+			if (row >= d.m || col >= d.n) { return; }
+			let kv = d.k / 4u;             // k is a multiple of 4 (checked on the CPU side)
+			let aBase = row * kv;
+			let wBase = col * kv;
+			var acc = vec4<f32>(0.0);
+			for (var i = 0u; i < kv; i = i + 1u) {
+				acc = acc + a[aBase + i] * w[wBase + i];   // 128-bit load \xD7 128-bit load, fused multiply-add
+			}
+			c[row * d.n + col] = acc.x + acc.y + acc.z + acc.w;
+		}`,matmul_t_q4:`
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> nib: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> mn: array<u32>;
+		@group(0) @binding(5) var<storage, read_write> c: array<f32>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		@compute @workgroup_size(8, 8)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let row = gid.x; let col = gid.y;
+			if (row >= d.m || col >= d.n) { return; }
+			let k = d.k; let nGroups = k / 32u;
+			let aVecRow = row * (k / 4u);  // a is vec4: 4 floats per element
+			let wordRow = col * (k / 8u);  // 8 nibbles per u32 word
+			let gBase = col * nGroups;
+			var acc = vec4<f32>(0.0);
+			for (var g = 0u; g < nGroups; g = g + 1u) {
+				let si = gBase + g;
+				let sw = sc[si >> 1u]; let s = f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u));
+				let mw = mn[si >> 1u]; let mvec = vec4<f32>(f16d(select(mw & 0xFFFFu, mw >> 16u, (si & 1u) == 1u)));
+				let wb = wordRow + g * 4u;
+				let avb = aVecRow + g * 8u;
+				for (var w = 0u; w < 4u; w = w + 1u) {
+					let word = nib[wb + w];
+					let n0 = vec4<f32>(f32(word & 0xFu), f32((word >> 4u) & 0xFu), f32((word >> 8u) & 0xFu), f32((word >> 12u) & 0xFu));
+					let n1 = vec4<f32>(f32((word >> 16u) & 0xFu), f32((word >> 20u) & 0xFu), f32((word >> 24u) & 0xFu), f32((word >> 28u) & 0xFu));
+					acc = acc + a[avb + w * 2u] * (n0 * s + mvec) + a[avb + w * 2u + 1u] * (n1 * s + mvec);
+				}
+			}
+			c[row * d.n + col] = acc.x + acc.y + acc.z + acc.w;
+		}`,matmul_t_q4_tiled:`
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> nib: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> mn: array<u32>;
+		@group(0) @binding(5) var<storage, read_write> c: array<f32>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		@compute @workgroup_size(8, 8)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let col = gid.y;
+			if (col >= d.n) { return; }
+			let row0 = gid.x * 4u;
+			let k = d.k; let nGroups = k / 32u; let kv = k / 4u;
+			let wordRow = col * (k / 8u);
+			let gBase = col * nGroups;
+			let m = d.m;
+			let r0 = row0 < m; let r1 = row0 + 1u < m; let r2 = row0 + 2u < m; let r3 = row0 + 3u < m;
+			let a0 = row0 * kv; let a1 = (row0 + 1u) * kv; let a2 = (row0 + 2u) * kv; let a3 = (row0 + 3u) * kv;
+			var acc0 = vec4<f32>(0.0); var acc1 = vec4<f32>(0.0); var acc2 = vec4<f32>(0.0); var acc3 = vec4<f32>(0.0);
+			for (var g = 0u; g < nGroups; g = g + 1u) {
+				let si = gBase + g;
+				let sw = sc[si >> 1u]; let s = f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u));
+				let mw = mn[si >> 1u]; let mvec = vec4<f32>(f16d(select(mw & 0xFFFFu, mw >> 16u, (si & 1u) == 1u)));
+				let wb = wordRow + g * 4u;
+				let aoff = g * 8u;
+				for (var w = 0u; w < 4u; w = w + 1u) {
+					let word = nib[wb + w];
+					let n0 = vec4<f32>(f32(word & 0xFu), f32((word >> 4u) & 0xFu), f32((word >> 8u) & 0xFu), f32((word >> 12u) & 0xFu));
+					let n1 = vec4<f32>(f32((word >> 16u) & 0xFu), f32((word >> 20u) & 0xFu), f32((word >> 24u) & 0xFu), f32((word >> 28u) & 0xFu));
+					let wv0 = n0 * s + mvec; let wv1 = n1 * s + mvec;
+					let i0 = aoff + w * 2u; let i1 = i0 + 1u;
+					if (r0) { acc0 = acc0 + a[a0 + i0] * wv0 + a[a0 + i1] * wv1; }
+					if (r1) { acc1 = acc1 + a[a1 + i0] * wv0 + a[a1 + i1] * wv1; }
+					if (r2) { acc2 = acc2 + a[a2 + i0] * wv0 + a[a2 + i1] * wv1; }
+					if (r3) { acc3 = acc3 + a[a3 + i0] * wv0 + a[a3 + i1] * wv1; }
+				}
+			}
+			if (r0) { c[row0 * d.n + col] = acc0.x + acc0.y + acc0.z + acc0.w; }
+			if (r1) { c[(row0 + 1u) * d.n + col] = acc1.x + acc1.y + acc1.z + acc1.w; }
+			if (r2) { c[(row0 + 2u) * d.n + col] = acc2.x + acc2.y + acc2.z + acc2.w; }
+			if (r3) { c[(row0 + 3u) * d.n + col] = acc3.x + acc3.y + acc3.z + acc3.w; }
+		}`,matmul_t_q3:`
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> lo: array<u32>;
+		@group(0) @binding(3) var<storage, read> hi: array<u32>;
+		@group(0) @binding(4) var<storage, read> sc: array<u32>;
+		@group(0) @binding(5) var<storage, read> mn: array<u32>;
+		@group(0) @binding(6) var<storage, read_write> c: array<f32>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		@compute @workgroup_size(8, 8)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let row = gid.x; let col = gid.y;
+			if (row >= d.m || col >= d.n) { return; }
+			let k = d.k; let nGroups = k / 32u;
+			let aVecRow = row * (k / 4u);  // a is vec4: 4 floats per element
+			let loRow = col * (k / 16u);   // 16 low-2bit codes per u32 word
+			let hiRow = col * (k / 32u);   // 32 high-1bit codes per u32 word
+			let gBase = col * nGroups;
+			var acc = vec4<f32>(0.0);
+			for (var g = 0u; g < nGroups; g = g + 1u) {
+				let si = gBase + g;
+				let sw = sc[si >> 1u]; let s = f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u));
+				let mw = mn[si >> 1u]; let mvec = vec4<f32>(f16d(select(mw & 0xFFFFu, mw >> 16u, (si & 1u) == 1u)));
+				let lo0 = lo[loRow + g * 2u];
+				let lo1 = lo[loRow + g * 2u + 1u];
+				let hiW = hi[hiRow + g];
+				let avb = aVecRow + g * 8u;
+				for (var w = 0u; w < 8u; w = w + 1u) {
+					let loWord = select(lo0, lo1, w >= 4u);
+					let baseBit = (w & 3u) * 8u;   // 4 codes start at bit 8*(w mod 4) within the 16-code word
+					let j = w * 4u;
+					let q0 = ((loWord >> baseBit) & 3u) | (((hiW >> j) & 1u) << 2u);
+					let q1 = ((loWord >> (baseBit + 2u)) & 3u) | (((hiW >> (j + 1u)) & 1u) << 2u);
+					let q2 = ((loWord >> (baseBit + 4u)) & 3u) | (((hiW >> (j + 2u)) & 1u) << 2u);
+					let q3v = ((loWord >> (baseBit + 6u)) & 3u) | (((hiW >> (j + 3u)) & 1u) << 2u);
+					let wv = vec4<f32>(f32(q0), f32(q1), f32(q2), f32(q3v)) * s + mvec;
+					acc = acc + a[avb + w] * wv;
+				}
+			}
+			c[row * d.n + col] = acc.x + acc.y + acc.z + acc.w;
+		}`,matmul_t_q8:`
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read_write> c: array<f32>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		// The 4 signed int8 packed in a u32 word as a vec4<f32>. Sign-extend each byte by shifting
+		// it into the top 8 bits then arithmetic-right-shifting back (>> on i32 is arithmetic in
+		// WGSL) \u2014 branchless, no per-byte compare.
+		fn s8x4(word: u32) -> vec4<f32> {
+			return vec4<f32>(
+				f32(i32(word << 24u) >> 24u),
+				f32(i32(word << 16u) >> 24u),
+				f32(i32(word << 8u) >> 24u),
+				f32(i32(word) >> 24u));
+		}
+		@compute @workgroup_size(8, 8)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let row = gid.x; let col = gid.y;
+			if (row >= d.m || col >= d.n) { return; }
+			let k = d.k; let nGroups = k / 32u;
+			let aVecRow = row * (k / 4u);  // a is vec4: 4 floats per element \u2192 k/4 per row
+			let wordRow = col * (k / 4u);  // 4 int8 per u32 word \u2192 k/4 words per row
+			let gBase = col * nGroups;
+			var acc = vec4<f32>(0.0);
+			for (var g = 0u; g < nGroups; g = g + 1u) {
+				let si = gBase + g;
+				let sw = sc[si >> 1u]; let s = f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u));
+				let wb = wordRow + g * 8u;   // 32 weights = 8 words per group
+				let avb = aVecRow + g * 8u;  // 32 floats   = 8 vec4 per group
+				for (var w = 0u; w < 8u; w = w + 1u) {
+					acc = acc + a[avb + w] * (s8x4(codes[wb + w]) * s);
+				}
+			}
+			c[row * d.n + col] = acc.x + acc.y + acc.z + acc.w;
+		}`,matmul_t_q8_tiled:`
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read_write> c: array<f32>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn s8x4(word: u32) -> vec4<f32> {
+			return vec4<f32>(
+				f32(i32(word << 24u) >> 24u),
+				f32(i32(word << 16u) >> 24u),
+				f32(i32(word << 8u) >> 24u),
+				f32(i32(word) >> 24u));
+		}
+		@compute @workgroup_size(8, 8)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let col = gid.y;
+			if (col >= d.n) { return; }
+			let row0 = gid.x * 4u;
+			let k = d.k; let nGroups = k / 32u; let kv = k / 4u;
+			let wordRow = col * kv;
+			let gBase = col * nGroups;
+			let m = d.m;
+			let r0 = row0 < m; let r1 = row0 + 1u < m; let r2 = row0 + 2u < m; let r3 = row0 + 3u < m;
+			let a0 = row0 * kv; let a1 = (row0 + 1u) * kv; let a2 = (row0 + 2u) * kv; let a3 = (row0 + 3u) * kv;
+			var acc0 = vec4<f32>(0.0); var acc1 = vec4<f32>(0.0); var acc2 = vec4<f32>(0.0); var acc3 = vec4<f32>(0.0);
+			for (var g = 0u; g < nGroups; g = g + 1u) {
+				let si = gBase + g;
+				let sw = sc[si >> 1u]; let s = f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u));
+				let wb = wordRow + g * 8u;
+				let off = g * 8u;
+				for (var w = 0u; w < 8u; w = w + 1u) {
+					let wv = s8x4(codes[wb + w]) * s;
+					if (r0) { acc0 = acc0 + a[a0 + off + w] * wv; }
+					if (r1) { acc1 = acc1 + a[a1 + off + w] * wv; }
+					if (r2) { acc2 = acc2 + a[a2 + off + w] * wv; }
+					if (r3) { acc3 = acc3 + a[a3 + off + w] * wv; }
+				}
+			}
+			if (r0) { c[row0 * d.n + col] = acc0.x + acc0.y + acc0.z + acc0.w; }
+			if (r1) { c[(row0 + 1u) * d.n + col] = acc1.x + acc1.y + acc1.z + acc1.w; }
+			if (r2) { c[(row0 + 2u) * d.n + col] = acc2.x + acc2.y + acc2.z + acc2.w; }
+			if (r3) { c[(row0 + 3u) * d.n + col] = acc3.x + acc3.y + acc3.z + acc3.w; }
+		}`,matmul_t_q8_shared:`
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<f32>;
+		@group(0) @binding(2) var<storage, read> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read_write> c: array<f32>;
+		var<workgroup> As: array<f32, 512>;   // [16 k][32 lignes]
+		var<workgroup> Ws: array<f32, 1024>;  // [16 k][64 colonnes]
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let mm = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(mm) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(mm) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+			let m = d.m; let k = d.k; let n = d.n;
+			let row0 = wid.y * 32u;
+			let col0 = wid.x * 64u;
+			let aRow = tid >> 3u; let aK = (tid & 7u) * 2u;
+			let aGRow = row0 + aRow;
+			let wCol = tid >> 2u; let wK = (tid & 3u) * 4u;
+			let wGCol = col0 + wCol;
+			let tr = (tid >> 4u) * 2u; let tc = (tid & 15u) * 4u;
+			var acc0 = 0.0; var acc1 = 0.0; var acc2 = 0.0; var acc3 = 0.0;
+			var acc4 = 0.0; var acc5 = 0.0; var acc6 = 0.0; var acc7 = 0.0;
+			let nTiles = (k + 15u) / 16u;
+			for (var t = 0u; t < nTiles; t = t + 1u) {
+				let kk = t * 16u;
+				let aOk = aGRow < m;
+				As[aK * 32u + aRow] = select(0.0, a[aGRow * k + kk + aK], aOk && (kk + aK) < k);
+				As[(aK + 1u) * 32u + aRow] = select(0.0, a[aGRow * k + kk + aK + 1u], aOk && (kk + aK + 1u) < k);
+				var v0 = 0.0; var v1 = 0.0; var v2 = 0.0; var v3 = 0.0;
+				if (wGCol < n && (kk + wK) < k) {
+					let idx = wGCol * k + kk + wK;
+					let word = codes[idx >> 2u];
+					let si = wGCol * (k / 32u) + ((kk + wK) / 32u);
+					let sw = sc[si >> 1u];
+					let s = f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u));
+					v0 = f32(i32(word << 24u) >> 24u) * s;
+					v1 = f32(i32(word << 16u) >> 24u) * s;
+					v2 = f32(i32(word << 8u) >> 24u) * s;
+					v3 = f32(i32(word) >> 24u) * s;
+				}
+				Ws[wK * 64u + wCol] = v0;
+				Ws[(wK + 1u) * 64u + wCol] = v1;
+				Ws[(wK + 2u) * 64u + wCol] = v2;
+				Ws[(wK + 3u) * 64u + wCol] = v3;
+				workgroupBarrier();
+				for (var i = 0u; i < 16u; i = i + 1u) {
+					let ab = i * 32u + tr; let wb = i * 64u + tc;
+					let av0 = As[ab]; let av1 = As[ab + 1u];
+					let wv0 = Ws[wb]; let wv1 = Ws[wb + 1u]; let wv2 = Ws[wb + 2u]; let wv3 = Ws[wb + 3u];
+					acc0 = acc0 + av0 * wv0; acc1 = acc1 + av0 * wv1; acc2 = acc2 + av0 * wv2; acc3 = acc3 + av0 * wv3;
+					acc4 = acc4 + av1 * wv0; acc5 = acc5 + av1 * wv1; acc6 = acc6 + av1 * wv2; acc7 = acc7 + av1 * wv3;
+				}
+				workgroupBarrier();
+			}
+			let gr0 = row0 + tr; let gr1 = gr0 + 1u; let gc = col0 + tc;
+			if (gr0 < m) {
+				if (gc < n) { c[gr0 * n + gc] = acc0; }
+				if (gc + 1u < n) { c[gr0 * n + gc + 1u] = acc1; }
+				if (gc + 2u < n) { c[gr0 * n + gc + 2u] = acc2; }
+				if (gc + 3u < n) { c[gr0 * n + gc + 3u] = acc3; }
+			}
+			if (gr1 < m) {
+				if (gc < n) { c[gr1 * n + gc] = acc4; }
+				if (gc + 1u < n) { c[gr1 * n + gc + 1u] = acc5; }
+				if (gc + 2u < n) { c[gr1 * n + gc + 2u] = acc6; }
+				if (gc + 3u < n) { c[gr1 * n + gc + 3u] = acc7; }
+			}
+		}`,matmul_t_q4_shared:`
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<f32>;
+		@group(0) @binding(2) var<storage, read> nib: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> mn: array<u32>;
+		@group(0) @binding(5) var<storage, read_write> c: array<f32>;
+		var<workgroup> As: array<f32, 512>;
+		var<workgroup> Ws: array<f32, 1024>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let mm = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(mm) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(mm) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+			let m = d.m; let k = d.k; let n = d.n;
+			let row0 = wid.y * 32u;
+			let col0 = wid.x * 64u;
+			let aRow = tid >> 3u; let aK = (tid & 7u) * 2u;
+			let aGRow = row0 + aRow;
+			let wCol = tid >> 2u; let wK = (tid & 3u) * 4u;
+			let wGCol = col0 + wCol;
+			let tr = (tid >> 4u) * 2u; let tc = (tid & 15u) * 4u;
+			var acc0 = 0.0; var acc1 = 0.0; var acc2 = 0.0; var acc3 = 0.0;
+			var acc4 = 0.0; var acc5 = 0.0; var acc6 = 0.0; var acc7 = 0.0;
+			let nTiles = (k + 15u) / 16u;
+			for (var t = 0u; t < nTiles; t = t + 1u) {
+				let kk = t * 16u;
+				let aOk = aGRow < m;
+				As[aK * 32u + aRow] = select(0.0, a[aGRow * k + kk + aK], aOk && (kk + aK) < k);
+				As[(aK + 1u) * 32u + aRow] = select(0.0, a[aGRow * k + kk + aK + 1u], aOk && (kk + aK + 1u) < k);
+				var v0 = 0.0; var v1 = 0.0; var v2 = 0.0; var v3 = 0.0;
+				if (wGCol < n && (kk + wK) < k) {
+					let idx = wGCol * k + kk + wK;
+					let word = nib[idx >> 3u];
+					let sh = (idx & 7u) * 4u;
+					let si = wGCol * (k / 32u) + ((kk + wK) / 32u);
+					let sw = sc[si >> 1u]; let s = f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u));
+					let mw = mn[si >> 1u]; let mnv = f16d(select(mw & 0xFFFFu, mw >> 16u, (si & 1u) == 1u));
+					v0 = f32((word >> sh) & 0xFu) * s + mnv;
+					v1 = f32((word >> (sh + 4u)) & 0xFu) * s + mnv;
+					v2 = f32((word >> (sh + 8u)) & 0xFu) * s + mnv;
+					v3 = f32((word >> (sh + 12u)) & 0xFu) * s + mnv;
+				}
+				Ws[wK * 64u + wCol] = v0;
+				Ws[(wK + 1u) * 64u + wCol] = v1;
+				Ws[(wK + 2u) * 64u + wCol] = v2;
+				Ws[(wK + 3u) * 64u + wCol] = v3;
+				workgroupBarrier();
+				for (var i = 0u; i < 16u; i = i + 1u) {
+					let ab = i * 32u + tr; let wb = i * 64u + tc;
+					let av0 = As[ab]; let av1 = As[ab + 1u];
+					let wv0 = Ws[wb]; let wv1 = Ws[wb + 1u]; let wv2 = Ws[wb + 2u]; let wv3 = Ws[wb + 3u];
+					acc0 = acc0 + av0 * wv0; acc1 = acc1 + av0 * wv1; acc2 = acc2 + av0 * wv2; acc3 = acc3 + av0 * wv3;
+					acc4 = acc4 + av1 * wv0; acc5 = acc5 + av1 * wv1; acc6 = acc6 + av1 * wv2; acc7 = acc7 + av1 * wv3;
+				}
+				workgroupBarrier();
+			}
+			let gr0 = row0 + tr; let gr1 = gr0 + 1u; let gc = col0 + tc;
+			if (gr0 < m) {
+				if (gc < n) { c[gr0 * n + gc] = acc0; }
+				if (gc + 1u < n) { c[gr0 * n + gc + 1u] = acc1; }
+				if (gc + 2u < n) { c[gr0 * n + gc + 2u] = acc2; }
+				if (gc + 3u < n) { c[gr0 * n + gc + 3u] = acc3; }
+			}
+			if (gr1 < m) {
+				if (gc < n) { c[gr1 * n + gc] = acc4; }
+				if (gc + 1u < n) { c[gr1 * n + gc + 1u] = acc5; }
+				if (gc + 2u < n) { c[gr1 * n + gc + 2u] = acc6; }
+				if (gc + 3u < n) { c[gr1 * n + gc + 3u] = acc7; }
+			}
+		}`,matmul_t_q8_shared2:`
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<f32>;
+		@group(0) @binding(2) var<storage, read> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read_write> c: array<f32>;
+		var<workgroup> Asv: array<vec4<f32>, 256>;  // [16 k][16 groupes de 4 lignes]
+		var<workgroup> Wsv: array<vec4<f32>, 512>;  // [16 k][32 groupes de 4 colonnes]
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let mm = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(mm) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(mm) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn q8x4(word: u32, s: f32) -> vec4<f32> {
+			return vec4<f32>(
+				f32(i32(word << 24u) >> 24u),
+				f32(i32(word << 16u) >> 24u),
+				f32(i32(word << 8u) >> 24u),
+				f32(i32(word) >> 24u)) * s;
+		}
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+			let m = d.m; let k = d.k; let n = d.n;
+			let row0 = wid.y * 64u;
+			let col0 = wid.x * 128u;
+			let nG = k / 32u;
+			// Threads 0-127 : W par micro-tuile 4 colonnes \xD7 4 k. Threads 128-255 : A, 2 vec4 chacun.
+			let wCG = (tid >> 2u) & 31u; let wKq = tid & 3u;
+			let tA = tid - 128u;
+			let tr = (tid >> 4u) * 4u; let tc = (tid & 15u) * 8u; // calcul : bloc 4 lignes \xD7 8 colonnes
+			var r00 = vec4<f32>(0.0); var r01 = vec4<f32>(0.0);
+			var r10 = vec4<f32>(0.0); var r11 = vec4<f32>(0.0);
+			var r20 = vec4<f32>(0.0); var r21 = vec4<f32>(0.0);
+			var r30 = vec4<f32>(0.0); var r31 = vec4<f32>(0.0);
+			let nTiles = (k + 15u) / 16u;
+			for (var t = 0u; t < nTiles; t = t + 1u) {
+				let kk = t * 16u;
+				if (tid < 128u) {
+					let kp = kk + wKq * 4u;
+					let cBase = col0 + wCG * 4u;
+					var v0 = vec4<f32>(0.0); var v1 = vec4<f32>(0.0); var v2 = vec4<f32>(0.0); var v3 = vec4<f32>(0.0);
+					if (kp < k) {
+						let gOff = kp / 32u;
+						if (cBase < n) { let idx = cBase * k + kp; let si = cBase * nG + gOff; let sw = sc[si >> 1u]; v0 = q8x4(codes[idx >> 2u], f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u))); }
+						if (cBase + 1u < n) { let idx = (cBase + 1u) * k + kp; let si = (cBase + 1u) * nG + gOff; let sw = sc[si >> 1u]; v1 = q8x4(codes[idx >> 2u], f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u))); }
+						if (cBase + 2u < n) { let idx = (cBase + 2u) * k + kp; let si = (cBase + 2u) * nG + gOff; let sw = sc[si >> 1u]; v2 = q8x4(codes[idx >> 2u], f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u))); }
+						if (cBase + 3u < n) { let idx = (cBase + 3u) * k + kp; let si = (cBase + 3u) * nG + gOff; let sw = sc[si >> 1u]; v3 = q8x4(codes[idx >> 2u], f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u))); }
+					}
+					// Transposition 4\xD74 en registres : composantes STATIQUES uniquement (cf. le\xE7on Metal).
+					let wb = (wKq * 4u) * 32u + wCG;
+					Wsv[wb] = vec4<f32>(v0.x, v1.x, v2.x, v3.x);
+					Wsv[wb + 32u] = vec4<f32>(v0.y, v1.y, v2.y, v3.y);
+					Wsv[wb + 64u] = vec4<f32>(v0.z, v1.z, v2.z, v3.z);
+					Wsv[wb + 96u] = vec4<f32>(v0.w, v1.w, v2.w, v3.w);
+				} else {
+					for (var p = 0u; p < 2u; p = p + 1u) {
+						let slot = tA * 2u + p;
+						let aK = slot >> 4u; let aRG = slot & 15u;
+						let kp = kk + aK;
+						let ar = row0 + aRG * 4u;
+						var av = vec4<f32>(0.0);
+						if (kp < k) {
+							if (ar < m) { av.x = a[ar * k + kp]; }
+							if (ar + 1u < m) { av.y = a[(ar + 1u) * k + kp]; }
+							if (ar + 2u < m) { av.z = a[(ar + 2u) * k + kp]; }
+							if (ar + 3u < m) { av.w = a[(ar + 3u) * k + kp]; }
+						}
+						Asv[aK * 16u + aRG] = av;
+					}
+				}
+				workgroupBarrier();
+				for (var i = 0u; i < 16u; i = i + 1u) {
+					let avc = Asv[i * 16u + (tr >> 2u)];
+					let wb2 = i * 32u + (tc >> 2u);
+					let wv0 = Wsv[wb2]; let wv1 = Wsv[wb2 + 1u];
+					r00 = fma(vec4<f32>(avc.x), wv0, r00); r01 = fma(vec4<f32>(avc.x), wv1, r01);
+					r10 = fma(vec4<f32>(avc.y), wv0, r10); r11 = fma(vec4<f32>(avc.y), wv1, r11);
+					r20 = fma(vec4<f32>(avc.z), wv0, r20); r21 = fma(vec4<f32>(avc.z), wv1, r21);
+					r30 = fma(vec4<f32>(avc.w), wv0, r30); r31 = fma(vec4<f32>(avc.w), wv1, r31);
+				}
+				workgroupBarrier();
+			}
+			let gr = row0 + tr;
+			let gc = col0 + tc;
+			if (gr < m) {
+				if (gc < n) { c[gr * n + gc] = r00.x; }
+				if (gc + 1u < n) { c[gr * n + gc + 1u] = r00.y; }
+				if (gc + 2u < n) { c[gr * n + gc + 2u] = r00.z; }
+				if (gc + 3u < n) { c[gr * n + gc + 3u] = r00.w; }
+				if (gc + 4u < n) { c[gr * n + gc + 4u] = r01.x; }
+				if (gc + 5u < n) { c[gr * n + gc + 5u] = r01.y; }
+				if (gc + 6u < n) { c[gr * n + gc + 6u] = r01.z; }
+				if (gc + 7u < n) { c[gr * n + gc + 7u] = r01.w; }
+			}
+			if (gr + 1u < m) {
+				if (gc < n) { c[(gr + 1u) * n + gc] = r10.x; }
+				if (gc + 1u < n) { c[(gr + 1u) * n + gc + 1u] = r10.y; }
+				if (gc + 2u < n) { c[(gr + 1u) * n + gc + 2u] = r10.z; }
+				if (gc + 3u < n) { c[(gr + 1u) * n + gc + 3u] = r10.w; }
+				if (gc + 4u < n) { c[(gr + 1u) * n + gc + 4u] = r11.x; }
+				if (gc + 5u < n) { c[(gr + 1u) * n + gc + 5u] = r11.y; }
+				if (gc + 6u < n) { c[(gr + 1u) * n + gc + 6u] = r11.z; }
+				if (gc + 7u < n) { c[(gr + 1u) * n + gc + 7u] = r11.w; }
+			}
+			if (gr + 2u < m) {
+				if (gc < n) { c[(gr + 2u) * n + gc] = r20.x; }
+				if (gc + 1u < n) { c[(gr + 2u) * n + gc + 1u] = r20.y; }
+				if (gc + 2u < n) { c[(gr + 2u) * n + gc + 2u] = r20.z; }
+				if (gc + 3u < n) { c[(gr + 2u) * n + gc + 3u] = r20.w; }
+				if (gc + 4u < n) { c[(gr + 2u) * n + gc + 4u] = r21.x; }
+				if (gc + 5u < n) { c[(gr + 2u) * n + gc + 5u] = r21.y; }
+				if (gc + 6u < n) { c[(gr + 2u) * n + gc + 6u] = r21.z; }
+				if (gc + 7u < n) { c[(gr + 2u) * n + gc + 7u] = r21.w; }
+			}
+			if (gr + 3u < m) {
+				if (gc < n) { c[(gr + 3u) * n + gc] = r30.x; }
+				if (gc + 1u < n) { c[(gr + 3u) * n + gc + 1u] = r30.y; }
+				if (gc + 2u < n) { c[(gr + 3u) * n + gc + 2u] = r30.z; }
+				if (gc + 3u < n) { c[(gr + 3u) * n + gc + 3u] = r30.w; }
+				if (gc + 4u < n) { c[(gr + 3u) * n + gc + 4u] = r31.x; }
+				if (gc + 5u < n) { c[(gr + 3u) * n + gc + 5u] = r31.y; }
+				if (gc + 6u < n) { c[(gr + 3u) * n + gc + 6u] = r31.z; }
+				if (gc + 7u < n) { c[(gr + 3u) * n + gc + 7u] = r31.w; }
+			}
+		}`,matmul_t_q4_shared2:`
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<f32>;
+		@group(0) @binding(2) var<storage, read> nib: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> mn: array<u32>;
+		@group(0) @binding(5) var<storage, read_write> c: array<f32>;
+		var<workgroup> Asv: array<vec4<f32>, 256>;
+		var<workgroup> Wsv: array<vec4<f32>, 512>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let mm = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(mm) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(mm) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn q4x4(word: u32, sh: u32, s: f32, mnv: f32) -> vec4<f32> {
+			return vec4<f32>(
+				f32((word >> sh) & 0xFu),
+				f32((word >> (sh + 4u)) & 0xFu),
+				f32((word >> (sh + 8u)) & 0xFu),
+				f32((word >> (sh + 12u)) & 0xFu)) * s + vec4<f32>(mnv);
+		}
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+			let m = d.m; let k = d.k; let n = d.n;
+			let row0 = wid.y * 64u;
+			let col0 = wid.x * 128u;
+			let nG = k / 32u;
+			let wCG = (tid >> 2u) & 31u; let wKq = tid & 3u;
+			let tA = tid - 128u;
+			let tr = (tid >> 4u) * 4u; let tc = (tid & 15u) * 8u;
+			var r00 = vec4<f32>(0.0); var r01 = vec4<f32>(0.0);
+			var r10 = vec4<f32>(0.0); var r11 = vec4<f32>(0.0);
+			var r20 = vec4<f32>(0.0); var r21 = vec4<f32>(0.0);
+			var r30 = vec4<f32>(0.0); var r31 = vec4<f32>(0.0);
+			let nTiles = (k + 15u) / 16u;
+			for (var t = 0u; t < nTiles; t = t + 1u) {
+				let kk = t * 16u;
+				if (tid < 128u) {
+					let kp = kk + wKq * 4u;
+					let cBase = col0 + wCG * 4u;
+					var v0 = vec4<f32>(0.0); var v1 = vec4<f32>(0.0); var v2 = vec4<f32>(0.0); var v3 = vec4<f32>(0.0);
+					if (kp < k) {
+						let gOff = kp / 32u;
+						if (cBase < n) { let idx = cBase * k + kp; let si = cBase * nG + gOff; let sw = sc[si >> 1u]; let mw = mn[si >> 1u]; v0 = q4x4(nib[idx >> 3u], (idx & 7u) * 4u, f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u)), f16d(select(mw & 0xFFFFu, mw >> 16u, (si & 1u) == 1u))); }
+						if (cBase + 1u < n) { let idx = (cBase + 1u) * k + kp; let si = (cBase + 1u) * nG + gOff; let sw = sc[si >> 1u]; let mw = mn[si >> 1u]; v1 = q4x4(nib[idx >> 3u], (idx & 7u) * 4u, f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u)), f16d(select(mw & 0xFFFFu, mw >> 16u, (si & 1u) == 1u))); }
+						if (cBase + 2u < n) { let idx = (cBase + 2u) * k + kp; let si = (cBase + 2u) * nG + gOff; let sw = sc[si >> 1u]; let mw = mn[si >> 1u]; v2 = q4x4(nib[idx >> 3u], (idx & 7u) * 4u, f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u)), f16d(select(mw & 0xFFFFu, mw >> 16u, (si & 1u) == 1u))); }
+						if (cBase + 3u < n) { let idx = (cBase + 3u) * k + kp; let si = (cBase + 3u) * nG + gOff; let sw = sc[si >> 1u]; let mw = mn[si >> 1u]; v3 = q4x4(nib[idx >> 3u], (idx & 7u) * 4u, f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u)), f16d(select(mw & 0xFFFFu, mw >> 16u, (si & 1u) == 1u))); }
+					}
+					let wb = (wKq * 4u) * 32u + wCG;
+					Wsv[wb] = vec4<f32>(v0.x, v1.x, v2.x, v3.x);
+					Wsv[wb + 32u] = vec4<f32>(v0.y, v1.y, v2.y, v3.y);
+					Wsv[wb + 64u] = vec4<f32>(v0.z, v1.z, v2.z, v3.z);
+					Wsv[wb + 96u] = vec4<f32>(v0.w, v1.w, v2.w, v3.w);
+				} else {
+					for (var p = 0u; p < 2u; p = p + 1u) {
+						let slot = tA * 2u + p;
+						let aK = slot >> 4u; let aRG = slot & 15u;
+						let kp = kk + aK;
+						let ar = row0 + aRG * 4u;
+						var av = vec4<f32>(0.0);
+						if (kp < k) {
+							if (ar < m) { av.x = a[ar * k + kp]; }
+							if (ar + 1u < m) { av.y = a[(ar + 1u) * k + kp]; }
+							if (ar + 2u < m) { av.z = a[(ar + 2u) * k + kp]; }
+							if (ar + 3u < m) { av.w = a[(ar + 3u) * k + kp]; }
+						}
+						Asv[aK * 16u + aRG] = av;
+					}
+				}
+				workgroupBarrier();
+				for (var i = 0u; i < 16u; i = i + 1u) {
+					let avc = Asv[i * 16u + (tr >> 2u)];
+					let wb2 = i * 32u + (tc >> 2u);
+					let wv0 = Wsv[wb2]; let wv1 = Wsv[wb2 + 1u];
+					r00 = fma(vec4<f32>(avc.x), wv0, r00); r01 = fma(vec4<f32>(avc.x), wv1, r01);
+					r10 = fma(vec4<f32>(avc.y), wv0, r10); r11 = fma(vec4<f32>(avc.y), wv1, r11);
+					r20 = fma(vec4<f32>(avc.z), wv0, r20); r21 = fma(vec4<f32>(avc.z), wv1, r21);
+					r30 = fma(vec4<f32>(avc.w), wv0, r30); r31 = fma(vec4<f32>(avc.w), wv1, r31);
+				}
+				workgroupBarrier();
+			}
+			let gr = row0 + tr;
+			let gc = col0 + tc;
+			if (gr < m) {
+				if (gc < n) { c[gr * n + gc] = r00.x; }
+				if (gc + 1u < n) { c[gr * n + gc + 1u] = r00.y; }
+				if (gc + 2u < n) { c[gr * n + gc + 2u] = r00.z; }
+				if (gc + 3u < n) { c[gr * n + gc + 3u] = r00.w; }
+				if (gc + 4u < n) { c[gr * n + gc + 4u] = r01.x; }
+				if (gc + 5u < n) { c[gr * n + gc + 5u] = r01.y; }
+				if (gc + 6u < n) { c[gr * n + gc + 6u] = r01.z; }
+				if (gc + 7u < n) { c[gr * n + gc + 7u] = r01.w; }
+			}
+			if (gr + 1u < m) {
+				if (gc < n) { c[(gr + 1u) * n + gc] = r10.x; }
+				if (gc + 1u < n) { c[(gr + 1u) * n + gc + 1u] = r10.y; }
+				if (gc + 2u < n) { c[(gr + 1u) * n + gc + 2u] = r10.z; }
+				if (gc + 3u < n) { c[(gr + 1u) * n + gc + 3u] = r10.w; }
+				if (gc + 4u < n) { c[(gr + 1u) * n + gc + 4u] = r11.x; }
+				if (gc + 5u < n) { c[(gr + 1u) * n + gc + 5u] = r11.y; }
+				if (gc + 6u < n) { c[(gr + 1u) * n + gc + 6u] = r11.z; }
+				if (gc + 7u < n) { c[(gr + 1u) * n + gc + 7u] = r11.w; }
+			}
+			if (gr + 2u < m) {
+				if (gc < n) { c[(gr + 2u) * n + gc] = r20.x; }
+				if (gc + 1u < n) { c[(gr + 2u) * n + gc + 1u] = r20.y; }
+				if (gc + 2u < n) { c[(gr + 2u) * n + gc + 2u] = r20.z; }
+				if (gc + 3u < n) { c[(gr + 2u) * n + gc + 3u] = r20.w; }
+				if (gc + 4u < n) { c[(gr + 2u) * n + gc + 4u] = r21.x; }
+				if (gc + 5u < n) { c[(gr + 2u) * n + gc + 5u] = r21.y; }
+				if (gc + 6u < n) { c[(gr + 2u) * n + gc + 6u] = r21.z; }
+				if (gc + 7u < n) { c[(gr + 2u) * n + gc + 7u] = r21.w; }
+			}
+			if (gr + 3u < m) {
+				if (gc < n) { c[(gr + 3u) * n + gc] = r30.x; }
+				if (gc + 1u < n) { c[(gr + 3u) * n + gc + 1u] = r30.y; }
+				if (gc + 2u < n) { c[(gr + 3u) * n + gc + 2u] = r30.z; }
+				if (gc + 3u < n) { c[(gr + 3u) * n + gc + 3u] = r30.w; }
+				if (gc + 4u < n) { c[(gr + 3u) * n + gc + 4u] = r31.x; }
+				if (gc + 5u < n) { c[(gr + 3u) * n + gc + 5u] = r31.y; }
+				if (gc + 6u < n) { c[(gr + 3u) * n + gc + 6u] = r31.z; }
+				if (gc + 7u < n) { c[(gr + 3u) * n + gc + 7u] = r31.w; }
+			}
+		}`,matmul_t_f16w_shared:`
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<f32>;
+		@group(0) @binding(2) var<storage, read> w: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+		var<workgroup> As: array<f32, 512>;   // [16 k][32 lignes]
+		var<workgroup> Ws: array<f32, 1024>;  // [16 k][64 colonnes]
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+			let m = d.m; let k = d.k; let n = d.n;
+			let row0 = wid.y * 32u;
+			let col0 = wid.x * 64u;
+			// Chargement de A : 512 \xE9l\xE9ments / 256 threads = 2 chacun. Un thread prend 2 k CONTIGUS
+			// d'une ligne, et 8 threads cons\xE9cutifs couvrent les 16 k de la ligne \u2192 lecture globale
+			// contigu\xEB (64 octets par groupe de 8).
+			let aRow = tid >> 3u;         // 0..31 (ligne locale)
+			let aK = (tid & 7u) * 2u;     // 0,2,\u2026,14
+			let aGRow = row0 + aRow;
+			// Chargement de W : 1024 \xE9l\xE9ments / 256 threads = 4 chacun, soit 4 k contigus (= 2 mots u32)
+			// d'une colonne ; 4 threads cons\xE9cutifs couvrent les 16 k (32 octets contigus).
+			let wCol = tid >> 2u;         // 0..63 (colonne locale)
+			let wK = (tid & 3u) * 4u;     // 0,4,8,12
+			let wGCol = col0 + wCol;
+			// Le thread calcule 2 lignes \xD7 4 colonnes de la tuile.
+			let tr = (tid >> 4u) * 2u;    // 0,2,\u2026,30
+			let tc = (tid & 15u) * 4u;    // 0,4,\u2026,60
+			var acc0 = 0.0; var acc1 = 0.0; var acc2 = 0.0; var acc3 = 0.0;
+			var acc4 = 0.0; var acc5 = 0.0; var acc6 = 0.0; var acc7 = 0.0;
+			let nTiles = (k + 15u) / 16u;
+			for (var t = 0u; t < nTiles; t = t + 1u) {
+				let kk = t * 16u;
+				let aOk = aGRow < m;
+				let a0ok = aOk && (kk + aK) < k;
+				let a1ok = aOk && (kk + aK + 1u) < k;
+				As[aK * 32u + aRow] = select(0.0, a[aGRow * k + kk + aK], a0ok);
+				As[(aK + 1u) * 32u + aRow] = select(0.0, a[aGRow * k + kk + aK + 1u], a1ok);
+				// 4 poids = 2 mots u32. k % 4 == 0 et wK multiple de 4 \u2192 le groupe de 4 est ENTIER
+				// dedans ou ENTIER dehors : un seul garde suffit.
+				var p0 = vec2<f32>(0.0); var p1 = vec2<f32>(0.0);
+				if (wGCol < n && (kk + wK) < k) {
+					let word = (wGCol * k + kk + wK) >> 1u;
+					p0 = unpack2x16float(w[word]);
+					p1 = unpack2x16float(w[word + 1u]);
+				}
+				Ws[wK * 64u + wCol] = p0.x;
+				Ws[(wK + 1u) * 64u + wCol] = p0.y;
+				Ws[(wK + 2u) * 64u + wCol] = p1.x;
+				Ws[(wK + 3u) * 64u + wCol] = p1.y;
+				workgroupBarrier();
+				for (var i = 0u; i < 16u; i = i + 1u) {
+					let ab = i * 32u + tr; let wb = i * 64u + tc;
+					let av0 = As[ab]; let av1 = As[ab + 1u];
+					let wv0 = Ws[wb]; let wv1 = Ws[wb + 1u]; let wv2 = Ws[wb + 2u]; let wv3 = Ws[wb + 3u];
+					acc0 = acc0 + av0 * wv0; acc1 = acc1 + av0 * wv1; acc2 = acc2 + av0 * wv2; acc3 = acc3 + av0 * wv3;
+					acc4 = acc4 + av1 * wv0; acc5 = acc5 + av1 * wv1; acc6 = acc6 + av1 * wv2; acc7 = acc7 + av1 * wv3;
+				}
+				workgroupBarrier();
+			}
+			let gr0 = row0 + tr; let gr1 = gr0 + 1u; let gc = col0 + tc;
+			if (gr0 < m) {
+				if (gc < n) { c[gr0 * n + gc] = acc0; }
+				if (gc + 1u < n) { c[gr0 * n + gc + 1u] = acc1; }
+				if (gc + 2u < n) { c[gr0 * n + gc + 2u] = acc2; }
+				if (gc + 3u < n) { c[gr0 * n + gc + 3u] = acc3; }
+			}
+			if (gr1 < m) {
+				if (gc < n) { c[gr1 * n + gc] = acc4; }
+				if (gc + 1u < n) { c[gr1 * n + gc + 1u] = acc5; }
+				if (gc + 2u < n) { c[gr1 * n + gc + 2u] = acc6; }
+				if (gc + 3u < n) { c[gr1 * n + gc + 3u] = acc7; }
+			}
+		}`,matmul_t_pq2_shared:`
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<f32>;
+		@group(0) @binding(2) var<storage, read> q: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+		var<workgroup> As: array<f32, 512>;   // [16 k][32 lignes]
+		var<workgroup> Ws: array<f32, 1024>;  // [16 k][64 colonnes]
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let mm = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(mm) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(mm) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+			let m = d.m; let k = d.k; let n = d.n;
+			let row0 = wid.y * 32u;
+			let col0 = wid.x * 64u;
+			let aRow = tid >> 3u; let aK = (tid & 7u) * 2u;
+			let aGRow = row0 + aRow;
+			let wCol = tid >> 2u; let wK = (tid & 3u) * 4u;
+			let wGCol = col0 + wCol;
+			let rowBase = wGCol * (k / 128u) * 34u;
+			let tr = (tid >> 4u) * 2u; let tc = (tid & 15u) * 4u;
+			var acc0 = 0.0; var acc1 = 0.0; var acc2 = 0.0; var acc3 = 0.0;
+			var acc4 = 0.0; var acc5 = 0.0; var acc6 = 0.0; var acc7 = 0.0;
+			let nTiles = k / 16u;
+			for (var t = 0u; t < nTiles; t = t + 1u) {
+				let kk = t * 16u;
+				let aOk = aGRow < m;
+				As[aK * 32u + aRow] = select(0.0, a[aGRow * k + kk + aK], aOk);
+				As[(aK + 1u) * 32u + aRow] = select(0.0, a[aGRow * k + kk + aK + 1u], aOk);
+				var v0 = 0.0; var v1 = 0.0; var v2 = 0.0; var v3 = 0.0;
+				if (wGCol < n) {
+					let e = kk + wK;
+					let base = rowBase + (e >> 7u) * 34u;
+					let dw = q[base >> 2u];
+					let s = f16d(select(dw & 0xFFFFu, dw >> 16u, (base & 2u) != 0u));
+					let p = base + 2u + ((e & 127u) >> 2u);
+					let x = (q[p >> 2u] >> ((p & 3u) * 8u)) & 0xFFu;
+					v0 = (f32(x & 3u) - 1.0) * s;
+					v1 = (f32((x >> 2u) & 3u) - 1.0) * s;
+					v2 = (f32((x >> 4u) & 3u) - 1.0) * s;
+					v3 = (f32((x >> 6u) & 3u) - 1.0) * s;
+				}
+				Ws[wK * 64u + wCol] = v0;
+				Ws[(wK + 1u) * 64u + wCol] = v1;
+				Ws[(wK + 2u) * 64u + wCol] = v2;
+				Ws[(wK + 3u) * 64u + wCol] = v3;
+				workgroupBarrier();
+				for (var i = 0u; i < 16u; i = i + 1u) {
+					let ab = i * 32u + tr; let wb = i * 64u + tc;
+					let av0 = As[ab]; let av1 = As[ab + 1u];
+					let wv0 = Ws[wb]; let wv1 = Ws[wb + 1u]; let wv2 = Ws[wb + 2u]; let wv3 = Ws[wb + 3u];
+					acc0 = acc0 + av0 * wv0; acc1 = acc1 + av0 * wv1; acc2 = acc2 + av0 * wv2; acc3 = acc3 + av0 * wv3;
+					acc4 = acc4 + av1 * wv0; acc5 = acc5 + av1 * wv1; acc6 = acc6 + av1 * wv2; acc7 = acc7 + av1 * wv3;
+				}
+				workgroupBarrier();
+			}
+			let gr0 = row0 + tr; let gr1 = gr0 + 1u; let gc = col0 + tc;
+			if (gr0 < m) {
+				if (gc < n) { c[gr0 * n + gc] = acc0; }
+				if (gc + 1u < n) { c[gr0 * n + gc + 1u] = acc1; }
+				if (gc + 2u < n) { c[gr0 * n + gc + 2u] = acc2; }
+				if (gc + 3u < n) { c[gr0 * n + gc + 3u] = acc3; }
+			}
+			if (gr1 < m) {
+				if (gc < n) { c[gr1 * n + gc] = acc4; }
+				if (gc + 1u < n) { c[gr1 * n + gc + 1u] = acc5; }
+				if (gc + 2u < n) { c[gr1 * n + gc + 2u] = acc6; }
+				if (gc + 3u < n) { c[gr1 * n + gc + 3u] = acc7; }
+			}
+		}`,matmul_t_pq2_shared2:`
+		struct Dims { m: u32, k: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<f32>;
+		@group(0) @binding(2) var<storage, read> q: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+		var<workgroup> Asv: array<vec4<f32>, 256>;  // [16 k][16 groupes de 4 lignes]
+		var<workgroup> Wsv: array<vec4<f32>, 512>;  // [16 k][32 groupes de 4 colonnes]
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let mm = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(mm) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(mm) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		// 4 poids contigus (kp multiple de 4) de la ligne col : UN octet de codes + le d du bloc.
+		fn pq2x4(col: u32, kp: u32) -> vec4<f32> {
+			let base = col * (d.k / 128u) * 34u + (kp >> 7u) * 34u;
+			let dw = q[base >> 2u];
+			let s = f16d(select(dw & 0xFFFFu, dw >> 16u, (base & 2u) != 0u));
+			let p = base + 2u + ((kp & 127u) >> 2u);
+			let x = (q[p >> 2u] >> ((p & 3u) * 8u)) & 0xFFu;
+			return (vec4<f32>(f32(x & 3u), f32((x >> 2u) & 3u), f32((x >> 4u) & 3u), f32((x >> 6u) & 3u)) - vec4<f32>(1.0)) * s;
+		}
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+			let m = d.m; let k = d.k; let n = d.n;
+			let row0 = wid.y * 64u;
+			let col0 = wid.x * 128u;
+			// Threads 0-127 : W par micro-tuile 4 colonnes \xD7 4 k. Threads 128-255 : A, 2 vec4 chacun.
+			let wCG = (tid >> 2u) & 31u; let wKq = tid & 3u;
+			let tA = tid - 128u;
+			let tr = (tid >> 4u) * 4u; let tc = (tid & 15u) * 8u; // calcul : bloc 4 lignes \xD7 8 colonnes
+			var r00 = vec4<f32>(0.0); var r01 = vec4<f32>(0.0);
+			var r10 = vec4<f32>(0.0); var r11 = vec4<f32>(0.0);
+			var r20 = vec4<f32>(0.0); var r21 = vec4<f32>(0.0);
+			var r30 = vec4<f32>(0.0); var r31 = vec4<f32>(0.0);
+			let nTiles = (k + 15u) / 16u;
+			for (var t = 0u; t < nTiles; t = t + 1u) {
+				let kk = t * 16u;
+				if (tid < 128u) {
+					let kp = kk + wKq * 4u;
+					let cBase = col0 + wCG * 4u;
+					var v0 = vec4<f32>(0.0); var v1 = vec4<f32>(0.0); var v2 = vec4<f32>(0.0); var v3 = vec4<f32>(0.0);
+					if (kp < k) {
+						if (cBase < n) { v0 = pq2x4(cBase, kp); }
+						if (cBase + 1u < n) { v1 = pq2x4(cBase + 1u, kp); }
+						if (cBase + 2u < n) { v2 = pq2x4(cBase + 2u, kp); }
+						if (cBase + 3u < n) { v3 = pq2x4(cBase + 3u, kp); }
+					}
+					// Transposition 4\xD74 en registres : composantes STATIQUES uniquement (cf. le\xE7on Metal).
+					let wb = (wKq * 4u) * 32u + wCG;
+					Wsv[wb] = vec4<f32>(v0.x, v1.x, v2.x, v3.x);
+					Wsv[wb + 32u] = vec4<f32>(v0.y, v1.y, v2.y, v3.y);
+					Wsv[wb + 64u] = vec4<f32>(v0.z, v1.z, v2.z, v3.z);
+					Wsv[wb + 96u] = vec4<f32>(v0.w, v1.w, v2.w, v3.w);
+				} else {
+					for (var p = 0u; p < 2u; p = p + 1u) {
+						let slot = tA * 2u + p;
+						let aK = slot >> 4u; let aRG = slot & 15u;
+						let kp = kk + aK;
+						let ar = row0 + aRG * 4u;
+						var av = vec4<f32>(0.0);
+						if (kp < k) {
+							if (ar < m) { av.x = a[ar * k + kp]; }
+							if (ar + 1u < m) { av.y = a[(ar + 1u) * k + kp]; }
+							if (ar + 2u < m) { av.z = a[(ar + 2u) * k + kp]; }
+							if (ar + 3u < m) { av.w = a[(ar + 3u) * k + kp]; }
+						}
+						Asv[aK * 16u + aRG] = av;
+					}
+				}
+				workgroupBarrier();
+				for (var i = 0u; i < 16u; i = i + 1u) {
+					let avc = Asv[i * 16u + (tr >> 2u)];
+					let wb2 = i * 32u + (tc >> 2u);
+					let wv0 = Wsv[wb2]; let wv1 = Wsv[wb2 + 1u];
+					r00 = fma(vec4<f32>(avc.x), wv0, r00); r01 = fma(vec4<f32>(avc.x), wv1, r01);
+					r10 = fma(vec4<f32>(avc.y), wv0, r10); r11 = fma(vec4<f32>(avc.y), wv1, r11);
+					r20 = fma(vec4<f32>(avc.z), wv0, r20); r21 = fma(vec4<f32>(avc.z), wv1, r21);
+					r30 = fma(vec4<f32>(avc.w), wv0, r30); r31 = fma(vec4<f32>(avc.w), wv1, r31);
+				}
+				workgroupBarrier();
+			}
+			let gr = row0 + tr;
+			let gc = col0 + tc;
+			if (gr < m) {
+				if (gc < n) { c[gr * n + gc] = r00.x; }
+				if (gc + 1u < n) { c[gr * n + gc + 1u] = r00.y; }
+				if (gc + 2u < n) { c[gr * n + gc + 2u] = r00.z; }
+				if (gc + 3u < n) { c[gr * n + gc + 3u] = r00.w; }
+				if (gc + 4u < n) { c[gr * n + gc + 4u] = r01.x; }
+				if (gc + 5u < n) { c[gr * n + gc + 5u] = r01.y; }
+				if (gc + 6u < n) { c[gr * n + gc + 6u] = r01.z; }
+				if (gc + 7u < n) { c[gr * n + gc + 7u] = r01.w; }
+			}
+			if (gr + 1u < m) {
+				if (gc < n) { c[(gr + 1u) * n + gc] = r10.x; }
+				if (gc + 1u < n) { c[(gr + 1u) * n + gc + 1u] = r10.y; }
+				if (gc + 2u < n) { c[(gr + 1u) * n + gc + 2u] = r10.z; }
+				if (gc + 3u < n) { c[(gr + 1u) * n + gc + 3u] = r10.w; }
+				if (gc + 4u < n) { c[(gr + 1u) * n + gc + 4u] = r11.x; }
+				if (gc + 5u < n) { c[(gr + 1u) * n + gc + 5u] = r11.y; }
+				if (gc + 6u < n) { c[(gr + 1u) * n + gc + 6u] = r11.z; }
+				if (gc + 7u < n) { c[(gr + 1u) * n + gc + 7u] = r11.w; }
+			}
+			if (gr + 2u < m) {
+				if (gc < n) { c[(gr + 2u) * n + gc] = r20.x; }
+				if (gc + 1u < n) { c[(gr + 2u) * n + gc + 1u] = r20.y; }
+				if (gc + 2u < n) { c[(gr + 2u) * n + gc + 2u] = r20.z; }
+				if (gc + 3u < n) { c[(gr + 2u) * n + gc + 3u] = r20.w; }
+				if (gc + 4u < n) { c[(gr + 2u) * n + gc + 4u] = r21.x; }
+				if (gc + 5u < n) { c[(gr + 2u) * n + gc + 5u] = r21.y; }
+				if (gc + 6u < n) { c[(gr + 2u) * n + gc + 6u] = r21.z; }
+				if (gc + 7u < n) { c[(gr + 2u) * n + gc + 7u] = r21.w; }
+			}
+			if (gr + 3u < m) {
+				if (gc < n) { c[(gr + 3u) * n + gc] = r30.x; }
+				if (gc + 1u < n) { c[(gr + 3u) * n + gc + 1u] = r30.y; }
+				if (gc + 2u < n) { c[(gr + 3u) * n + gc + 2u] = r30.z; }
+				if (gc + 3u < n) { c[(gr + 3u) * n + gc + 3u] = r30.w; }
+				if (gc + 4u < n) { c[(gr + 3u) * n + gc + 4u] = r31.x; }
+				if (gc + 5u < n) { c[(gr + 3u) * n + gc + 5u] = r31.y; }
+				if (gc + 6u < n) { c[(gr + 3u) * n + gc + 6u] = r31.z; }
+				if (gc + 7u < n) { c[(gr + 3u) * n + gc + 7u] = r31.w; }
+			}
+		}`}});function yo(r,n,t){let e=[...Array(n).keys()],a=[...Array(t).keys()],s=n*t,i=s+1,u=r==="q4k",o=u?`@group(0) @binding(2) var<storage, read> q: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+		fn byteAt(base: u32, k: u32) -> u32 { return (q[base + (k >> 2u)] >> ((k & 3u) * 8u)) & 0xFFu; }`:`@group(0) @binding(2) var<storage, read> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read_write> y: array<f32>;`,c=a.map(f=>u?`
+				let b${f} = (cc${f} * nSb + sb) * 36u;
+				var sc${f}: u32; var mn${f}: u32;
+				if (j8 < 4u) { sc${f} = byteAt(b${f}, 4u + j8) & 63u; mn${f} = byteAt(b${f}, 8u + j8) & 63u; }
+				else { sc${f} = (byteAt(b${f}, 8u + j8) & 0xFu) | ((byteAt(b${f}, j8) >> 6u) << 4u); mn${f} = (byteAt(b${f}, 8u + j8) >> 4u) | ((byteAt(b${f}, 4u + j8) >> 6u) << 4u); }
+				let dm${f} = unpack2x16float(q[b${f}]);
+				let dd${f} = dm${f}.x * f32(sc${f}); let mm${f} = vec4<f32>(dm${f}.y * f32(mn${f}));
+				let w${f} = b${f} + 4u + (j8 >> 1u) * 8u;`:`
+				let si${f} = cc${f} * nSub + g;
+				let s${f} = unpack2x16float(sc[si${f} >> 1u])[si${f} & 1u];
+				let w${f} = cc${f} * kv + g * 8u;`).join(""),l=a.map(f=>`
+					{
+						${u?`let word = q[w${f} + w] >> sh;
+						let v = vec4<f32>(f32(word & 0xFu), f32((word >> 8u) & 0xFu), f32((word >> 16u) & 0xFu), f32((word >> 24u) & 0xFu)) * dd${f} - mm${f};`:`let word = codes[w${f} + w];
+						let v = vec4<f32>(f32(i32(word << 24u) >> 24u), f32(i32(word << 16u) >> 24u), f32(i32(word << 8u) >> 24u), f32(i32(word) >> 24u)) * s${f};`}
+						${e.map(d=>`a${d}_${f} = a${d}_${f} + dot(x${d}, v);`).join(" ")}
+					}`).join("");return`
+		struct Dims { m: u32, k: u32, n: u32, stride: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		${o}
+		var<workgroup> part: array<f32, ${64*i}>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let tid = lid.x;
+			let col0 = (wid.y * d.stride + wid.x) * ${t}u;
+			let kv = d.k / 4u; let nSub = d.k / 32u;${u?" let nSb = d.k / 256u;":""}
+			${a.map(f=>`let cc${f} = min(col0 + ${f}u, d.n - 1u);`).join(" ")}
+			${e.map(f=>a.map(d=>`var a${f}_${d} = 0.0;`).join(" ")).join(`
+			`)}
+			for (var g = tid; g < nSub; g = g + 64u) {${u?`
+				let j8 = g & 7u; let sb = g >> 3u; let sh = (j8 & 1u) * 4u;`:""}${c}
+				let aBase = g * 8u;
+				for (var w = 0u; w < 8u; w = w + 1u) {
+					let o = aBase + w;
+					${e.map(f=>`let x${f} = a[${f}u * kv + o];`).join(" ")}${l}
+				}
+			}
+			${e.map(f=>a.map(d=>`part[tid * ${i}u + ${f*t+d}u] = a${f}_${d};`).join(" ")).join(`
+			`)}
+			workgroupBarrier();
+			if (tid < ${s}u) {
+				var acc = 0.0;
+				for (var i = 0u; i < 64u; i = i + 1u) { acc = acc + part[i * ${i}u + tid]; }
+				let col = col0 + tid % ${t}u;
+				if (col < d.n) { y[(tid / ${t}u) * d.n + col] = acc; }
+			}
+		}`}function Xn(r){let n=/^matmul_t_(q8|q4k)_rt(\d+)x(\d+)$/.exec(r);if(!n)return null;let t=Number(n[2]),e=Number(n[3]);return t<1||t>Vt||e<1||t*e>32?null:yo(n[1],t,e)}var Yn,Vt,Yt,jr,Xt=V(()=>{"use strict";Yn={matmul_t_q4_vec:`
+		struct Dims { m: u32, k: u32, n: u32, stride: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> nib: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> mn: array<u32>;
+		@group(0) @binding(5) var<storage, read_write> c: array<f32>;
+		var<workgroup> part: array<f32, 64>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let col = wid.y * d.stride + wid.x;
+			let tid = lid.x;
+			let k = d.k;
+			let nGroups = k / 32u;
+			var acc = 0.0;
+			if (col < d.n) {
+				let wordCol = col * (k / 8u);   // 8 nibbles par mot
+				let gBase = col * nGroups;
+				// Chaque thread prend un groupe de 32 \xE9l\xE9ments sur 64 (foul\xE9e = taille du workgroup).
+				for (var g = tid; g < nGroups; g = g + 64u) {
+					let si = gBase + g;
+					let sw = sc[si >> 1u]; let s = f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u));
+					let mw = mn[si >> 1u]; let mnv = f16d(select(mw & 0xFFFFu, mw >> 16u, (si & 1u) == 1u));
+					let w0 = wordCol + g * 4u;   // 4 mots = 32 nibbles
+					let aBase = g * 8u;          // 8 vec4 = 32 activations
+					var sum = 0.0;
+					for (var j = 0u; j < 4u; j = j + 1u) {
+						let word = nib[w0 + j];
+						let av0 = a[aBase + j * 2u];
+						let av1 = a[aBase + j * 2u + 1u];
+						let q0 = vec4<f32>(f32(word & 0xFu), f32((word >> 4u) & 0xFu), f32((word >> 8u) & 0xFu), f32((word >> 12u) & 0xFu));
+						let q1 = vec4<f32>(f32((word >> 16u) & 0xFu), f32((word >> 20u) & 0xFu), f32((word >> 24u) & 0xFu), f32((word >> 28u) & 0xFu));
+						sum = sum + dot(av0, q0 * s + vec4<f32>(mnv)) + dot(av1, q1 * s + vec4<f32>(mnv));
+					}
+					acc = acc + sum;
+				}
+			}
+			part[tid] = acc;
+			workgroupBarrier();
+			// R\xE9duction en arbre (flux uniforme : la barriere est hors de toute condition sur col).
+			for (var stride = 32u; stride > 0u; stride = stride >> 1u) {
+				if (tid < stride) { part[tid] = part[tid] + part[tid + stride]; }
+				workgroupBarrier();
+			}
+			if (tid == 0u && col < d.n) { c[col] = part[0]; }
+		}`,matmul_t_q8_vec:`
+		struct Dims { m: u32, k: u32, n: u32, stride: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read_write> c: array<f32>;
+		var<workgroup> part: array<f32, 64>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let col = wid.y * d.stride + wid.x;
+			let tid = lid.x;
+			let k = d.k;
+			let nGroups = k / 32u;
+			var acc = 0.0;
+			if (col < d.n) {
+				let wordCol = col * (k / 4u);   // 4 codes int8 par mot
+				let gBase = col * nGroups;
+				for (var g = tid; g < nGroups; g = g + 64u) {
+					let si = gBase + g;
+					let sw = sc[si >> 1u]; let s = f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u));
+					let w0 = wordCol + g * 8u;   // 8 mots = 32 codes
+					let aBase = g * 8u;
+					var sum = 0.0;
+					for (var j = 0u; j < 8u; j = j + 1u) {
+						let word = codes[w0 + j];
+						let q = vec4<f32>(
+							f32(i32(word << 24u) >> 24u), f32(i32(word << 16u) >> 24u),
+							f32(i32(word << 8u) >> 24u), f32(i32(word) >> 24u));
+						sum = sum + dot(a[aBase + j], q * s);
+					}
+					acc = acc + sum;
+				}
+			}
+			part[tid] = acc;
+			workgroupBarrier();
+			for (var stride = 32u; stride > 0u; stride = stride >> 1u) {
+				if (tid < stride) { part[tid] = part[tid] + part[tid + stride]; }
+				workgroupBarrier();
+			}
+			if (tid == 0u && col < d.n) { c[col] = part[0]; }
+		}`,matmul_t_q8_vec2:`
+		struct Dims { m: u32, k: u32, n: u32, stride: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read_write> c: array<f32>;
+		var<workgroup> p0: array<f32, 64>;
+		var<workgroup> p1: array<f32, 64>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let col = wid.y * d.stride + wid.x;
+			let tid = lid.x;
+			let kv = d.k / 4u;
+			let nGroups = d.k / 32u;
+			var a0 = 0.0; var a1 = 0.0;
+			if (col < d.n) {
+				let wordCol = col * kv; let gBase = col * nGroups;
+				for (var g = tid; g < nGroups; g = g + 64u) {
+					let si = gBase + g;
+					let s = unpack2x16float(sc[si >> 1u])[si & 1u];
+					let w0 = wordCol + g * 8u; let aBase = g * 8u;
+					var s0 = 0.0; var s1 = 0.0;
+					for (var j = 0u; j < 8u; j = j + 1u) {
+						let word = codes[w0 + j];
+						let q = vec4<f32>(f32(i32(word << 24u) >> 24u), f32(i32(word << 16u) >> 24u), f32(i32(word << 8u) >> 24u), f32(i32(word) >> 24u));
+						s0 = s0 + dot(a[aBase + j], q);
+						s1 = s1 + dot(a[kv + aBase + j], q);
+					}
+					a0 = a0 + s0 * s; a1 = a1 + s1 * s;
+				}
+			}
+			p0[tid] = a0; p1[tid] = a1;
+			workgroupBarrier();
+			for (var st = 32u; st > 0u; st = st >> 1u) {
+				if (tid < st) { p0[tid] = p0[tid] + p0[tid + st]; p1[tid] = p1[tid] + p1[tid + st]; }
+				workgroupBarrier();
+			}
+			if (tid == 0u && col < d.n) { c[col] = p0[0]; c[d.n + col] = p1[0]; }
+		}`,matmul_t_q4k_vec2:`
+		struct Dims { m: u32, k: u32, n: u32, stride: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> q: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+		var<workgroup> p0: array<f32, 64>;
+		var<workgroup> p1: array<f32, 64>;
+		fn byteAt(base: u32, k: u32) -> u32 { return (q[base + (k >> 2u)] >> ((k & 3u) * 8u)) & 0xFFu; }
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let col = wid.y * d.stride + wid.x;
+			let tid = lid.x;
+			let kv = d.k / 4u;
+			let nSub = d.k / 32u;
+			var a0 = 0.0; var a1 = 0.0;
+			if (col < d.n) {
+				let rowBase = col * (d.k / 256u) * 36u;
+				for (var g = tid; g < nSub; g = g + 64u) {
+					let base = rowBase + (g >> 3u) * 36u;
+					let j = g & 7u;
+					var sc6: u32; var mn6: u32;
+					if (j < 4u) {
+						sc6 = byteAt(base, 4u + j) & 63u;
+						mn6 = byteAt(base, 8u + j) & 63u;
+					} else {
+						sc6 = (byteAt(base, 8u + j) & 0xFu) | ((byteAt(base, j) >> 6u) << 4u);
+						mn6 = (byteAt(base, 8u + j) >> 4u) | ((byteAt(base, 4u + j) >> 6u) << 4u);
+					}
+					let dm = unpack2x16float(q[base]);
+					let w0 = base + 4u + (j >> 1u) * 8u;
+					let sh = (j & 1u) * 4u;
+					let aBase = g * 8u;
+					var s0 = 0.0; var t0 = 0.0; var s1 = 0.0; var t1 = 0.0;
+					for (var w = 0u; w < 8u; w = w + 1u) {
+						let word = q[w0 + w] >> sh;
+						let v = vec4<f32>(f32(word & 0xFu), f32((word >> 8u) & 0xFu), f32((word >> 16u) & 0xFu), f32((word >> 24u) & 0xFu));
+						let x0 = a[aBase + w]; let x1 = a[kv + aBase + w];
+						s0 = s0 + dot(x0, v); t0 = t0 + x0.x + x0.y + x0.z + x0.w;
+						s1 = s1 + dot(x1, v); t1 = t1 + x1.x + x1.y + x1.z + x1.w;
+					}
+					let dd = dm.x * f32(sc6); let mm = dm.y * f32(mn6);
+					a0 = a0 + dd * s0 - mm * t0; a1 = a1 + dd * s1 - mm * t1;
+				}
+			}
+			p0[tid] = a0; p1[tid] = a1;
+			workgroupBarrier();
+			for (var st = 32u; st > 0u; st = st >> 1u) {
+				if (tid < st) { p0[tid] = p0[tid] + p0[tid + st]; p1[tid] = p1[tid] + p1[tid + st]; }
+				workgroupBarrier();
+			}
+			if (tid == 0u && col < d.n) { c[col] = p0[0]; c[d.n + col] = p1[0]; }
+		}`,matmul_t_q8_vecm:`
+		struct Dims { m: u32, k: u32, n: u32, stride: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read_write> c: array<f32>;
+		var<workgroup> part: array<f32, 1024>;
+		@compute @workgroup_size(128)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let lane = lid.x & 31u;
+			let col = (wid.y * d.stride + wid.x) * 4u + (lid.x >> 5u);
+			let kv = d.k / 4u;
+			var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
+			var a4 = 0.0; var a5 = 0.0; var a6 = 0.0; var a7 = 0.0;
+			if (col < d.n) {
+				let nGroups = d.k / 32u;
+				let wordCol = col * kv; let gBase = col * nGroups;
+				for (var g = lane; g < nGroups; g = g + 32u) {
+					let si = gBase + g;
+					let s = unpack2x16float(sc[si >> 1u])[si & 1u];
+					let w0 = wordCol + g * 8u; let aBase = g * 8u;
+					for (var j = 0u; j < 8u; j = j + 1u) {
+						let word = codes[w0 + j];
+						let v = vec4<f32>(f32(i32(word << 24u) >> 24u), f32(i32(word << 16u) >> 24u), f32(i32(word << 8u) >> 24u), f32(i32(word) >> 24u)) * s;
+						let o = aBase + j;
+						a0 = a0 + dot(a[o], v);
+						if (d.m > 1u) { a1 = a1 + dot(a[kv + o], v); }
+						if (d.m > 2u) { a2 = a2 + dot(a[2u * kv + o], v); }
+						if (d.m > 3u) { a3 = a3 + dot(a[3u * kv + o], v); }
+						if (d.m > 4u) { a4 = a4 + dot(a[4u * kv + o], v); }
+						if (d.m > 5u) { a5 = a5 + dot(a[5u * kv + o], v); }
+						if (d.m > 6u) { a6 = a6 + dot(a[6u * kv + o], v); }
+						if (d.m > 7u) { a7 = a7 + dot(a[7u * kv + o], v); }
+					}
+				}
+			}
+			// R\xE9duction : les 32 voies de CHAQUE colonne, lignes < m seulement.
+			part[lid.x] = a0; part[128u + lid.x] = a1; part[256u + lid.x] = a2; part[384u + lid.x] = a3;
+			part[512u + lid.x] = a4; part[640u + lid.x] = a5; part[768u + lid.x] = a6; part[896u + lid.x] = a7;
+			workgroupBarrier();
+			for (var st = 16u; st > 0u; st = st >> 1u) {
+				if (lane < st) {
+					for (var r = 0u; r < d.m; r = r + 1u) { part[r * 128u + lid.x] = part[r * 128u + lid.x] + part[r * 128u + lid.x + st]; }
+				}
+				workgroupBarrier();
+			}
+			if (lane < d.m && col < d.n) { c[lane * d.n + col] = part[lane * 128u + (lid.x & ~31u)]; }
+		}`,matmul_t_q4_vecm:`
+		struct Dims { m: u32, k: u32, n: u32, stride: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> nib: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> mn: array<u32>;
+		@group(0) @binding(5) var<storage, read_write> c: array<f32>;
+		var<workgroup> part: array<f32, 1024>;
+		@compute @workgroup_size(128)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let lane = lid.x & 31u;
+			let col = (wid.y * d.stride + wid.x) * 4u + (lid.x >> 5u);
+			let kv = d.k / 4u;
+			var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
+			var a4 = 0.0; var a5 = 0.0; var a6 = 0.0; var a7 = 0.0;
+			if (col < d.n) {
+				let nGroups = d.k / 32u;
+				let wordCol = col * (d.k / 8u); let gBase = col * nGroups;
+				for (var g = lane; g < nGroups; g = g + 32u) {
+					let si = gBase + g;
+					let s = unpack2x16float(sc[si >> 1u])[si & 1u];
+					let mnv = unpack2x16float(mn[si >> 1u])[si & 1u];
+					let w0 = wordCol + g * 4u; let aBase = g * 8u;
+					for (var j = 0u; j < 8u; j = j + 1u) {
+						let word = nib[w0 + (j >> 1u)] >> ((j & 1u) * 16u);
+						let v = vec4<f32>(f32(word & 0xFu), f32((word >> 4u) & 0xFu), f32((word >> 8u) & 0xFu), f32((word >> 12u) & 0xFu)) * s + vec4<f32>(mnv);
+						let o = aBase + j;
+						a0 = a0 + dot(a[o], v);
+						if (d.m > 1u) { a1 = a1 + dot(a[kv + o], v); }
+						if (d.m > 2u) { a2 = a2 + dot(a[2u * kv + o], v); }
+						if (d.m > 3u) { a3 = a3 + dot(a[3u * kv + o], v); }
+						if (d.m > 4u) { a4 = a4 + dot(a[4u * kv + o], v); }
+						if (d.m > 5u) { a5 = a5 + dot(a[5u * kv + o], v); }
+						if (d.m > 6u) { a6 = a6 + dot(a[6u * kv + o], v); }
+						if (d.m > 7u) { a7 = a7 + dot(a[7u * kv + o], v); }
+					}
+				}
+			}
+			// R\xE9duction : les 32 voies de CHAQUE colonne, lignes < m seulement.
+			part[lid.x] = a0; part[128u + lid.x] = a1; part[256u + lid.x] = a2; part[384u + lid.x] = a3;
+			part[512u + lid.x] = a4; part[640u + lid.x] = a5; part[768u + lid.x] = a6; part[896u + lid.x] = a7;
+			workgroupBarrier();
+			for (var st = 16u; st > 0u; st = st >> 1u) {
+				if (lane < st) {
+					for (var r = 0u; r < d.m; r = r + 1u) { part[r * 128u + lid.x] = part[r * 128u + lid.x] + part[r * 128u + lid.x + st]; }
+				}
+				workgroupBarrier();
+			}
+			if (lane < d.m && col < d.n) { c[lane * d.n + col] = part[lane * 128u + (lid.x & ~31u)]; }
+		}`,matmul_t_q4k_vecm:`
+		struct Dims { m: u32, k: u32, n: u32, stride: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> q: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+		fn byteAt(base: u32, k: u32) -> u32 { return (q[base + (k >> 2u)] >> ((k & 3u) * 8u)) & 0xFFu; }
+		var<workgroup> part: array<f32, 1024>;
+		@compute @workgroup_size(128)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let lane = lid.x & 31u;
+			let col = (wid.y * d.stride + wid.x) * 4u + (lid.x >> 5u);
+			let kv = d.k / 4u;
+			var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
+			var a4 = 0.0; var a5 = 0.0; var a6 = 0.0; var a7 = 0.0;
+			if (col < d.n) {
+				let nSub = d.k / 32u;
+				let rowBase = col * (d.k / 256u) * 36u;
+				for (var g = lane; g < nSub; g = g + 32u) {
+					let base = rowBase + (g >> 3u) * 36u;
+					let j8 = g & 7u;
+					var sc6: u32; var mn6: u32;
+					if (j8 < 4u) {
+						sc6 = byteAt(base, 4u + j8) & 63u;
+						mn6 = byteAt(base, 8u + j8) & 63u;
+					} else {
+						sc6 = (byteAt(base, 8u + j8) & 0xFu) | ((byteAt(base, j8) >> 6u) << 4u);
+						mn6 = (byteAt(base, 8u + j8) >> 4u) | ((byteAt(base, 4u + j8) >> 6u) << 4u);
+					}
+					let dm = unpack2x16float(q[base]);
+					let dd = dm.x * f32(sc6);
+					let mm = dm.y * f32(mn6);
+					let w0 = base + 4u + (j8 >> 1u) * 8u;
+					let sh = (j8 & 1u) * 4u;
+					let aBase = g * 8u;
+					for (var w = 0u; w < 8u; w = w + 1u) {
+						let word = q[w0 + w] >> sh;
+						let v = vec4<f32>(f32(word & 0xFu), f32((word >> 8u) & 0xFu), f32((word >> 16u) & 0xFu), f32((word >> 24u) & 0xFu)) * dd - vec4<f32>(mm);
+						let o = aBase + w;
+						a0 = a0 + dot(a[o], v);
+						if (d.m > 1u) { a1 = a1 + dot(a[kv + o], v); }
+						if (d.m > 2u) { a2 = a2 + dot(a[2u * kv + o], v); }
+						if (d.m > 3u) { a3 = a3 + dot(a[3u * kv + o], v); }
+						if (d.m > 4u) { a4 = a4 + dot(a[4u * kv + o], v); }
+						if (d.m > 5u) { a5 = a5 + dot(a[5u * kv + o], v); }
+						if (d.m > 6u) { a6 = a6 + dot(a[6u * kv + o], v); }
+						if (d.m > 7u) { a7 = a7 + dot(a[7u * kv + o], v); }
+					}
+				}
+			}
+			// R\xE9duction : les 32 voies de CHAQUE colonne, lignes < m seulement.
+			part[lid.x] = a0; part[128u + lid.x] = a1; part[256u + lid.x] = a2; part[384u + lid.x] = a3;
+			part[512u + lid.x] = a4; part[640u + lid.x] = a5; part[768u + lid.x] = a6; part[896u + lid.x] = a7;
+			workgroupBarrier();
+			for (var st = 16u; st > 0u; st = st >> 1u) {
+				if (lane < st) {
+					for (var r = 0u; r < d.m; r = r + 1u) { part[r * 128u + lid.x] = part[r * 128u + lid.x] + part[r * 128u + lid.x + st]; }
+				}
+				workgroupBarrier();
+			}
+			if (lane < d.m && col < d.n) { c[lane * d.n + col] = part[lane * 128u + (lid.x & ~31u)]; }
+		}`,matmul_t_q4k_vec:`
+		struct Dims { m: u32, k: u32, n: u32, stride: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> q: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+		var<workgroup> part: array<f32, 64>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn byteAt(base: u32, k: u32) -> u32 { return (q[base + (k >> 2u)] >> ((k & 3u) * 8u)) & 0xFFu; }
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let col = wid.y * d.stride + wid.x;
+			let tid = lid.x;
+			let nSub = d.k / 32u;
+			var acc = 0.0;
+			if (col < d.n) {
+				let rowBase = col * (d.k / 256u) * 36u;
+				for (var g = tid; g < nSub; g = g + 64u) {
+					let base = rowBase + (g >> 3u) * 36u;
+					let j = g & 7u;
+					let dm = q[base];
+					var sc6: u32; var mn6: u32;
+					if (j < 4u) {
+						sc6 = byteAt(base, 4u + j) & 63u;
+						mn6 = byteAt(base, 8u + j) & 63u;
+					} else {
+						sc6 = (byteAt(base, 8u + j) & 0xFu) | ((byteAt(base, j) >> 6u) << 4u);
+						mn6 = (byteAt(base, 8u + j) >> 4u) | ((byteAt(base, 4u + j) >> 6u) << 4u);
+					}
+					let w0 = base + 4u + (j >> 1u) * 8u;
+					let sh = (j & 1u) * 4u;
+					let aBase = g * 8u;
+					var s = 0.0; var sa = 0.0;
+					for (var w = 0u; w < 8u; w = w + 1u) {
+						let word = q[w0 + w] >> sh;
+						let v = vec4<f32>(f32(word & 0xFu), f32((word >> 8u) & 0xFu), f32((word >> 16u) & 0xFu), f32((word >> 24u) & 0xFu));
+						let av = a[aBase + w];
+						s = s + dot(av, v);
+						sa = sa + av.x + av.y + av.z + av.w;
+					}
+					acc = acc + f16d(dm & 0xFFFFu) * f32(sc6) * s - f16d(dm >> 16u) * f32(mn6) * sa;
+				}
+			}
+			part[tid] = acc;
+			workgroupBarrier();
+			for (var stride = 32u; stride > 0u; stride = stride >> 1u) {
+				if (tid < stride) { part[tid] = part[tid] + part[tid + stride]; }
+				workgroupBarrier();
+			}
+			if (tid == 0u && col < d.n) { c[col] = part[0]; }
+		}`,matmul_t_pq2_vec:`
+		struct Dims { m: u32, k: u32, n: u32, stride: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> q: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+		var<workgroup> part: array<f32, 64>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn word2(b: u32) -> u32 {
+			let i = b >> 2u;
+			if ((b & 3u) == 0u) { return q[i]; }
+			return (q[i] >> 16u) | (q[i + 1u] << 16u);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let col = wid.y * d.stride + wid.x;
+			let tid = lid.x;
+			let nU = d.k / 16u;
+			var acc = 0.0;
+			if (col < d.n) {
+				let rowBase = col * (d.k / 128u) * 34u;
+				for (var u = tid; u < nU; u = u + 64u) {
+					let base = rowBase + (u >> 3u) * 34u;
+					let dw = q[base >> 2u];
+					let dh = select(dw & 0xFFFFu, dw >> 16u, (base & 2u) != 0u);
+					let w = word2(base + 2u + (u & 7u) * 4u);
+					let aBase = u * 4u;
+					var s = 0.0; var sa = 0.0;
+					for (var v = 0u; v < 4u; v = v + 1u) {
+						let x = w >> (v * 8u);
+						let qv = vec4<f32>(f32(x & 3u), f32((x >> 2u) & 3u), f32((x >> 4u) & 3u), f32((x >> 6u) & 3u));
+						let av = a[aBase + v];
+						s = s + dot(av, qv);
+						sa = sa + av.x + av.y + av.z + av.w;
+					}
+					acc = acc + f16d(dh) * (s - sa);
+				}
+			}
+			part[tid] = acc;
+			workgroupBarrier();
+			for (var stride = 32u; stride > 0u; stride = stride >> 1u) {
+				if (tid < stride) { part[tid] = part[tid] + part[tid + stride]; }
+				workgroupBarrier();
+			}
+			if (tid == 0u && col < d.n) { c[col] = part[0]; }
+		}`,matmul_t_q6k_vec:`
+		struct Dims { m: u32, k: u32, n: u32, stride: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<f32>;
+		@group(0) @binding(2) var<storage, read> q: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+		var<workgroup> part: array<f32, 64>;
+		fn gb(i: u32) -> u32 { return (q[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu; }
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn si8(b: u32) -> f32 { let s = i32(b); return f32(select(s, s - 256, s > 127)); }
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let col = wid.y * d.stride + wid.x;
+			let tid = lid.x;
+			let nBlk = d.k / 256u;
+			var acc = 0.0;
+			if (col < d.n) {
+				let rowBase = col * nBlk * 210u;
+				for (var u = tid; u < nBlk * 4u; u = u + 64u) {
+					let b = u >> 2u;
+					let half = (u >> 1u) & 1u;
+					let lh = u & 1u;
+					let base = rowBase + b * 210u;
+					let qlB = base + half * 64u;
+					let qhB = base + 128u + half * 32u;
+					let scB = base + 192u + half * 8u;
+					let aB = b * 256u + half * 128u;
+					var s1 = 0.0; var s2 = 0.0; var s3 = 0.0; var s4 = 0.0;
+					for (var i = 0u; i < 16u; i = i + 1u) {
+						let l = lh * 16u + i;
+						let qll = gb(qlB + l); let qll32 = gb(qlB + l + 32u); let qhl = gb(qhB + l);
+						s1 = s1 + a[aB + l] * f32(i32((qll & 0xFu) | ((qhl & 3u) << 4u)) - 32);
+						s2 = s2 + a[aB + l + 32u] * f32(i32((qll32 & 0xFu) | (((qhl >> 2u) & 3u) << 4u)) - 32);
+						s3 = s3 + a[aB + l + 64u] * f32(i32((qll >> 4u) | (((qhl >> 4u) & 3u) << 4u)) - 32);
+						s4 = s4 + a[aB + l + 96u] * f32(i32((qll32 >> 4u) | (((qhl >> 6u) & 3u) << 4u)) - 32);
+					}
+					let dd = f16d(gb(base + 208u) | (gb(base + 209u) << 8u));
+					acc = acc + dd * (si8(gb(scB + lh)) * s1 + si8(gb(scB + lh + 2u)) * s2 + si8(gb(scB + lh + 4u)) * s3 + si8(gb(scB + lh + 6u)) * s4);
+				}
+			}
+			part[tid] = acc;
+			workgroupBarrier();
+			for (var stride = 32u; stride > 0u; stride = stride >> 1u) {
+				if (tid < stride) { part[tid] = part[tid] + part[tid + stride]; }
+				workgroupBarrier();
+			}
+			if (tid == 0u && col < d.n) { c[col] = part[0]; }
+		}`},Vt=16,Yt=r=>r<=8?4:2,jr=(r,n,t=Yt(n))=>`matmul_t_${r}_rt${n}x${t}`});var Jn,Zn=V(()=>{"use strict";Jn={attention:`
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32, window: u32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> k: array<f32>;
+		@group(0) @binding(3) var<storage, read> v: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		// Score = dot\xB7scale, optionally tanh-softcapped (Gemma2): c\xB7tanh(s/c). softcap<=0 disables.
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let idx = gid.x;
+			if (idx >= p.nTokens * p.nHeads) { return; }
+			let t = idx / p.nHeads;
+			let h = idx % p.nHeads;
+			let hd = p.headDim;
+			let kvh = h / (p.nHeads / p.nKvHeads); // grouped-query: map q-head \u2192 kv-head
+			let qBase = (t * p.nHeads + h) * hd;
+			let last = p.pastLen + t;
+			// Sliding window (Gemma 3, Mistral\u2026) : la requ\xEAte ne voit que les p.window derni\xE8res
+			// positions, elle comprise. p.window == 0 \u2192 attention causale pleine, inchang\xE9e.
+			var jStart = 0u;
+			if (p.window > 0u && last + 1u > p.window) { jStart = last + 1u - p.window; }
+			var m = -3.0e38;
+			for (var j = jStart; j <= last; j = j + 1u) {
+				let kB = (j * p.nKvHeads + kvh) * hd;
+				var dot = 0.0;
+				for (var d = 0u; d < hd; d = d + 1u) { dot = dot + q[qBase + d] * k[kB + d]; }
+				m = max(m, score(dot));
+			}
+			for (var d = 0u; d < hd; d = d + 1u) { o[qBase + d] = 0.0; }
+			var denom = 0.0;
+			for (var j = jStart; j <= last; j = j + 1u) {
+				let kB = (j * p.nKvHeads + kvh) * hd;
+				var dot = 0.0;
+				for (var d = 0u; d < hd; d = d + 1u) { dot = dot + q[qBase + d] * k[kB + d]; }
+				let w = exp(score(dot) - m);
+				denom = denom + w;
+				let vB = (j * p.nKvHeads + kvh) * hd;
+				for (var d = 0u; d < hd; d = d + 1u) { o[qBase + d] = o[qBase + d] + w * v[vB + d]; }
+			}
+			let inv = 1.0 / denom;
+			for (var d = 0u; d < hd; d = d + 1u) { o[qBase + d] = o[qBase + d] * inv; }
+		}`,attention_prefill:`
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32, window: u32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> k: array<f32>;
+		@group(0) @binding(3) var<storage, read> v: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		var<workgroup> qs: array<f32, 512>;  // 4 requ\xEAtes \xD7 pas fixe 128 (headDim \u2264 128)
+		var<workgroup> sc: array<f32, 256>;  // poids exp de la tuile : 4 rang\xE9es \xD7 64 positions
+		var<workgroup> red: array<f32, 256>; // scratch de r\xE9duction \u2014 les 4 rang\xE9es r\xE9duites ENSEMBLE
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		// La position j est-elle visible par la rang\xE9e r de la tuile d\xE9marrant \xE0 t0 ? Les 4 requ\xEAtes
+		// d'une tuile n'ont NI la m\xEAme borne causale NI la m\xEAme fen\xEAtre glissante \u2014 d'o\xF9 un masque
+		// par rang\xE9e et non par tuile. (j + window < last + 1 : forme sans soustraction, u32 oblige.)
+		fn visible(r: u32, t0: u32, j: u32) -> bool {
+			let t = t0 + r;
+			if (t >= p.nTokens) { return false; }
+			let last = p.pastLen + t;
+			if (j > last) { return false; }
+			if (p.window > 0u && last + 1u > p.window && j + p.window < last + 1u) { return false; }
+			return true;
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let lane = lid.x;
+			// t\xEAte en dimension RAPIDE : les workgroups voisins partagent la tuile de requ\xEAtes et,
+			// en GQA, la m\xEAme t\xEAte KV (ratio 7 sur Qwen 0.5B) \u2014 K/V restent chauds en L2.
+			let tile = wid.x / p.nHeads;
+			let h = wid.x % p.nHeads;
+			let t0 = tile * 4u;
+			let hd = p.headDim;
+			let kvh = h / (p.nHeads / p.nKvHeads); // grouped-query: map q-head \u2192 kv-head
+			let d0 = lane;
+			let d1 = lane + 64u;
+			// Les 4 requ\xEAtes en m\xE9moire partag\xE9e : lues une fois, relues \xE0 CHAQUE position K balay\xE9e.
+			for (var r = 0u; r < 4u; r = r + 1u) {
+				var g0 = 0.0;
+				var g1 = 0.0;
+				if (t0 + r < p.nTokens) {
+					let qBase = ((t0 + r) * p.nHeads + h) * hd;
+					if (d0 < hd) { g0 = q[qBase + d0]; }
+					if (d1 < hd) { g1 = q[qBase + d1]; }
+				}
+				if (d0 < hd) { qs[r * 128u + d0] = g0; }
+				if (d1 < hd) { qs[r * 128u + d1] = g1; }
+			}
+			workgroupBarrier();
+			// Bornes du balayage de la TUILE : la derni\xE8re rang\xE9e valide fixe la fin, la rang\xE9e 0 \u2014
+			// dont la fen\xEAtre glissante d\xE9marre au plus t\xF4t \u2014 fixe le d\xE9but.
+			let lastMax = p.pastLen + min(t0 + 3u, p.nTokens - 1u);
+			let last0 = p.pastLen + t0;
+			var jStart = 0u;
+			if (p.window > 0u && last0 + 1u > p.window) { jStart = last0 + 1u - p.window; }
+			var m0 = -3.0e38; var m1 = -3.0e38; var m2 = -3.0e38; var m3 = -3.0e38;
+			var n0 = 0.0; var n1 = 0.0; var n2 = 0.0; var n3 = 0.0;
+			var a00 = 0.0; var a01 = 0.0; var a02 = 0.0; var a03 = 0.0;
+			var a10 = 0.0; var a11 = 0.0; var a12 = 0.0; var a13 = 0.0;
+			let vStride = p.nKvHeads * hd;
+			let nChunks = (lastMax - jStart + 64u) / 64u; // \u2308(lastMax-jStart+1)/64\u2309 \u2014 \u2265 1
+			for (var c = 0u; c < nChunks; c = c + 1u) {
+				let j = jStart + c * 64u + lane;
+				// UNE position K par lane, QUATRE produits scalaires : k[kB+d] traverse la m\xE9moire
+				// une seule fois et sert aux 4 rang\xE9es. Le gain du kernel est dans ces 4 lignes.
+				var p0 = 0.0; var p1 = 0.0; var p2 = 0.0; var p3 = 0.0;
+				if (j <= lastMax) {
+					let kB = (j * p.nKvHeads + kvh) * hd;
+					for (var d = 0u; d < hd; d = d + 1u) {
+						let kd = k[kB + d];
+						p0 = p0 + qs[d] * kd;
+						p1 = p1 + qs[128u + d] * kd;
+						p2 = p2 + qs[256u + d] * kd;
+						p3 = p3 + qs[384u + d] * kd;
+					}
+				}
+				let w0 = visible(0u, t0, j); let w1 = visible(1u, t0, j);
+				let w2 = visible(2u, t0, j); let w3 = visible(3u, t0, j);
+				var s0 = -3.0e38; if (w0) { s0 = score(p0); }
+				var s1 = -3.0e38; if (w1) { s1 = score(p1); }
+				var s2 = -3.0e38; if (w2) { s2 = score(p2); }
+				var s3 = -3.0e38; if (w3) { s3 = score(p3); }
+				// Les 4 rang\xE9es r\xE9duites dans le M\xCAME arbre : 6 barri\xE8res pour 4 softmax, pas 24.
+				red[lane] = s0; red[64u + lane] = s1; red[128u + lane] = s2; red[192u + lane] = s3;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) {
+						red[lane] = max(red[lane], red[lane + off]);
+						red[64u + lane] = max(red[64u + lane], red[64u + lane + off]);
+						red[128u + lane] = max(red[128u + lane], red[128u + lane + off]);
+						red[192u + lane] = max(red[192u + lane], red[192u + lane + off]);
+					}
+					workgroupBarrier();
+				}
+				let x0 = max(m0, red[0]); let x1 = max(m1, red[64u]);
+				let x2 = max(m2, red[128u]); let x3 = max(m3, red[192u]);
+				workgroupBarrier(); // red[*] lu par toutes les lanes avant r\xE9\xE9criture
+				// Le masque force e = 0 : sans lui, une rang\xE9e dont TOUTE la tuile est masqu\xE9e ferait
+				// exp(-3e38 \u2212 (\u22123e38)) = exp(0) = 1, un poids fant\xF4me inject\xE9 dans la somme.
+				var e0 = 0.0; if (w0) { e0 = exp(s0 - x0); }
+				var e1 = 0.0; if (w1) { e1 = exp(s1 - x1); }
+				var e2 = 0.0; if (w2) { e2 = exp(s2 - x2); }
+				var e3 = 0.0; if (w3) { e3 = exp(s3 - x3); }
+				sc[lane] = e0; sc[64u + lane] = e1; sc[128u + lane] = e2; sc[192u + lane] = e3;
+				red[lane] = e0; red[64u + lane] = e1; red[128u + lane] = e2; red[192u + lane] = e3;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) {
+						red[lane] = red[lane] + red[lane + off];
+						red[64u + lane] = red[64u + lane] + red[64u + lane + off];
+						red[128u + lane] = red[128u + lane] + red[128u + lane + off];
+						red[192u + lane] = red[192u + lane] + red[192u + lane + off];
+					}
+					workgroupBarrier();
+				}
+				// alpha : m initial -3e38 \u2192 exp(0)=1 sur un accumulateur nul, ou exp(-inf)=0 d\xE8s que
+				// le max devient fini \u2014 \xE9crase l'\xE9tat vide sans jamais produire de NaN.
+				let b0 = exp(m0 - x0); let b1 = exp(m1 - x1);
+				let b2 = exp(m2 - x2); let b3 = exp(m3 - x3);
+				n0 = n0 * b0 + red[0]; n1 = n1 * b1 + red[64u];
+				n2 = n2 * b2 + red[128u]; n3 = n3 * b3 + red[192u];
+				m0 = x0; m1 = x1; m2 = x2; m3 = x3;
+				// Accumulation V, r\xE9partie par dimension : v[\u2026+d] lu UNE fois par lane et vers\xE9 dans
+				// les 4 rang\xE9es. nValid borne la tuile sur lastMax ; le masque PAR RANG\xC9E est d\xE9j\xE0
+				// dans sc (poids nul), donc rien \xE0 re-tester ici.
+				let nValid = min(64u, lastMax + 1u - jStart - c * 64u);
+				let vRow0 = ((jStart + c * 64u) * p.nKvHeads + kvh) * hd;
+				if (d0 < hd) {
+					var y0 = a00 * b0; var y1 = a01 * b1; var y2 = a02 * b2; var y3 = a03 * b3;
+					for (var i = 0u; i < nValid; i = i + 1u) {
+						let vv = v[vRow0 + i * vStride + d0];
+						y0 = y0 + sc[i] * vv;
+						y1 = y1 + sc[64u + i] * vv;
+						y2 = y2 + sc[128u + i] * vv;
+						y3 = y3 + sc[192u + i] * vv;
+					}
+					a00 = y0; a01 = y1; a02 = y2; a03 = y3;
+				}
+				if (d1 < hd) {
+					var y0 = a10 * b0; var y1 = a11 * b1; var y2 = a12 * b2; var y3 = a13 * b3;
+					for (var i = 0u; i < nValid; i = i + 1u) {
+						let vv = v[vRow0 + i * vStride + d1];
+						y0 = y0 + sc[i] * vv;
+						y1 = y1 + sc[64u + i] * vv;
+						y2 = y2 + sc[128u + i] * vv;
+						y3 = y3 + sc[192u + i] * vv;
+					}
+					a10 = y0; a11 = y1; a12 = y2; a13 = y3;
+				}
+				workgroupBarrier(); // sc/red r\xE9utilis\xE9s \xE0 la tuile suivante
+			}
+			// Une rang\xE9e \xE9crite par requ\xEAte R\xC9ELLE : la derni\xE8re tuile en compte moins de 4, et une
+			// rang\xE9e hors nTokens a n = 0 (donc a/n = NaN) \u2014 elle ne doit jamais atteindre o.
+			let oB = (t0 * p.nHeads + h) * hd;
+			let oStride = p.nHeads * hd;
+			if (d0 < hd) {
+				if (t0 < p.nTokens) { o[oB + d0] = a00 / n0; }
+				if (t0 + 1u < p.nTokens) { o[oB + oStride + d0] = a01 / n1; }
+				if (t0 + 2u < p.nTokens) { o[oB + 2u * oStride + d0] = a02 / n2; }
+				if (t0 + 3u < p.nTokens) { o[oB + 3u * oStride + d0] = a03 / n3; }
+			}
+			if (d1 < hd) {
+				if (t0 < p.nTokens) { o[oB + d1] = a10 / n0; }
+				if (t0 + 1u < p.nTokens) { o[oB + oStride + d1] = a11 / n1; }
+				if (t0 + 2u < p.nTokens) { o[oB + 2u * oStride + d1] = a12 / n2; }
+				if (t0 + 3u < p.nTokens) { o[oB + 3u * oStride + d1] = a13 / n3; }
+			}
+		}`,attention_full:`
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> k: array<f32>;
+		@group(0) @binding(3) var<storage, read> v: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let idx = gid.x;
+			if (idx >= p.nTokens * p.nHeads) { return; }
+			let t = idx / p.nHeads;
+			let h = idx % p.nHeads;
+			let hd = p.headDim;
+			let kvh = h / (p.nHeads / p.nKvHeads);
+			let qBase = (t * p.nHeads + h) * hd;
+			var m = -3.0e38;
+			for (var j = 0u; j < p.kvLen; j = j + 1u) {
+				let kB = (j * p.nKvHeads + kvh) * hd;
+				var dot = 0.0;
+				for (var d = 0u; d < hd; d = d + 1u) { dot = dot + q[qBase + d] * k[kB + d]; }
+				m = max(m, score(dot));
+			}
+			for (var d = 0u; d < hd; d = d + 1u) { o[qBase + d] = 0.0; }
+			var denom = 0.0;
+			for (var j = 0u; j < p.kvLen; j = j + 1u) {
+				let kB = (j * p.nKvHeads + kvh) * hd;
+				var dot = 0.0;
+				for (var d = 0u; d < hd; d = d + 1u) { dot = dot + q[qBase + d] * k[kB + d]; }
+				let w = exp(score(dot) - m);
+				denom = denom + w;
+				let vB = (j * p.nKvHeads + kvh) * hd;
+				for (var d = 0u; d < hd; d = d + 1u) { o[qBase + d] = o[qBase + d] + w * v[vB + d]; }
+			}
+			let inv = 1.0 / denom;
+			for (var d = 0u; d < hd; d = d + 1u) { o[qBase + d] = o[qBase + d] * inv; }
+		}`,attention_flash64:`
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> k: array<vec4<f32>>;
+		@group(0) @binding(3) var<storage, read> v: array<vec4<f32>>;
+		@group(0) @binding(4) var<storage, read_write> o: array<vec4<f32>>;
+		var<workgroup> Ks: array<vec4<f32>, 512>; // 32 cl\xE9s \xD7 16 vec4
+		var<workgroup> Vs: array<vec4<f32>, 512>;
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let h = wid.y;
+			let t = wid.x * 64u + lid.x;
+			let live = t < p.nTokens;
+			let kvh = h / (p.nHeads / p.nKvHeads);
+			let qBase = (min(t, p.nTokens - 1u) * p.nHeads + h) * 16u;
+			// q et l'accumulateur en 16 vec4 CHACUN, index\xE9s STATIQUEMENT (d\xE9roulage g\xE9n\xE9r\xE9) : un tableau local
+			// index\xE9 dynamiquement part en m\xE9moire locale sur Metal \u2014 la v1 plafonnait \xE0 ~330 GFLOP/s.
+${Array.from({length:16},(r,n)=>`			let q${n} = q[qBase + ${n}u]; var a${n} = vec4<f32>(0.0);`).join(`
+`)}
+			var m = -3.0e38; var l = 0.0;
+			let nTiles = (p.kvLen + 31u) / 32u;
+			for (var tile = 0u; tile < nTiles; tile = tile + 1u) {
+				let j0 = tile * 32u;
+				for (var r = 0u; r < 8u; r = r + 1u) {
+					let i = lid.x + r * 64u;
+					let jj = i >> 4u; let c = i & 15u;
+					let src = (min(j0 + jj, p.kvLen - 1u) * p.nKvHeads + kvh) * 16u + c;
+					Ks[i] = k[src]; Vs[i] = v[src];
+				}
+				workgroupBarrier();
+				if (live) {
+					let nj = min(32u, p.kvLen - j0);
+					for (var jj = 0u; jj < nj; jj = jj + 1u) {
+						let kb = jj * 16u;
+						let d = ${Array.from({length:16},(r,n)=>`dot(q${n}, Ks[kb + ${n}u])`).join(" + ")};
+						let sc = score(d);
+						let mNew = max(m, sc);
+						let corr = exp(m - mNew);
+						let pw = exp(sc - mNew);
+						l = l * corr + pw;
+${Array.from({length:16},(r,n)=>`						a${n} = fma(vec4<f32>(pw), Vs[kb + ${n}u], a${n} * corr);`).join(`
+`)}
+						m = mNew;
+					}
+				}
+				workgroupBarrier();
+			}
+			if (live) {
+				let inv = 1.0 / l;
+				let oBase = (t * p.nHeads + h) * 16u;
+${Array.from({length:16},(r,n)=>`				o[oBase + ${n}u] = a${n} * inv;`).join(`
+`)}
+			}
+		}`,attention_full_wg:`
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> k: array<f32>;
+		@group(0) @binding(3) var<storage, read> v: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		var<workgroup> qs: array<f32, 192>;  // la query de cette t\xEAte (headDim \u2264 192)
+		var<workgroup> sc: array<f32, 64>;   // poids exp de la tuile
+		var<workgroup> red: array<f32, 64>;  // scratch de r\xE9duction (max puis somme)
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = wid.x;
+			let lane = lid.x;
+			let t = idx / p.nHeads;
+			let h = idx % p.nHeads;
+			let hd = p.headDim;
+			let kvh = h / (p.nHeads / p.nKvHeads);
+			let qBase = (t * p.nHeads + h) * hd;
+			let d0 = lane;
+			let d1 = lane + 64u;
+			let d2 = lane + 128u;
+			if (d0 < hd) { qs[d0] = q[qBase + d0]; }
+			if (d1 < hd) { qs[d1] = q[qBase + d1]; }
+			if (d2 < hd) { qs[d2] = q[qBase + d2]; }
+			workgroupBarrier();
+			var m = -3.0e38;
+			var denom = 0.0;
+			var acc0 = 0.0;
+			var acc1 = 0.0;
+			var acc2 = 0.0;
+			let nChunks = (p.kvLen + 63u) / 64u; // \u2308kvLen/64\u2309 (kvLen \u2265 1)
+			for (var c = 0u; c < nChunks; c = c + 1u) {
+				let j = c * 64u + lane;
+				var s = -3.0e38;
+				if (j < p.kvLen) {
+					let kB = (j * p.nKvHeads + kvh) * hd;
+					var dot = 0.0;
+					for (var d = 0u; d < hd; d = d + 1u) { dot = dot + qs[d] * k[kB + d]; }
+					s = score(dot);
+				}
+				red[lane] = s;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = max(red[lane], red[lane + off]); }
+					workgroupBarrier();
+				}
+				let newM = max(m, red[0]);
+				workgroupBarrier(); // red[0] lu par toutes les lanes avant r\xE9\xE9criture
+				let e = select(0.0, exp(s - newM), j < p.kvLen);
+				sc[lane] = e;
+				red[lane] = e;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = red[lane] + red[lane + off]; }
+					workgroupBarrier();
+				}
+				let alpha = exp(m - newM); // m initial -3e38 \u2192 alpha 0 : \xE9crase l'\xE9tat vide, jamais NaN
+				denom = denom * alpha + red[0];
+				m = newM;
+				let nValid = min(64u, p.kvLen - c * 64u);
+				let vRow0 = (c * 64u * p.nKvHeads + kvh) * hd;
+				let vStride = p.nKvHeads * hd;
+				if (d0 < hd) {
+					var a0 = acc0 * alpha;
+					for (var i = 0u; i < nValid; i = i + 1u) { a0 = a0 + sc[i] * v[vRow0 + i * vStride + d0]; }
+					acc0 = a0;
+				}
+				if (d1 < hd) {
+					var a1 = acc1 * alpha;
+					for (var i = 0u; i < nValid; i = i + 1u) { a1 = a1 + sc[i] * v[vRow0 + i * vStride + d1]; }
+					acc1 = a1;
+				}
+				if (d2 < hd) {
+					var a2 = acc2 * alpha;
+					for (var i = 0u; i < nValid; i = i + 1u) { a2 = a2 + sc[i] * v[vRow0 + i * vStride + d2]; }
+					acc2 = a2;
+				}
+				workgroupBarrier(); // sc/red r\xE9utilis\xE9s \xE0 la tuile suivante
+			}
+			let inv = 1.0 / denom;
+			if (d0 < hd) { o[qBase + d0] = acc0 * inv; }
+			if (d1 < hd) { o[qBase + d1] = acc1 * inv; }
+			if (d2 < hd) { o[qBase + d2] = acc2 * inv; }
+		}`,quantize_kv:`
+		struct QP { rows: u32, nKvHeads: u32, headDim: u32, rowOffset: u32 };
+		@group(0) @binding(0) var<uniform> p: QP;
+		@group(0) @binding(1) var<storage, read> src: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> scales: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (idx >= p.rows * p.nKvHeads) { return; }
+			let row = idx / p.nKvHeads;
+			let head = idx % p.nKvHeads;
+			let hd = p.headDim;
+			let kvDim = p.nKvHeads * hd;
+			let srcBase = row * kvDim + head * hd;
+			var amax = 0.0;
+			for (var d = 0u; d < hd; d = d + 1u) { amax = max(amax, abs(src[srcBase + d])); }
+			let scale = select(amax / 127.0, 1e-8, amax == 0.0);
+			let dstRow = p.rowOffset + row;
+			scales[dstRow * p.nKvHeads + head] = scale;
+			let wordBase = (dstRow * kvDim + head * hd) / 4u;
+			let inv = 1.0 / scale;
+			let words = hd / 4u;
+			for (var w = 0u; w < words; w = w + 1u) {
+				var word = 0u;
+				for (var b = 0u; b < 4u; b = b + 1u) {
+					var qd = i32(round(src[srcBase + w * 4u + b] * inv));
+					qd = clamp(qd, -127, 127);
+					word = word | ((u32(qd) & 0xFFu) << (b * 8u));
+				}
+				codes[wordBase + w] = word;
+			}
+		}`,attention_q8kv:`
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32, window: u32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> kc: array<u32>;
+		@group(0) @binding(3) var<storage, read> ks: array<f32>;
+		@group(0) @binding(4) var<storage, read> vc: array<u32>;
+		@group(0) @binding(5) var<storage, read> vs: array<f32>;
+		@group(0) @binding(6) var<storage, read_write> o: array<f32>;
+		fn sbyte(word: u32, b: u32) -> f32 { return f32(i32(word << ((3u - b) * 8u)) >> 24u); }
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let idx = gid.x;
+			if (idx >= p.nTokens * p.nHeads) { return; }
+			let t = idx / p.nHeads;
+			let h = idx % p.nHeads;
+			let hd = p.headDim;
+			let kvh = h / (p.nHeads / p.nKvHeads);
+			let kvDim = p.nKvHeads * hd;
+			let qBase = (t * p.nHeads + h) * hd;
+			let last = p.pastLen + t;
+			// Sliding window (Gemma 3, Mistral\u2026) : la requ\xEAte ne voit que les p.window derni\xE8res
+			// positions, elle comprise. p.window == 0 \u2192 attention causale pleine, inchang\xE9e.
+			var jStart = 0u;
+			if (p.window > 0u && last + 1u > p.window) { jStart = last + 1u - p.window; }
+			var m = -3.0e38;
+			for (var j = jStart; j <= last; j = j + 1u) {
+				let eb = j * kvDim + kvh * hd;
+				var raw = 0.0;
+				for (var d = 0u; d < hd; d = d + 1u) { let e = eb + d; raw = raw + q[qBase + d] * sbyte(kc[e >> 2u], e & 3u); }
+				m = max(m, score(raw * ks[j * p.nKvHeads + kvh]));
+			}
+			for (var d = 0u; d < hd; d = d + 1u) { o[qBase + d] = 0.0; }
+			var denom = 0.0;
+			for (var j = jStart; j <= last; j = j + 1u) {
+				let eb = j * kvDim + kvh * hd;
+				var raw = 0.0;
+				for (var d = 0u; d < hd; d = d + 1u) { let e = eb + d; raw = raw + q[qBase + d] * sbyte(kc[e >> 2u], e & 3u); }
+				let w = exp(score(raw * ks[j * p.nKvHeads + kvh]) - m);
+				denom = denom + w;
+				let vsc = vs[j * p.nKvHeads + kvh];
+				for (var d = 0u; d < hd; d = d + 1u) { let e = eb + d; o[qBase + d] = o[qBase + d] + w * vsc * sbyte(vc[e >> 2u], e & 3u); }
+			}
+			let inv = 1.0 / denom;
+			for (var d = 0u; d < hd; d = d + 1u) { o[qBase + d] = o[qBase + d] * inv; }
+		}`,attention_decode:`
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32, window: u32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> k: array<f32>;
+		@group(0) @binding(3) var<storage, read> v: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		var<workgroup> qs: array<f32, 128>;  // la query de cette t\xEAte (headDim \u2264 128)
+		var<workgroup> sc: array<f32, 64>;   // scores de la tuile \u2192 poids exp
+		var<workgroup> red: array<f32, 64>;  // scratch de r\xE9duction (max puis somme)
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = wid.x;
+			let lane = lid.x;
+			let t = idx / p.nHeads;
+			let h = idx % p.nHeads;
+			let hd = p.headDim;
+			let kvh = h / (p.nHeads / p.nKvHeads);
+			let qBase = (t * p.nHeads + h) * hd;
+			let last = p.pastLen + t; // uniforme dans le workgroup (t l'est)
+			// Sliding window (Gemma 3, Mistral\u2026) : la requ\xEAte ne voit que les p.window derni\xE8res
+			// positions, elle comprise. p.window == 0 \u2192 attention causale pleine, inchang\xE9e.
+			var jStart = 0u;
+			if (p.window > 0u && last + 1u > p.window) { jStart = last + 1u - p.window; }
+			// Accumulation V en DEUX SCALAIRES par lane (d0 = lane, d1 = lane+64 ; headDim \u2264 128
+			// garanti au dispatch) \u2014 pas de tableau priv\xE9 index\xE9 dynamiquement, motif connu pour
+			// spiller ou miscompiler sur les drivers mobiles (Adreno/Mali).
+			let d0 = lane;
+			let d1 = lane + 64u;
+			if (d0 < hd) { qs[d0] = q[qBase + d0]; }
+			if (d1 < hd) { qs[d1] = q[qBase + d1]; }
+			workgroupBarrier();
+			var m = -3.0e38;
+			var denom = 0.0;
+			var acc0 = 0.0;
+			var acc1 = 0.0;
+			let nChunks = (last - jStart + 64u) / 64u; // \u2308(last-jStart+1)/64\u2309 \u2014 \u2265 1, la tuile 0 contient j=jStart
+			for (var c = 0u; c < nChunks; c = c + 1u) {
+				let j = jStart + c * 64u + lane;
+				var s = -3.0e38;
+				if (j <= last) {
+					let kB = (j * p.nKvHeads + kvh) * hd;
+					var dot = 0.0;
+					for (var d = 0u; d < hd; d = d + 1u) { dot = dot + qs[d] * k[kB + d]; }
+					s = score(dot);
+				}
+				red[lane] = s;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = max(red[lane], red[lane + off]); }
+					workgroupBarrier();
+				}
+				let newM = max(m, red[0]);
+				workgroupBarrier(); // red[0] lu par toutes les lanes avant r\xE9\xE9criture
+				let e = select(0.0, exp(s - newM), j <= last);
+				sc[lane] = e;
+				red[lane] = e;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = red[lane] + red[lane + off]; }
+					workgroupBarrier();
+				}
+				let alpha = exp(m - newM); // m initial -3e38 \u2192 alpha 0 : \xE9crase l'\xE9tat vide, jamais NaN
+				denom = denom * alpha + red[0];
+				m = newM;
+				let nValid = min(64u, last + 1u - jStart - c * 64u);
+				let vRow0 = ((jStart + c * 64u) * p.nKvHeads + kvh) * hd;
+				let vStride = p.nKvHeads * hd;
+				if (d0 < hd) {
+					var a0 = acc0 * alpha;
+					for (var i = 0u; i < nValid; i = i + 1u) { a0 = a0 + sc[i] * v[vRow0 + i * vStride + d0]; }
+					acc0 = a0;
+				}
+				if (d1 < hd) {
+					var a1 = acc1 * alpha;
+					for (var i = 0u; i < nValid; i = i + 1u) { a1 = a1 + sc[i] * v[vRow0 + i * vStride + d1]; }
+					acc1 = a1;
+				}
+				workgroupBarrier(); // sc/red r\xE9utilis\xE9s \xE0 la tuile suivante
+			}
+			let inv = 1.0 / denom;
+			if (d0 < hd) { o[qBase + d0] = acc0 * inv; }
+			if (d1 < hd) { o[qBase + d1] = acc1 * inv; }
+		}`,attention_wide:`
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32, window: u32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> k: array<f32>;
+		@group(0) @binding(3) var<storage, read> v: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		var<workgroup> qs: array<f32, 512>;
+		var<workgroup> sc: array<f32, 64>;
+		var<workgroup> red: array<f32, 64>;
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = wid.x;
+			let lane = lid.x;
+			let t = idx / p.nHeads;
+			let h = idx % p.nHeads;
+			let hd = p.headDim;
+			let kvh = h / (p.nHeads / p.nKvHeads);
+			let qBase = (t * p.nHeads + h) * hd;
+			let last = p.pastLen + t;
+			var jStart = 0u;
+			if (p.window > 0u && last + 1u > p.window) { jStart = last + 1u - p.window; }
+			for (var d = lane; d < hd; d = d + 64u) { qs[d] = q[qBase + d]; }
+			workgroupBarrier();
+			var m = -3.0e38;
+			var denom = 0.0;
+			var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
+			var a4 = 0.0; var a5 = 0.0; var a6 = 0.0; var a7 = 0.0;
+			let vStride = p.nKvHeads * hd;
+			let nChunks = (last - jStart + 64u) / 64u;
+			for (var c = 0u; c < nChunks; c = c + 1u) {
+				let j = jStart + c * 64u + lane;
+				var s = -3.0e38;
+				if (j <= last) {
+					let kB = (j * p.nKvHeads + kvh) * hd;
+					var qk = 0.0;
+					for (var d = 0u; d < hd; d = d + 4u) {
+						qk = qk + dot(vec4<f32>(qs[d], qs[d + 1u], qs[d + 2u], qs[d + 3u]), vec4<f32>(k[kB + d], k[kB + d + 1u], k[kB + d + 2u], k[kB + d + 3u]));
+					}
+					s = score(qk);
+				}
+				red[lane] = s;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = max(red[lane], red[lane + off]); }
+					workgroupBarrier();
+				}
+				let newM = max(m, red[0]);
+				workgroupBarrier();
+				let e = select(0.0, exp(s - newM), j <= last);
+				sc[lane] = e;
+				red[lane] = e;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = red[lane] + red[lane + off]; }
+					workgroupBarrier();
+				}
+				let alpha = exp(m - newM);
+				denom = denom * alpha + red[0];
+				m = newM;
+				let nValid = min(64u, last + 1u - jStart - c * 64u);
+				let vRow0 = ((jStart + c * 64u) * p.nKvHeads + kvh) * hd + lane;
+				a0 = a0 * alpha; a1 = a1 * alpha; a2 = a2 * alpha; a3 = a3 * alpha;
+				a4 = a4 * alpha; a5 = a5 * alpha; a6 = a6 * alpha; a7 = a7 * alpha;
+				for (var i = 0u; i < nValid; i = i + 1u) {
+					let w = sc[i];
+					let b = vRow0 + i * vStride;
+					if (lane < hd) { a0 = a0 + w * v[b]; }
+					if (lane + 64u < hd) { a1 = a1 + w * v[b + 64u]; }
+					if (lane + 128u < hd) { a2 = a2 + w * v[b + 128u]; }
+					if (lane + 192u < hd) { a3 = a3 + w * v[b + 192u]; }
+					if (lane + 256u < hd) { a4 = a4 + w * v[b + 256u]; }
+					if (lane + 320u < hd) { a5 = a5 + w * v[b + 320u]; }
+					if (lane + 384u < hd) { a6 = a6 + w * v[b + 384u]; }
+					if (lane + 448u < hd) { a7 = a7 + w * v[b + 448u]; }
+				}
+				workgroupBarrier();
+			}
+			let inv = 1.0 / denom;
+			if (lane < hd) { o[qBase + lane] = a0 * inv; }
+			if (lane + 64u < hd) { o[qBase + lane + 64u] = a1 * inv; }
+			if (lane + 128u < hd) { o[qBase + lane + 128u] = a2 * inv; }
+			if (lane + 192u < hd) { o[qBase + lane + 192u] = a3 * inv; }
+			if (lane + 256u < hd) { o[qBase + lane + 256u] = a4 * inv; }
+			if (lane + 320u < hd) { o[qBase + lane + 320u] = a5 * inv; }
+			if (lane + 384u < hd) { o[qBase + lane + 384u] = a6 * inv; }
+			if (lane + 448u < hd) { o[qBase + lane + 448u] = a7 * inv; }
+		}`,attention_decode_q8kv:`
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32, window: u32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> kc: array<u32>;
+		@group(0) @binding(3) var<storage, read> ks: array<f32>;
+		@group(0) @binding(4) var<storage, read> vc: array<u32>;
+		@group(0) @binding(5) var<storage, read> vs: array<f32>;
+		@group(0) @binding(6) var<storage, read_write> o: array<f32>;
+		var<workgroup> qs: array<f32, 128>;
+		var<workgroup> sc: array<f32, 64>;
+		var<workgroup> red: array<f32, 64>;
+		fn sbyte(word: u32, b: u32) -> f32 { return f32(i32(word << ((3u - b) * 8u)) >> 24u); }
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = wid.x;
+			let lane = lid.x;
+			let t = idx / p.nHeads;
+			let h = idx % p.nHeads;
+			let hd = p.headDim;
+			let kvh = h / (p.nHeads / p.nKvHeads);
+			let kvDim = p.nKvHeads * hd;
+			let qBase = (t * p.nHeads + h) * hd;
+			let last = p.pastLen + t;
+			// Sliding window (Gemma 3, Mistral\u2026) : la requ\xEAte ne voit que les p.window derni\xE8res
+			// positions, elle comprise. p.window == 0 \u2192 attention causale pleine, inchang\xE9e.
+			var jStart = 0u;
+			if (p.window > 0u && last + 1u > p.window) { jStart = last + 1u - p.window; }
+			let d0 = lane;
+			let d1 = lane + 64u;
+			if (d0 < hd) { qs[d0] = q[qBase + d0]; }
+			if (d1 < hd) { qs[d1] = q[qBase + d1]; }
+			workgroupBarrier();
+			var m = -3.0e38;
+			var denom = 0.0;
+			var acc0 = 0.0;
+			var acc1 = 0.0;
+			let nChunks = (last - jStart + 64u) / 64u;
+			for (var c = 0u; c < nChunks; c = c + 1u) {
+				let j = jStart + c * 64u + lane;
+				var s = -3.0e38;
+				if (j <= last) {
+					let eb = j * kvDim + kvh * hd;
+					var raw = 0.0;
+					for (var d = 0u; d < hd; d = d + 1u) { let e = eb + d; raw = raw + qs[d] * sbyte(kc[e >> 2u], e & 3u); }
+					s = score(raw * ks[j * p.nKvHeads + kvh]);
+				}
+				red[lane] = s;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = max(red[lane], red[lane + off]); }
+					workgroupBarrier();
+				}
+				let newM = max(m, red[0]);
+				workgroupBarrier();
+				// Poids \xD7 scale de V fusionn\xE9s \xE0 l'\xE9criture : denom veut le poids NU, donc deux tampons.
+				// L'index de vs est gard\xE9 par un if (PAS un select : il \xE9value ses deux branches, et
+				// j peut d\xE9passer kvLen sur la derni\xE8re tuile \u2014 le\xE7on conv2d tuil\xE9e).
+				let e = select(0.0, exp(s - newM), j <= last);
+				red[lane] = e;
+				var ev = 0.0;
+				if (j <= last) { ev = e * vs[j * p.nKvHeads + kvh]; }
+				sc[lane] = ev;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = red[lane] + red[lane + off]; }
+					workgroupBarrier();
+				}
+				let alpha = exp(m - newM);
+				denom = denom * alpha + red[0];
+				m = newM;
+				let nValid = min(64u, last + 1u - jStart - c * 64u);
+				let vRow0 = (jStart + c * 64u) * kvDim + kvh * hd;
+				if (d0 < hd) {
+					var a0 = acc0 * alpha;
+					for (var i = 0u; i < nValid; i = i + 1u) { let e2 = vRow0 + i * kvDim + d0; a0 = a0 + sc[i] * sbyte(vc[e2 >> 2u], e2 & 3u); }
+					acc0 = a0;
+				}
+				if (d1 < hd) {
+					var a1 = acc1 * alpha;
+					for (var i = 0u; i < nValid; i = i + 1u) { let e2 = vRow0 + i * kvDim + d1; a1 = a1 + sc[i] * sbyte(vc[e2 >> 2u], e2 & 3u); }
+					acc1 = a1;
+				}
+				workgroupBarrier();
+			}
+			let inv = 1.0 / denom;
+			if (d0 < hd) { o[qBase + d0] = acc0 * inv; }
+			if (d1 < hd) { o[qBase + d1] = acc1 * inv; }
+		}`,attention_prefill_q8kv:`
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32, window: u32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> kc: array<u32>;
+		@group(0) @binding(3) var<storage, read> ks: array<f32>;
+		@group(0) @binding(4) var<storage, read> vc: array<u32>;
+		@group(0) @binding(5) var<storage, read> vs: array<f32>;
+		@group(0) @binding(6) var<storage, read_write> o: array<f32>;
+		var<workgroup> qs: array<f32, 512>;  // 4 requ\xEAtes \xD7 pas fixe 128 (headDim \u2264 128)
+		var<workgroup> sc: array<f32, 256>;  // poids \xD7 scale de V : 4 rang\xE9es \xD7 64 positions
+		var<workgroup> red: array<f32, 256>; // scratch de r\xE9duction \u2014 poids NU pour le d\xE9nominateur
+		fn sbyte(word: u32, b: u32) -> f32 { return f32(i32(word << ((3u - b) * 8u)) >> 24u); }
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		// Identique \xE0 attention_prefill : causalit\xE9 + fen\xEAtre glissante, PAR RANG\xC9E de la tuile.
+		fn visible(r: u32, t0: u32, j: u32) -> bool {
+			let t = t0 + r;
+			if (t >= p.nTokens) { return false; }
+			let last = p.pastLen + t;
+			if (j > last) { return false; }
+			if (p.window > 0u && last + 1u > p.window && j + p.window < last + 1u) { return false; }
+			return true;
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let lane = lid.x;
+			let tile = wid.x / p.nHeads;
+			let h = wid.x % p.nHeads;
+			let t0 = tile * 4u;
+			let hd = p.headDim;
+			let kvh = h / (p.nHeads / p.nKvHeads);
+			let kvDim = p.nKvHeads * hd;
+			let d0 = lane;
+			let d1 = lane + 64u;
+			for (var r = 0u; r < 4u; r = r + 1u) {
+				var g0 = 0.0;
+				var g1 = 0.0;
+				if (t0 + r < p.nTokens) {
+					let qBase = ((t0 + r) * p.nHeads + h) * hd;
+					if (d0 < hd) { g0 = q[qBase + d0]; }
+					if (d1 < hd) { g1 = q[qBase + d1]; }
+				}
+				if (d0 < hd) { qs[r * 128u + d0] = g0; }
+				if (d1 < hd) { qs[r * 128u + d1] = g1; }
+			}
+			workgroupBarrier();
+			let lastMax = p.pastLen + min(t0 + 3u, p.nTokens - 1u);
+			let last0 = p.pastLen + t0;
+			var jStart = 0u;
+			if (p.window > 0u && last0 + 1u > p.window) { jStart = last0 + 1u - p.window; }
+			var m0 = -3.0e38; var m1 = -3.0e38; var m2 = -3.0e38; var m3 = -3.0e38;
+			var n0 = 0.0; var n1 = 0.0; var n2 = 0.0; var n3 = 0.0;
+			var a00 = 0.0; var a01 = 0.0; var a02 = 0.0; var a03 = 0.0;
+			var a10 = 0.0; var a11 = 0.0; var a12 = 0.0; var a13 = 0.0;
+			let nChunks = (lastMax - jStart + 64u) / 64u;
+			for (var c = 0u; c < nChunks; c = c + 1u) {
+				let j = jStart + c * 64u + lane;
+				// Un octet de K d\xE9quantifi\xE9 UNE fois, vers\xE9 dans les 4 produits scalaires.
+				var p0 = 0.0; var p1 = 0.0; var p2 = 0.0; var p3 = 0.0;
+				if (j <= lastMax) {
+					let eb = j * kvDim + kvh * hd;
+					for (var d = 0u; d < hd; d = d + 1u) {
+						let e = eb + d;
+						let kd = sbyte(kc[e >> 2u], e & 3u);
+						p0 = p0 + qs[d] * kd;
+						p1 = p1 + qs[128u + d] * kd;
+						p2 = p2 + qs[256u + d] * kd;
+						p3 = p3 + qs[384u + d] * kd;
+					}
+					// Le scale de K factorise hors du produit scalaire : une multiplication, pas hd.
+					let kscale = ks[j * p.nKvHeads + kvh];
+					p0 = p0 * kscale; p1 = p1 * kscale; p2 = p2 * kscale; p3 = p3 * kscale;
+				}
+				let w0 = visible(0u, t0, j); let w1 = visible(1u, t0, j);
+				let w2 = visible(2u, t0, j); let w3 = visible(3u, t0, j);
+				var s0 = -3.0e38; if (w0) { s0 = score(p0); }
+				var s1 = -3.0e38; if (w1) { s1 = score(p1); }
+				var s2 = -3.0e38; if (w2) { s2 = score(p2); }
+				var s3 = -3.0e38; if (w3) { s3 = score(p3); }
+				red[lane] = s0; red[64u + lane] = s1; red[128u + lane] = s2; red[192u + lane] = s3;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) {
+						red[lane] = max(red[lane], red[lane + off]);
+						red[64u + lane] = max(red[64u + lane], red[64u + lane + off]);
+						red[128u + lane] = max(red[128u + lane], red[128u + lane + off]);
+						red[192u + lane] = max(red[192u + lane], red[192u + lane + off]);
+					}
+					workgroupBarrier();
+				}
+				let x0 = max(m0, red[0]); let x1 = max(m1, red[64u]);
+				let x2 = max(m2, red[128u]); let x3 = max(m3, red[192u]);
+				workgroupBarrier(); // red[*] lu par toutes les lanes avant r\xE9\xE9criture
+				var e0 = 0.0; if (w0) { e0 = exp(s0 - x0); }
+				var e1 = 0.0; if (w1) { e1 = exp(s1 - x1); }
+				var e2 = 0.0; if (w2) { e2 = exp(s2 - x2); }
+				var e3 = 0.0; if (w3) { e3 = exp(s3 - x3); }
+				red[lane] = e0; red[64u + lane] = e1; red[128u + lane] = e2; red[192u + lane] = e3;
+				// Le scale de V fusionn\xE9 DANS le poids : gard\xE9 par un if et NON par un select, qui
+				// \xE9valuerait ses deux branches \u2014 or j d\xE9passe kvLen sur la derni\xE8re tuile (le\xE7on conv2d).
+				var vsc = 0.0;
+				if (j <= lastMax) { vsc = vs[j * p.nKvHeads + kvh]; }
+				sc[lane] = e0 * vsc; sc[64u + lane] = e1 * vsc;
+				sc[128u + lane] = e2 * vsc; sc[192u + lane] = e3 * vsc;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) {
+						red[lane] = red[lane] + red[lane + off];
+						red[64u + lane] = red[64u + lane] + red[64u + lane + off];
+						red[128u + lane] = red[128u + lane] + red[128u + lane + off];
+						red[192u + lane] = red[192u + lane] + red[192u + lane + off];
+					}
+					workgroupBarrier();
+				}
+				let b0 = exp(m0 - x0); let b1 = exp(m1 - x1);
+				let b2 = exp(m2 - x2); let b3 = exp(m3 - x3);
+				n0 = n0 * b0 + red[0]; n1 = n1 * b1 + red[64u];
+				n2 = n2 * b2 + red[128u]; n3 = n3 * b3 + red[192u];
+				m0 = x0; m1 = x1; m2 = x2; m3 = x3;
+				let nValid = min(64u, lastMax + 1u - jStart - c * 64u);
+				let vRow0 = (jStart + c * 64u) * kvDim + kvh * hd;
+				if (d0 < hd) {
+					var y0 = a00 * b0; var y1 = a01 * b1; var y2 = a02 * b2; var y3 = a03 * b3;
+					for (var i = 0u; i < nValid; i = i + 1u) {
+						let e4 = vRow0 + i * kvDim + d0;
+						let vv = sbyte(vc[e4 >> 2u], e4 & 3u);
+						y0 = y0 + sc[i] * vv;
+						y1 = y1 + sc[64u + i] * vv;
+						y2 = y2 + sc[128u + i] * vv;
+						y3 = y3 + sc[192u + i] * vv;
+					}
+					a00 = y0; a01 = y1; a02 = y2; a03 = y3;
+				}
+				if (d1 < hd) {
+					var y0 = a10 * b0; var y1 = a11 * b1; var y2 = a12 * b2; var y3 = a13 * b3;
+					for (var i = 0u; i < nValid; i = i + 1u) {
+						let e4 = vRow0 + i * kvDim + d1;
+						let vv = sbyte(vc[e4 >> 2u], e4 & 3u);
+						y0 = y0 + sc[i] * vv;
+						y1 = y1 + sc[64u + i] * vv;
+						y2 = y2 + sc[128u + i] * vv;
+						y3 = y3 + sc[192u + i] * vv;
+					}
+					a10 = y0; a11 = y1; a12 = y2; a13 = y3;
+				}
+				workgroupBarrier(); // sc/red r\xE9utilis\xE9s \xE0 la tuile suivante
+			}
+			let oB = (t0 * p.nHeads + h) * hd;
+			let oStride = p.nHeads * hd;
+			if (d0 < hd) {
+				if (t0 < p.nTokens) { o[oB + d0] = a00 / n0; }
+				if (t0 + 1u < p.nTokens) { o[oB + oStride + d0] = a01 / n1; }
+				if (t0 + 2u < p.nTokens) { o[oB + 2u * oStride + d0] = a02 / n2; }
+				if (t0 + 3u < p.nTokens) { o[oB + 3u * oStride + d0] = a03 / n3; }
+			}
+			if (d1 < hd) {
+				if (t0 < p.nTokens) { o[oB + d1] = a10 / n0; }
+				if (t0 + 1u < p.nTokens) { o[oB + oStride + d1] = a11 / n1; }
+				if (t0 + 2u < p.nTokens) { o[oB + 2u * oStride + d1] = a12 / n2; }
+				if (t0 + 3u < p.nTokens) { o[oB + 3u * oStride + d1] = a13 / n3; }
+			}
+		}`,attention_decode_split:`
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32, window: u32, chunk: u32, nSplits: u32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> k: array<f32>;
+		@group(0) @binding(3) var<storage, read> v: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> part: array<f32>;
+		var<workgroup> qs: array<f32, 128>;
+		var<workgroup> sc: array<f32, 64>;
+		var<workgroup> red: array<f32, 64>;
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = wid.x;
+			let sp = wid.y;
+			let lane = lid.x;
+			let t = idx / p.nHeads;
+			let h = idx % p.nHeads;
+			let hd = p.headDim;
+			let kvh = h / (p.nHeads / p.nKvHeads);
+			let qBase = (t * p.nHeads + h) * hd;
+			let last = p.pastLen + t;
+			var jStart = 0u;
+			if (p.window > 0u && last + 1u > p.window) { jStart = last + 1u - p.window; }
+			let lo = jStart + sp * p.chunk;
+			let hi = min(last + 1u, lo + p.chunk); // exclusif ; lo \u2265 hi \u2192 tranche vide
+			let d0 = lane;
+			let d1 = lane + 64u;
+			if (d0 < hd) { qs[d0] = q[qBase + d0]; }
+			if (d1 < hd) { qs[d1] = q[qBase + d1]; }
+			workgroupBarrier();
+			var m = -3.0e38;
+			var denom = 0.0;
+			var acc0 = 0.0;
+			var acc1 = 0.0;
+			var nChunks = 0u;
+			if (hi > lo) { nChunks = (hi - lo + 63u) / 64u; }
+			for (var c = 0u; c < nChunks; c = c + 1u) {
+				let j = lo + c * 64u + lane;
+				var s = -3.0e38;
+				if (j < hi) {
+					let kB = (j * p.nKvHeads + kvh) * hd;
+					var dot = 0.0;
+					for (var d = 0u; d < hd; d = d + 1u) { dot = dot + qs[d] * k[kB + d]; }
+					s = score(dot);
+				}
+				red[lane] = s;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = max(red[lane], red[lane + off]); }
+					workgroupBarrier();
+				}
+				let newM = max(m, red[0]);
+				workgroupBarrier();
+				let e = select(0.0, exp(s - newM), j < hi);
+				sc[lane] = e;
+				red[lane] = e;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = red[lane] + red[lane + off]; }
+					workgroupBarrier();
+				}
+				let alpha = exp(m - newM);
+				denom = denom * alpha + red[0];
+				m = newM;
+				let nValid = min(64u, hi - lo - c * 64u);
+				let vRow0 = ((lo + c * 64u) * p.nKvHeads + kvh) * hd;
+				let vStride = p.nKvHeads * hd;
+				if (d0 < hd) {
+					var a0 = acc0 * alpha;
+					for (var i = 0u; i < nValid; i = i + 1u) { a0 = a0 + sc[i] * v[vRow0 + i * vStride + d0]; }
+					acc0 = a0;
+				}
+				if (d1 < hd) {
+					var a1 = acc1 * alpha;
+					for (var i = 0u; i < nValid; i = i + 1u) { a1 = a1 + sc[i] * v[vRow0 + i * vStride + d1]; }
+					acc1 = a1;
+				}
+				workgroupBarrier();
+			}
+			let pb = (idx * p.nSplits + sp) * (hd + 2u);
+			if (lane == 0u) { part[pb] = m; part[pb + 1u] = denom; }
+			if (d0 < hd) { part[pb + 2u + d0] = acc0; }
+			if (d1 < hd) { part[pb + 2u + d1] = acc1; }
+		}`,attention_decode_q8kv_split:`
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32, window: u32, chunk: u32, nSplits: u32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> kc: array<u32>;
+		@group(0) @binding(3) var<storage, read> ks: array<f32>;
+		@group(0) @binding(4) var<storage, read> vc: array<u32>;
+		@group(0) @binding(5) var<storage, read> vs: array<f32>;
+		@group(0) @binding(6) var<storage, read_write> part: array<f32>;
+		var<workgroup> qs: array<f32, 128>;
+		var<workgroup> sc: array<f32, 64>;
+		var<workgroup> red: array<f32, 64>;
+		fn sbyte(word: u32, b: u32) -> f32 { return f32(i32(word << ((3u - b) * 8u)) >> 24u); }
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = wid.x;
+			let sp = wid.y;
+			let lane = lid.x;
+			let t = idx / p.nHeads;
+			let h = idx % p.nHeads;
+			let hd = p.headDim;
+			let kvh = h / (p.nHeads / p.nKvHeads);
+			let kvDim = p.nKvHeads * hd;
+			let qBase = (t * p.nHeads + h) * hd;
+			let last = p.pastLen + t;
+			var jStart = 0u;
+			if (p.window > 0u && last + 1u > p.window) { jStart = last + 1u - p.window; }
+			let lo = jStart + sp * p.chunk;
+			let hi = min(last + 1u, lo + p.chunk);
+			let d0 = lane;
+			let d1 = lane + 64u;
+			if (d0 < hd) { qs[d0] = q[qBase + d0]; }
+			if (d1 < hd) { qs[d1] = q[qBase + d1]; }
+			workgroupBarrier();
+			var m = -3.0e38;
+			var denom = 0.0;
+			var acc0 = 0.0;
+			var acc1 = 0.0;
+			var nChunks = 0u;
+			if (hi > lo) { nChunks = (hi - lo + 63u) / 64u; }
+			for (var c = 0u; c < nChunks; c = c + 1u) {
+				let j = lo + c * 64u + lane;
+				var s = -3.0e38;
+				if (j < hi) {
+					let eb = j * kvDim + kvh * hd;
+					var raw = 0.0;
+					for (var d = 0u; d < hd; d = d + 1u) { let e = eb + d; raw = raw + qs[d] * sbyte(kc[e >> 2u], e & 3u); }
+					s = score(raw * ks[j * p.nKvHeads + kvh]);
+				}
+				red[lane] = s;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = max(red[lane], red[lane + off]); }
+					workgroupBarrier();
+				}
+				let newM = max(m, red[0]);
+				workgroupBarrier();
+				let e = select(0.0, exp(s - newM), j < hi);
+				red[lane] = e;
+				var ev = 0.0;
+				if (j < hi) { ev = e * vs[j * p.nKvHeads + kvh]; }
+				sc[lane] = ev;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = red[lane] + red[lane + off]; }
+					workgroupBarrier();
+				}
+				let alpha = exp(m - newM);
+				denom = denom * alpha + red[0];
+				m = newM;
+				let nValid = min(64u, hi - lo - c * 64u);
+				let vRow0 = (lo + c * 64u) * kvDim + kvh * hd;
+				if (d0 < hd) {
+					var a0 = acc0 * alpha;
+					for (var i = 0u; i < nValid; i = i + 1u) { let e2 = vRow0 + i * kvDim + d0; a0 = a0 + sc[i] * sbyte(vc[e2 >> 2u], e2 & 3u); }
+					acc0 = a0;
+				}
+				if (d1 < hd) {
+					var a1 = acc1 * alpha;
+					for (var i = 0u; i < nValid; i = i + 1u) { let e2 = vRow0 + i * kvDim + d1; a1 = a1 + sc[i] * sbyte(vc[e2 >> 2u], e2 & 3u); }
+					acc1 = a1;
+				}
+				workgroupBarrier();
+			}
+			let pb = (idx * p.nSplits + sp) * (hd + 2u);
+			if (lane == 0u) { part[pb] = m; part[pb + 1u] = denom; }
+			if (d0 < hd) { part[pb + 2u + d0] = acc0; }
+			if (d1 < hd) { part[pb + 2u + d1] = acc1; }
+		}`,attention_wide_split:`
+		struct AP { nTokens: u32, nHeads: u32, nKvHeads: u32, headDim: u32, kvLen: u32, pastLen: u32, scale: f32, softcap: f32, window: u32, chunk: u32, nSplits: u32 };
+		@group(0) @binding(0) var<uniform> p: AP;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> k: array<f32>;
+		@group(0) @binding(3) var<storage, read> v: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> part: array<f32>;
+		var<workgroup> qs: array<f32, 512>;
+		var<workgroup> sc: array<f32, 64>;
+		var<workgroup> red: array<f32, 64>;
+		fn score(dot: f32) -> f32 {
+			let s = dot * p.scale;
+			return select(s, p.softcap * tanh(s / p.softcap), p.softcap > 0.0);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = wid.x;
+			let sp = wid.y;
+			let lane = lid.x;
+			let t = idx / p.nHeads;
+			let h = idx % p.nHeads;
+			let hd = p.headDim;
+			let kvh = h / (p.nHeads / p.nKvHeads);
+			let qBase = (t * p.nHeads + h) * hd;
+			let last = p.pastLen + t;
+			var jStart = 0u;
+			if (p.window > 0u && last + 1u > p.window) { jStart = last + 1u - p.window; }
+			let lo = jStart + sp * p.chunk;
+			let hi = min(last + 1u, lo + p.chunk);
+			for (var d = lane; d < hd; d = d + 64u) { qs[d] = q[qBase + d]; }
+			workgroupBarrier();
+			var m = -3.0e38;
+			var denom = 0.0;
+			var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
+			var a4 = 0.0; var a5 = 0.0; var a6 = 0.0; var a7 = 0.0;
+			let vStride = p.nKvHeads * hd;
+			var nChunks = 0u;
+			if (hi > lo) { nChunks = (hi - lo + 63u) / 64u; }
+			for (var c = 0u; c < nChunks; c = c + 1u) {
+				let j = lo + c * 64u + lane;
+				var s = -3.0e38;
+				if (j < hi) {
+					let kB = (j * p.nKvHeads + kvh) * hd;
+					var qk = 0.0;
+					for (var d = 0u; d < hd; d = d + 4u) {
+						qk = qk + dot(vec4<f32>(qs[d], qs[d + 1u], qs[d + 2u], qs[d + 3u]), vec4<f32>(k[kB + d], k[kB + d + 1u], k[kB + d + 2u], k[kB + d + 3u]));
+					}
+					s = score(qk);
+				}
+				red[lane] = s;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = max(red[lane], red[lane + off]); }
+					workgroupBarrier();
+				}
+				let newM = max(m, red[0]);
+				workgroupBarrier();
+				let e = select(0.0, exp(s - newM), j < hi);
+				sc[lane] = e;
+				red[lane] = e;
+				workgroupBarrier();
+				for (var off = 32u; off > 0u; off = off >> 1u) {
+					if (lane < off) { red[lane] = red[lane] + red[lane + off]; }
+					workgroupBarrier();
+				}
+				let alpha = exp(m - newM);
+				denom = denom * alpha + red[0];
+				m = newM;
+				let nValid = min(64u, hi - lo - c * 64u);
+				let vRow0 = ((lo + c * 64u) * p.nKvHeads + kvh) * hd + lane;
+				a0 = a0 * alpha; a1 = a1 * alpha; a2 = a2 * alpha; a3 = a3 * alpha;
+				a4 = a4 * alpha; a5 = a5 * alpha; a6 = a6 * alpha; a7 = a7 * alpha;
+				for (var i = 0u; i < nValid; i = i + 1u) {
+					let w = sc[i];
+					let b = vRow0 + i * vStride;
+					if (lane < hd) { a0 = a0 + w * v[b]; }
+					if (lane + 64u < hd) { a1 = a1 + w * v[b + 64u]; }
+					if (lane + 128u < hd) { a2 = a2 + w * v[b + 128u]; }
+					if (lane + 192u < hd) { a3 = a3 + w * v[b + 192u]; }
+					if (lane + 256u < hd) { a4 = a4 + w * v[b + 256u]; }
+					if (lane + 320u < hd) { a5 = a5 + w * v[b + 320u]; }
+					if (lane + 384u < hd) { a6 = a6 + w * v[b + 384u]; }
+					if (lane + 448u < hd) { a7 = a7 + w * v[b + 448u]; }
+				}
+				workgroupBarrier();
+			}
+			let pb = (idx * p.nSplits + sp) * (hd + 2u) + 2u;
+			if (lane == 0u) { part[pb - 2u] = m; part[pb - 1u] = denom; }
+			if (lane < hd) { part[pb + lane] = a0; }
+			if (lane + 64u < hd) { part[pb + lane + 64u] = a1; }
+			if (lane + 128u < hd) { part[pb + lane + 128u] = a2; }
+			if (lane + 192u < hd) { part[pb + lane + 192u] = a3; }
+			if (lane + 256u < hd) { part[pb + lane + 256u] = a4; }
+			if (lane + 320u < hd) { part[pb + lane + 320u] = a5; }
+			if (lane + 384u < hd) { part[pb + lane + 384u] = a6; }
+			if (lane + 448u < hd) { part[pb + lane + 448u] = a7; }
+		}`,attention_split_combine:`
+		struct CP { nHeads: u32, headDim: u32, nSplits: u32, nTokens: u32 };
+		@group(0) @binding(0) var<uniform> p: CP;
+		@group(0) @binding(1) var<storage, read> part: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(128)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = wid.x;
+			let hd = p.headDim;
+			let stride = hd + 2u;
+			let base = idx * p.nSplits * stride;
+			var mx = -3.0e38;
+			for (var s = 0u; s < p.nSplits; s = s + 1u) { mx = max(mx, part[base + s * stride]); }
+			var den = 0.0;
+			for (var s = 0u; s < p.nSplits; s = s + 1u) {
+				let b = base + s * stride;
+				den = den + exp(part[b] - mx) * part[b + 1u];
+			}
+			let inv = 1.0 / den;
+			for (var d = lid.x; d < hd; d = d + 128u) {
+				var num = 0.0;
+				for (var s = 0u; s < p.nSplits; s = s + 1u) {
+					let b = base + s * stride;
+					num = num + exp(part[b] - mx) * part[b + 2u + d];
+				}
+				o[idx * hd + d] = num * inv;
+			}
+		}`}});var ea,ta=V(()=>{"use strict";ea={rope:`
+		struct RP { rows: u32, headDim: u32, nHeads: u32, pastLen: u32, base: f32, interleaved: u32 };
+		@group(0) @binding(0) var<uniform> p: RP;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let r = gid.x;
+			if (r >= p.rows) { return; }
+			let half = p.headDim / 2u;
+			let pos = f32(p.pastLen + r / p.nHeads);
+			let base = r * p.headDim;
+			let inter = p.interleaved == 1u;
+			for (var i = 0u; i < half; i = i + 1u) {
+				let freq = pos / pow(p.base, (2.0 * f32(i)) / f32(p.headDim));
+				let c = cos(freq); let s = sin(freq);
+				let j0 = select(base + i, base + 2u * i, inter);
+				let j1 = select(base + i + half, base + 2u * i + 1u, inter);
+				let x0 = x[j0];
+				let x1 = x[j1];
+				o[j0] = x0 * c - x1 * s;
+				o[j1] = x1 * c + x0 * s;
+			}
+		}`,rope_factors:`
+		struct RP { rows: u32, headDim: u32, nHeads: u32, pastLen: u32, base: f32, interleaved: u32 };
+		@group(0) @binding(0) var<uniform> p: RP;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> ff: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let r = gid.x;
+			if (r >= p.rows) { return; }
+			let half = p.headDim / 2u;
+			let pos = f32(p.pastLen + r / p.nHeads);
+			let base = r * p.headDim;
+			let inter = p.interleaved == 1u;
+			for (var i = 0u; i < half; i = i + 1u) {
+				let freq = pos / (pow(p.base, (2.0 * f32(i)) / f32(p.headDim)) * ff[i]);
+				let c = cos(freq); let s = sin(freq);
+				let j0 = select(base + i, base + 2u * i, inter);
+				let j1 = select(base + i + half, base + 2u * i + 1u, inter);
+				let x0 = x[j0];
+				let x1 = x[j1];
+				o[j0] = x0 * c - x1 * s;
+				o[j1] = x1 * c + x0 * s;
+			}
+		}`,rope_mrope:`
+		struct RP { rows: u32, headDim: u32, nHeads: u32, c0: u32, c1: u32, base: f32 };
+		@group(0) @binding(0) var<uniform> p: RP;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> pos: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let r = gid.x;
+			if (r >= p.rows) { return; }
+			let half = p.headDim / 2u;
+			let tok = r / p.nHeads;
+			let base = r * p.headDim;
+			for (var i = 0u; i < half; i = i + 1u) {
+				let axis = select(select(2u, 1u, i < p.c1), 0u, i < p.c0);
+				let posI = f32(pos[tok * 3u + axis]);
+				let freq = posI / pow(p.base, (2.0 * f32(i)) / f32(p.headDim));
+				let c = cos(freq); let s = sin(freq);
+				let x0 = x[base + i];
+				let x1 = x[base + i + half];
+				o[base + i]        = x0 * c - x1 * s;
+				o[base + i + half] = x1 * c + x0 * s;
+			}
+		}`,rope_2d:`
+		struct RP { rows: u32, headDim: u32, nHeads: u32, pad: u32, base: f32 };
+		@group(0) @binding(0) var<uniform> p: RP;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> pos: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let r = gid.x;
+			if (r >= p.rows) { return; }
+			let half = p.headDim / 2u;
+			let quarter = half / 2u;
+			let pIdx = r / p.nHeads; // index du patch (\xAB patch \xBB est un mot r\xE9serv\xE9 WGSL)
+			let hPos = f32(pos[pIdx * 2u]);
+			let wPos = f32(pos[pIdx * 2u + 1u]);
+			let base = r * p.headDim;
+			for (var i = 0u; i < half; i = i + 1u) {
+				let isH = i < quarter;
+				let j = select(i - quarter, i, isH);
+				let posI = select(wPos, hPos, isH);
+				let freq = posI / pow(p.base, f32(j) / f32(quarter));
+				let c = cos(freq); let s = sin(freq);
+				let x0 = x[base + i];
+				let x1 = x[base + i + half];
+				o[base + i]        = x0 * c - x1 * s;
+				o[base + i + half] = x1 * c + x0 * s;
+			}
+		}`,rope_partial:`
+		struct RP { rows: u32, headDim: u32, nHeads: u32, pastLen: u32, base: f32, nRot: u32 };
+		@group(0) @binding(0) var<uniform> p: RP;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let r = gid.x;
+			if (r >= p.rows) { return; }
+			let half = p.nRot / 2u;
+			let pos = f32(p.pastLen + r / p.nHeads);
+			let base = r * p.headDim;
+			for (var i = 0u; i < half; i = i + 1u) {
+				let freq = pos / pow(p.base, (2.0 * f32(i)) / f32(p.nRot));
+				let c = cos(freq); let s = sin(freq);
+				let x0 = x[base + i]; let x1 = x[base + i + half];
+				o[base + i] = x0 * c - x1 * s;
+				o[base + i + half] = x1 * c + x0 * s;
+			}
+			for (var i = p.nRot; i < p.headDim; i = i + 1u) { o[base + i] = x[base + i]; }
+		}`}});var ra,na=V(()=>{"use strict";ra={rmsnorm:`
+		struct P { rows: u32, dim: u32, eps: f32, onePlus: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> w: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let r = gid.x;
+			if (r >= p.rows) { return; }
+			var ss = 0.0;
+			for (var i = 0u; i < p.dim; i = i + 1u) { let v = x[r * p.dim + i]; ss = ss + v * v; }
+			let inv = 1.0 / sqrt(ss / f32(p.dim) + p.eps);
+			for (var i = 0u; i < p.dim; i = i + 1u) {
+				// Gemma scales by (1 + w) instead of w; onePlus selects the convention.
+				let g = select(w[i], 1.0 + w[i], p.onePlus == 1u);
+				o[r * p.dim + i] = x[r * p.dim + i] * inv * g;
+			}
+		}`,rmsnorm_vec:`
+		struct P { rows: u32, dim: u32, eps: f32, onePlus: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> w: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		var<workgroup> part: array<f32, 256>;
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let r = wid.x;
+			let tid = lid.x;
+			let base = r * p.dim;
+			var ss = 0.0;
+			// (r < p.rows) est UNIFORME dans le workgroup (r vient de workgroup_id) : les barri\xE8res
+			// restent en flux uniforme m\xEAme quand le dernier workgroup d\xE9passe le nombre de lignes.
+			if (r < p.rows) {
+				for (var i = tid; i < p.dim; i = i + 256u) { let v = x[base + i]; ss = ss + v * v; }
+			}
+			part[tid] = ss;
+			workgroupBarrier();
+			for (var stride = 128u; stride > 0u; stride = stride >> 1u) {
+				if (tid < stride) { part[tid] = part[tid] + part[tid + stride]; }
+				workgroupBarrier();
+			}
+			if (r >= p.rows) { return; }
+			let inv = 1.0 / sqrt(part[0] / f32(p.dim) + p.eps);
+			for (var i = tid; i < p.dim; i = i + 256u) {
+				// Gemma scales by (1 + w) instead of w; onePlus selects the convention.
+				let g = select(w[i], 1.0 + w[i], p.onePlus == 1u);
+				o[base + i] = x[base + i] * inv * g;
+			}
+		}`,rmsnorm_vec_subgroup:`
+		enable subgroups;
+		struct P { rows: u32, dim: u32, eps: f32, onePlus: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> w: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		var<workgroup> part: array<f32, 64>;
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(subgroup_invocation_id) sgi: u32, @builtin(subgroup_size) sgs: u32) {
+			let r = wid.x;
+			let tid = lid.x;
+			let base = r * p.dim;
+			var ss = 0.0;
+			if (r < p.rows) {
+				for (var i = tid; i < p.dim; i = i + 256u) { let v = x[base + i]; ss = ss + v * v; }
+			}
+			let sg_sum = subgroupAdd(ss);
+			let num_sg = min((256u + sgs - 1u) / sgs, 64u);
+			let sg_id = tid / sgs;
+			if (sgi == 0u && sg_id < 64u) {
+				part[sg_id] = sg_sum;
+			}
+			workgroupBarrier();
+			// Somme des partielles. Un seul subgroupAdd ne suffit PAS quand il y a plus de sous-groupes
+			// que de voies dans un sous-groupe (sgs=4 \u2192 64 partielles pour 4 voies) : chaque voie cumule
+			// donc d'abord sa tranche \xE0 pas fixe, puis le sous-groupe r\xE9duit \u2014 correct pour tout sgs.
+			var acc = 0.0;
+			for (var k = sgi; k < num_sg; k = k + sgs) { acc = acc + part[k]; }
+			let total_ss = subgroupAdd(acc);
+			if (r >= p.rows) { return; }
+			let inv = 1.0 / sqrt(total_ss / f32(p.dim) + p.eps);
+			for (var i = tid; i < p.dim; i = i + 256u) {
+				let g = select(w[i], 1.0 + w[i], p.onePlus == 1u);
+				o[base + i] = x[base + i] * inv * g;
+			}
+		}`}});var aa,ia=V(()=>{"use strict";aa={mul:`
+		@group(0) @binding(0) var<storage, read> a: array<f32>;
+		@group(0) @binding(1) var<storage, read> b: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= arrayLength(&o)) { return; }
+			o[i] = a[i] * b[i];
+		}`,sigmoid:`
+		@group(0) @binding(0) var<storage, read> x: array<f32>;
+		@group(0) @binding(1) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= arrayLength(&o)) { return; }
+			o[i] = 1.0 / (1.0 + exp(-x[i]));
+		}`,tanh_act:`
+		@group(0) @binding(0) var<storage, read> x: array<f32>;
+		@group(0) @binding(1) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= arrayLength(&o)) { return; }
+			o[i] = tanh(clamp(x[i], -20.0, 20.0));
+		}`,sqrelu:`
+		@group(0) @binding(0) var<storage, read> x: array<f32>;
+		@group(0) @binding(1) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= arrayLength(&o)) { return; }
+			let v = max(x[i], 0.0);
+			o[i] = v * v;
+		}`,swiglu:`
+		@group(0) @binding(0) var<storage, read> a: array<f32>;
+		@group(0) @binding(1) var<storage, read> b: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;  // 2-D workgroup grid \u2192 flat index (no dim > 65535)
+			if (i >= arrayLength(&o)) { return; }
+			let v = a[i];
+			o[i] = (v / (1.0 + exp(-v))) * b[i];
+		}`,geglu:`
+		@group(0) @binding(0) var<storage, read> a: array<f32>;
+		@group(0) @binding(1) var<storage, read> b: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;  // 2-D workgroup grid \u2192 flat index (no dim > 65535)
+			if (i >= arrayLength(&o)) { return; }
+			let v = a[i];
+			// tanh-approx GELU: 0.5\xB7v\xB7(1 + tanh(\u221A(2/\u03C0)\xB7(v + 0.044715\xB7v\xB3)))
+			// Clamp l'argument du tanh : pour v\u224810 l'argument atteint ~45, et les drivers qui calculent
+			// tanh via (exp(2x)\u22121)/(exp(2x)+1) d\xE9bordent f32 (exp(90)>3.4e38 \u2192 inf/inf = NaN). tanh est
+			// satur\xE9 (tanh(20)=1.0 en f32) donc clamper \xE0 \xB120 est exact et tue le NaN (bug Gemma geglu).
+			let arg = clamp(0.7978845608 * (v + 0.044715 * v * v * v), -20.0, 20.0);
+			let gelu = 0.5 * v * (1.0 + tanh(arg));
+			o[i] = gelu * b[i];
+		}`,add:`
+		@group(0) @binding(0) var<storage, read> a: array<f32>;
+		@group(0) @binding(1) var<storage, read> b: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;  // 2-D workgroup grid \u2192 flat index (no dim > 65535)
+			if (i >= arrayLength(&o)) { return; }
+			o[i] = a[i] + b[i];
+		}`,scale:`
+		struct SP { n: u32, s: f32 };
+		@group(0) @binding(0) var<uniform> p: SP;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= p.n) { return; }
+			o[i] = x[i] * p.s;
+		}`,head_gate:`
+		struct HG { n: u32, hd: u32 };
+		@group(0) @binding(0) var<uniform> p: HG;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> g: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= p.n) { return; }
+			o[i] = x[i] / (1.0 + exp(-g[i / p.hd]));
+		}`,addbias:`
+		struct BP { rows: u32, cols: u32 };
+		@group(0) @binding(0) var<uniform> p: BP;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> bias: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;  // 2-D workgroup grid \u2192 flat index (no dim > 65535)
+			if (i >= p.rows * p.cols) { return; }
+			o[i] = x[i] + bias[i % p.cols];
+		}`}});var sa,oa=V(()=>{"use strict";sa={f16_to_f32:`
+		struct P { n: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> src: array<u32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x; // one u32 word = 2 halves
+			let base = i * 2u;
+			if (base >= p.n) { return; }
+			let v = unpack2x16float(src[i]);
+			o[base] = v.x;
+			if (base + 1u < p.n) { o[base + 1u] = v.y; }
+		}`,packf16:`
+		struct P { nPairs: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> src: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> dst: array<u32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= p.nPairs) { return; }
+			dst[i] = pack2x16float(vec2<f32>(src[i * 2u], src[i * 2u + 1u]));
+		}`,quantize_q8:`
+		struct QP { nGroups: u32 };
+		@group(0) @binding(0) var<uniform> p: QP;
+		@group(0) @binding(1) var<storage, read> src: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> scales: array<atomic<u32>>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let g = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (g >= p.nGroups) { return; }
+			let base = g * 32u;
+			var amax = 0.0;
+			for (var d = 0u; d < 32u; d = d + 1u) { amax = max(amax, abs(src[base + d])); }
+			let scale = select(amax / 127.0, 1e-8, amax == 0.0);
+			// low 16 bits of pack2x16float(scale,0) = the f16 bits of scale.
+			let bits = pack2x16float(vec2<f32>(scale, 0.0)) & 0xFFFFu;
+			atomicOr(&scales[g >> 1u], bits << ((g & 1u) * 16u));
+			// Quantize against the f16-DECODED scale (what the matmul dequantizes with + what the CPU
+			// codec uses) \u2014 not the raw f32 scale, else quantize and dequant disagree.
+			var sD = unpack2x16float(bits).x; sD = select(sD, 1e-8, sD == 0.0);
+			let inv = 1.0 / sD;
+			let wb = g * 8u;
+			for (var w = 0u; w < 8u; w = w + 1u) {
+				var word = 0u;
+				for (var b = 0u; b < 4u; b = b + 1u) {
+					var q = i32(round(src[base + w * 4u + b] * inv));
+					q = clamp(q, -127, 127);
+					word = word | ((u32(q) & 0xFFu) << (b * 8u));
+				}
+				codes[wb + w] = word;
+			}
+		}`,quantize_q4:`
+		struct QP { nGroups: u32 };
+		@group(0) @binding(0) var<uniform> p: QP;
+		@group(0) @binding(1) var<storage, read> src: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> nibbles: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> scales: array<atomic<u32>>;
+		@group(0) @binding(4) var<storage, read_write> mins: array<atomic<u32>>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let g = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (g >= p.nGroups) { return; }
+			let base = g * 32u;
+			var mn = src[base]; var mx = src[base];
+			for (var d = 1u; d < 32u; d = d + 1u) { let v = src[base + d]; mn = min(mn, v); mx = max(mx, v); }
+			let scale = select((mx - mn) / 15.0, 1e-8, mx == mn);
+			let sBits = pack2x16float(vec2<f32>(scale, 0.0)) & 0xFFFFu;
+			let mBits = pack2x16float(vec2<f32>(mn, 0.0)) & 0xFFFFu;
+			atomicOr(&scales[g >> 1u], sBits << ((g & 1u) * 16u));
+			atomicOr(&mins[g >> 1u], mBits << ((g & 1u) * 16u));
+			var sD = unpack2x16float(sBits).x; sD = select(sD, 1e-8, sD == 0.0);
+			let mD = unpack2x16float(mBits).x;
+			let inv = 1.0 / sD;
+			let wb = g * 4u;
+			for (var w = 0u; w < 4u; w = w + 1u) {
+				var word = 0u;
+				for (var h = 0u; h < 4u; h = h + 1u) {
+					let ci = (w * 4u + h) * 2u; // group-local even code index
+					var q0 = i32(round((src[base + ci] - mD) * inv)); q0 = clamp(q0, 0, 15);
+					var q1 = i32(round((src[base + ci + 1u] - mD) * inv)); q1 = clamp(q1, 0, 15);
+					word = word | ((u32(q0) | (u32(q1) << 4u)) << (h * 8u));
+				}
+				nibbles[wb + w] = word;
+			}
+		}`,dequant_q4k:`
+		struct DQ { nBlocks: u32 };
+		@group(0) @binding(0) var<uniform> p: DQ;
+		@group(0) @binding(1) var<storage, read> q: array<u32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+
+		fn f16(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u;
+			let e = (h >> 10u) & 0x1Fu;
+			let m = h & 0x3FFu;
+			var val: f32;
+			if (e == 0u) {
+				val = f32(m) * 5.9604645e-8;               // 2^-24 (subnormal)
+			} else if (e == 31u) {
+				val = 65504.0;                              // clamp inf/nan (shouldn't occur)
+			} else {
+				val = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0);
+			}
+			return select(val, -val, s == 1u);
+		}
+
+		// Byte k (0..143) of the super-block at u32 index base (36 u32 per block).
+		fn byteAt(base: u32, k: u32) -> u32 {
+			let word = q[base + (k >> 2u)];
+			return (word >> ((k & 3u) * 8u)) & 0xFFu;
+		}
+
+		// get_scale_min_k4: returns (6-bit scale, 6-bit min) for sub-block j (0..7).
+		// scales[12] live at byte offset 4 within the block.
+		fn scaleMin(base: u32, j: u32) -> vec2<f32> {
+			var d6: u32; var m6: u32;
+			if (j < 4u) {
+				d6 = byteAt(base, 4u + j) & 63u;
+				m6 = byteAt(base, 4u + j + 4u) & 63u;
+			} else {
+				d6 = (byteAt(base, 4u + j + 4u) & 0xFu) | ((byteAt(base, 4u + j - 4u) >> 6u) << 4u);
+				m6 = (byteAt(base, 4u + j + 4u) >> 4u) | ((byteAt(base, 4u + j) >> 6u) << 4u);
+			}
+			return vec2<f32>(f32(d6), f32(m6));
+		}
+
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let blk = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (blk >= p.nBlocks) { return; }
+			let base = blk * 36u;
+			let d = f16(q[base] & 0xFFFFu);
+			let dmin = f16((q[base] >> 16u) & 0xFFFFu);
+			let outBase = blk * 256u;
+			var is = 0u;
+			var qsOff = 0u;
+			for (var j = 0u; j < 256u; j = j + 64u) {
+				let a = scaleMin(base, is);
+				let d1 = d * a.x; let m1 = dmin * a.y;
+				let b = scaleMin(base, is + 1u);
+				let d2 = d * b.x; let m2 = dmin * b.y;
+				for (var l = 0u; l < 32u; l = l + 1u) {
+					let v = byteAt(base, 16u + qsOff + l);
+					o[outBase + j + l]        = d1 * f32(v & 0xFu) - m1;
+					o[outBase + j + 32u + l]  = d2 * f32(v >> 4u) - m2;
+				}
+				qsOff = qsOff + 32u;
+				is = is + 2u;
+			}
+		}`,dequant_q8_0:`
+		struct DQ { nBlocks: u32 };
+		@group(0) @binding(0) var<uniform> p: DQ;
+		@group(0) @binding(1) var<storage, read> q: array<u32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		fn gb(i: u32) -> u32 { return (q[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu; }
+		fn f16(h: u32) -> f32 {
+			let s=(h>>15u)&1u; let e=(h>>10u)&0x1Fu; let m=h&0x3FFu; var v:f32;
+			if(e==0u){v=f32(m)*5.9604645e-8;}else if(e==31u){v=65504.0;}else{v=(1.0+f32(m)/1024.0)*pow(2.0,f32(e)-15.0);}
+			return select(v,-v,s==1u);
+		}
+		fn si8(b: u32) -> f32 { let s=i32(b); return f32(select(s, s-256, s>127)); }
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let blk=(wid.y*nwg.x+wid.x)*64u+lid.x; if(blk>=p.nBlocks){return;}
+			let base=blk*34u; let d=f16(gb(base)|(gb(base+1u)<<8u)); let ob=blk*32u;
+			for(var l=0u;l<32u;l=l+1u){ o[ob+l]=d*si8(gb(base+2u+l)); }
+		}`,dequant_q5_0:`
+		struct DQ { nBlocks: u32 };
+		@group(0) @binding(0) var<uniform> p: DQ;
+		@group(0) @binding(1) var<storage, read> q: array<u32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		fn gb(i: u32) -> u32 { return (q[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu; }
+		fn f16(h: u32) -> f32 {
+			let s=(h>>15u)&1u; let e=(h>>10u)&0x1Fu; let m=h&0x3FFu; var v:f32;
+			if(e==0u){v=f32(m)*5.9604645e-8;}else if(e==31u){v=65504.0;}else{v=(1.0+f32(m)/1024.0)*pow(2.0,f32(e)-15.0);}
+			return select(v,-v,s==1u);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let blk=(wid.y*nwg.x+wid.x)*64u+lid.x; if(blk>=p.nBlocks){return;}
+			let base=blk*22u;
+			let d=f16(gb(base)|(gb(base+1u)<<8u));
+			let qh=gb(base+2u)|(gb(base+3u)<<8u)|(gb(base+4u)<<16u)|(gb(base+5u)<<24u);
+			let ob=blk*32u;
+			for(var j=0u;j<16u;j=j+1u){
+				let qsj=gb(base+6u+j);
+				let xh0=((qh>>j)<<4u)&0x10u;
+				let xh1=(qh>>(j+12u))&0x10u;
+				o[ob+j]      = d*f32(i32((qsj&0xFu)|xh0)-16);
+				o[ob+j+16u]  = d*f32(i32((qsj>>4u)|xh1)-16);
+			}
+		}`,dequant_q4_0:`
+		struct DQ { nBlocks: u32 };
+		@group(0) @binding(0) var<uniform> p: DQ;
+		@group(0) @binding(1) var<storage, read> q: array<u32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		fn gb(i: u32) -> u32 { return (q[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu; }
+		fn f16(h: u32) -> f32 {
+			let s=(h>>15u)&1u; let e=(h>>10u)&0x1Fu; let m=h&0x3FFu; var v:f32;
+			if(e==0u){v=f32(m)*5.9604645e-8;}else if(e==31u){v=65504.0;}else{v=(1.0+f32(m)/1024.0)*pow(2.0,f32(e)-15.0);}
+			return select(v,-v,s==1u);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let blk=(wid.y*nwg.x+wid.x)*64u+lid.x; if(blk>=p.nBlocks){return;}
+			let base=blk*18u;
+			let d=f16(gb(base)|(gb(base+1u)<<8u));
+			let ob=blk*32u;
+			for(var j=0u;j<16u;j=j+1u){
+				let qsj=gb(base+2u+j);
+				o[ob+j]     = d*f32(i32(qsj&0xFu)-8);
+				o[ob+j+16u] = d*f32(i32(qsj>>4u)-8);
+			}
+		}`,dequant_pq2_0:`
+		struct DQ { nBlocks: u32 };
+		@group(0) @binding(0) var<uniform> p: DQ;
+		@group(0) @binding(1) var<storage, read> q: array<u32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		fn gb(i: u32) -> u32 { return (q[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu; }
+		fn f16(h: u32) -> f32 {
+			let s=(h>>15u)&1u; let e=(h>>10u)&0x1Fu; let m=h&0x3FFu; var v:f32;
+			if(e==0u){v=f32(m)*5.9604645e-8;}else if(e==31u){v=65504.0;}else{v=(1.0+f32(m)/1024.0)*pow(2.0,f32(e)-15.0);}
+			return select(v,-v,s==1u);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let blk=(wid.y*nwg.x+wid.x)*64u+lid.x; if(blk>=p.nBlocks){return;}
+			let base=blk*34u;
+			let d=f16(gb(base)|(gb(base+1u)<<8u));
+			let ob=blk*128u;
+			for(var b=0u;b<32u;b=b+1u){
+				let qb=gb(base+2u+b);
+				for(var k=0u;k<4u;k=k+1u){ o[ob+b*4u+k]=d*f32(i32((qb>>(k*2u))&3u)-1); }
+			}
+		}`,dequant_q5k:`
+		struct DQ { nBlocks: u32 };
+		@group(0) @binding(0) var<uniform> p: DQ;
+		@group(0) @binding(1) var<storage, read> q: array<u32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		fn f16(h: u32) -> f32 {
+			let s=(h>>15u)&1u; let e=(h>>10u)&0x1Fu; let m=h&0x3FFu; var v:f32;
+			if(e==0u){v=f32(m)*5.9604645e-8;}else if(e==31u){v=65504.0;}else{v=(1.0+f32(m)/1024.0)*pow(2.0,f32(e)-15.0);}
+			return select(v,-v,s==1u);
+		}
+		fn byteAt(base: u32, k: u32) -> u32 { let word = q[base + (k >> 2u)]; return (word >> ((k & 3u) * 8u)) & 0xFFu; }
+		fn scaleMin(base: u32, j: u32) -> vec2<f32> {
+			var d6: u32; var m6: u32;
+			if (j < 4u) {
+				d6 = byteAt(base, 4u + j) & 63u;
+				m6 = byteAt(base, 4u + j + 4u) & 63u;
+			} else {
+				d6 = (byteAt(base, 4u + j + 4u) & 0xFu) | ((byteAt(base, 4u + j - 4u) >> 6u) << 4u);
+				m6 = (byteAt(base, 4u + j + 4u) >> 4u) | ((byteAt(base, 4u + j) >> 6u) << 4u);
+			}
+			return vec2<f32>(f32(d6), f32(m6));
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let blk = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (blk >= p.nBlocks) { return; }
+			let base = blk * 44u; // 176 bytes
+			let d = f16(q[base] & 0xFFFFu);
+			let dmin = f16((q[base] >> 16u) & 0xFFFFu);
+			let outBase = blk * 256u;
+			var is = 0u; var qsOff = 0u; var u1 = 1u; var u2 = 2u;
+			for (var j = 0u; j < 256u; j = j + 64u) {
+				let a = scaleMin(base, is);   let d1 = d * a.x; let m1 = dmin * a.y;
+				let b = scaleMin(base, is + 1u); let d2 = d * b.x; let m2 = dmin * b.y;
+				for (var l = 0u; l < 32u; l = l + 1u) {
+					let ql = byteAt(base, 48u + qsOff + l);
+					let qhl = byteAt(base, 16u + l);
+					let hi1 = select(0u, 16u, (qhl & u1) != 0u);
+					let hi2 = select(0u, 16u, (qhl & u2) != 0u);
+					o[outBase + j + l]       = d1 * f32((ql & 0xFu) + hi1) - m1;
+					o[outBase + j + 32u + l] = d2 * f32((ql >> 4u) + hi2) - m2;
+				}
+				qsOff = qsOff + 32u; is = is + 2u; u1 = u1 << 2u; u2 = u2 << 2u;
+			}
+		}`,dequant_q6k:`
+		struct DQ { nBlocks: u32 };
+		@group(0) @binding(0) var<uniform> p: DQ;
+		@group(0) @binding(1) var<storage, read> q: array<u32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		fn gb(i: u32) -> u32 { return (q[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu; }
+		fn f16(h: u32) -> f32 {
+			let s=(h>>15u)&1u; let e=(h>>10u)&0x1Fu; let m=h&0x3FFu; var v:f32;
+			if(e==0u){v=f32(m)*5.9604645e-8;}else if(e==31u){v=65504.0;}else{v=(1.0+f32(m)/1024.0)*pow(2.0,f32(e)-15.0);}
+			return select(v,-v,s==1u);
+		}
+		fn si8(b: u32) -> f32 { let s=i32(b); return f32(select(s, s-256, s>127)); }
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let blk=(wid.y*nwg.x+wid.x)*64u+lid.x; if(blk>=p.nBlocks){return;}
+			let base=blk*210u;
+			let d=f16(gb(base+208u)|(gb(base+209u)<<8u));
+			let ob=blk*256u;
+			for(var half=0u;half<2u;half=half+1u){
+				let qlB=base+half*64u;
+				let qhB=base+128u+half*32u;
+				let scB=base+192u+half*8u;
+				let outB=ob+half*128u;
+				for(var l=0u;l<32u;l=l+1u){
+					let is=l/16u;
+					let qll=gb(qlB+l); let qll32=gb(qlB+l+32u); let qhl=gb(qhB+l);
+					let q1=i32((qll&0xFu)|(((qhl>>0u)&3u)<<4u))-32;
+					let q2=i32((qll32&0xFu)|(((qhl>>2u)&3u)<<4u))-32;
+					let q3=i32((qll>>4u)|(((qhl>>4u)&3u)<<4u))-32;
+					let q4=i32((qll32>>4u)|(((qhl>>6u)&3u)<<4u))-32;
+					o[outB+l]     = d*si8(gb(scB+is+0u))*f32(q1);
+					o[outB+l+32u] = d*si8(gb(scB+is+2u))*f32(q2);
+					o[outB+l+64u] = d*si8(gb(scB+is+4u))*f32(q3);
+					o[outB+l+96u] = d*si8(gb(scB+is+6u))*f32(q4);
+				}
+			}
+		}`,dequant_q3k:`
+		struct DQ { nBlocks: u32 };
+		@group(0) @binding(0) var<uniform> p: DQ;
+		@group(0) @binding(1) var<storage, read> q: array<u32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		fn gb(i: u32) -> u32 { return (q[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu; }
+		fn f16(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u;
+			let e = (h >> 10u) & 0x1Fu;
+			let m = h & 0x3FFu;
+			var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; }
+			else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let blk = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (blk >= p.nBlocks) { return; }
+			let base = blk * 110u;
+			let d = f16(gb(base + 108u) | (gb(base + 109u) << 8u));
+
+			let aux0 = gb(base + 96u)  | (gb(base + 97u) << 8u)  | (gb(base + 98u) << 16u)  | (gb(base + 99u) << 24u);
+			let aux1 = gb(base + 100u) | (gb(base + 101u) << 8u) | (gb(base + 102u) << 16u) | (gb(base + 103u) << 24u);
+			let aux2 = gb(base + 104u) | (gb(base + 105u) << 8u) | (gb(base + 106u) << 16u) | (gb(base + 107u) << 24u);
+
+			let kmask1 = 0x03030303u;
+			let kmask2 = 0x0f0f0f0fu;
+
+			let tmp = aux2;
+			let a2 = ((aux0 >> 4u) & kmask2) | (((tmp >> 4u) & kmask1) << 4u);
+			let a3 = ((aux1 >> 4u) & kmask2) | (((tmp >> 6u) & kmask1) << 4u);
+			let a0 = (aux0 & kmask2) | (((tmp >> 0u) & kmask1) << 4u);
+			let a1 = (aux1 & kmask2) | (((tmp >> 2u) & kmask1) << 4u);
+
+			let outBase = blk * 256u;
+			var is = 0u;
+			var qOffset = base + 32u;
+			let hmOffset = base;
+			var m = 1u;
+
+			for (var n = 0u; n < 256u; n = n + 128u) {
+				var shift = 0u;
+				for (var j = 0u; j < 4u; j = j + 1u) {
+					var w0: u32;
+					if (is < 4u) { w0 = a0; }
+					else if (is < 8u) { w0 = a1; }
+					else if (is < 12u) { w0 = a2; }
+					else { w0 = a3; }
+					let sc0 = f32(i32((w0 >> ((is & 3u) * 8u)) & 0xFFu) - 32);
+					let dl0 = d * sc0;
+					is = is + 1u;
+
+					for (var l = 0u; l < 16u; l = l + 1u) {
+						let qval = (gb(qOffset + l) >> shift) & 3u;
+						let hmBit = gb(hmOffset + l) & m;
+						let hSub = select(4.0, 0.0, hmBit != 0u);
+						o[outBase + n + j * 32u + l] = dl0 * (f32(qval) - hSub);
+					}
+
+					var w1: u32;
+					if (is < 4u) { w1 = a0; }
+					else if (is < 8u) { w1 = a1; }
+					else if (is < 12u) { w1 = a2; }
+					else { w1 = a3; }
+					let sc1 = f32(i32((w1 >> ((is & 3u) * 8u)) & 0xFFu) - 32);
+					let dl1 = d * sc1;
+					is = is + 1u;
+
+					for (var l = 0u; l < 16u; l = l + 1u) {
+						let qval = (gb(qOffset + 16u + l) >> shift) & 3u;
+						let hmBit = gb(hmOffset + 16u + l) & m;
+						let hSub = select(4.0, 0.0, hmBit != 0u);
+						o[outBase + n + j * 32u + 16u + l] = dl1 * (f32(qval) - hSub);
+					}
+
+					shift = shift + 2u;
+					m = m << 1u;
+				}
+				qOffset = qOffset + 32u;
+			}
+		}`,dequant_q4_1:`
+		struct DQ { nBlocks: u32 };
+		@group(0) @binding(0) var<uniform> p: DQ;
+		@group(0) @binding(1) var<storage, read> q: array<u32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		fn gb(i: u32) -> u32 { return (q[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu; }
+		fn f16(h: u32) -> f32 {
+			let s=(h>>15u)&1u; let e=(h>>10u)&0x1Fu; let m=h&0x3FFu; var v:f32;
+			if(e==0u){v=f32(m)*5.9604645e-8;}else if(e==31u){v=65504.0;}else{v=(1.0+f32(m)/1024.0)*pow(2.0,f32(e)-15.0);}
+			return select(v,-v,s==1u);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let blk=(wid.y*nwg.x+wid.x)*64u+lid.x; if(blk>=p.nBlocks){return;}
+			let base=blk*20u;
+			let d=f16(gb(base)|(gb(base+1u)<<8u));
+			let m=f16(gb(base+2u)|(gb(base+3u)<<8u));
+			let ob=blk*32u;
+			for(var j=0u;j<16u;j=j+1u){
+				let qsj=gb(base+4u+j);
+				o[ob+j]     = d*f32(qsj&0xFu) + m;
+				o[ob+j+16u] = d*f32(qsj>>4u) + m;
+			}
+		}`,hadamard_rows:`
+		struct P { T: u32, W: u32, hd: u32, nk: u32, rep: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> sgn: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+		var<workgroup> buf: array<f32, 1024>;
+		fn src(j: u32) -> u32 {
+			if (p.rep <= 1u) { return j; }
+			let hd = j % p.hd;
+			let q = j / p.hd;
+			return hd + p.hd * (q / p.rep + p.nk * (q % p.rep));
+		}
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let b = wid.x;
+			let t = wid.y;
+			for (var r = 0u; r < 4u; r++) {
+				let i = lid.x + r * 256u;
+				let j = b * 1024u + i;
+				buf[i] = x[t * p.W + src(j)] * sgn[j];
+			}
+			workgroupBarrier();
+			for (var h = 1u; h < 1024u; h = h * 2u) {
+				for (var r = 0u; r < 2u; r++) {
+					let k = lid.x + r * 256u;
+					let lo = (k / h) * 2u * h + (k % h);
+					let a = buf[lo];
+					let c = buf[lo + h];
+					buf[lo] = a + c;
+					buf[lo + h] = a - c;
+				}
+				workgroupBarrier();
+			}
+			for (var r = 0u; r < 4u; r++) {
+				let i = lid.x + r * 256u;
+				y[t * p.W + b * 1024u + i] = buf[i] * 0.03125;
+			}
+		}
+	`,hadamard_rows_naive:`
+		struct P { T: u32, W: u32, hd: u32, nk: u32, rep: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> sgn: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+		fn src(j: u32) -> u32 {
+			if (p.rep <= 1u) { return j; }
+			let hd = j % p.hd;
+			let q = j / p.hd;
+			return hd + p.hd * (q / p.rep + p.nk * (q % p.rep));
+		}
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 256u + lid.x;
+			if (idx >= p.T * p.W) { return; }
+			let t = idx / p.W;
+			let j = idx % p.W;
+			let b = j / 1024u;
+			let r = j % 1024u;
+			var acc = 0.0;
+			for (var c = 0u; c < 1024u; c++) {
+				let jc = b * 1024u + c;
+				let v = x[t * p.W + src(jc)] * sgn[jc];
+				acc = acc + select(v, -v, (countOneBits(r & c) & 1u) == 1u);
+			}
+			y[idx] = acc * 0.03125;
+		}
+	`}});var ua,ca=V(()=>{"use strict";ua={softcap_logits:`
+		struct P { n: u32, cap: f32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read_write> logits: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= p.n) { return; }
+			logits[i] = p.cap * tanh(logits[i] / p.cap);
+		}`,penalize_logits:`
+		struct P { n: u32, penalty: f32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> recent: array<u32>;
+		@group(0) @binding(2) var<storage, read_write> logits: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let i = gid.x;
+			if (i >= p.n) { return; }
+			let id = recent[i];
+			let v = logits[id];
+			logits[id] = select(v * p.penalty, v / p.penalty, v > 0.0);
+		}`,top_k_par:`
+		struct P { n: u32, k: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> logits: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> outv: array<u32>;
+		var<workgroup> candV: array<f32, 1024>;
+		var<workgroup> candI: array<u32, 1024>;
+		var<workgroup> redV: array<f32, 128>;
+		var<workgroup> redI: array<u32, 128>;
+		@compute @workgroup_size(128)
+		fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+			let t = lid.x;
+			// \u2500\u2500 Phase 1 : identique \xE0 top_k \u2014 chaque thread garde ses 8 meilleurs sur sa tranche. \u2500\u2500
+			var vs: array<f32, 8>;
+			var ix: array<u32, 8>;
+			for (var j = 0u; j < 8u; j = j + 1u) { vs[j] = -3.4e38; ix[j] = 0u; }
+			var minPos = 0u;
+			for (var i = t; i < p.n; i = i + 128u) {
+				let v = logits[i];
+				if (v > vs[minPos]) {
+					vs[minPos] = v; ix[minPos] = i;
+					minPos = 0u;
+					for (var j = 1u; j < 8u; j = j + 1u) { if (vs[j] < vs[minPos]) { minPos = j; } }
+				}
+			}
+			for (var j = 0u; j < 8u; j = j + 1u) { candV[t * 8u + j] = vs[j]; candI[t * 8u + j] = ix[j]; }
+			workgroupBarrier();
+			// \u2500\u2500 Phase 2 : K passes, le maximum trouv\xE9 PAR R\xC9DUCTION au lieu d'un balayage solitaire. \u2500\u2500
+			for (var r = 0u; r < p.k; r = r + 1u) {
+				var bv = -3.4e38;
+				var bi = 0u;
+				// Chaque thread balaie 8 candidats (foul\xE9e 128), indices CROISSANTS : \xE0 valeur \xE9gale
+				// il garde le plus petit, comme le fait le balayage s\xE9quentiel.
+				for (var c = t; c < 1024u; c = c + 128u) {
+					if (candV[c] > bv) { bv = candV[c]; bi = c; }
+				}
+				redV[t] = bv; redI[t] = bi;
+				workgroupBarrier();
+				for (var s = 64u; s > 0u; s = s >> 1u) {
+					if (t < s) {
+						let o = t + s;
+						if (redV[o] > redV[t] || (redV[o] == redV[t] && redI[o] < redI[t])) { redV[t] = redV[o]; redI[t] = redI[o]; }
+					}
+					workgroupBarrier();
+				}
+				if (t == 0u) {
+					let best = redI[0];
+					outv[r] = candI[best];
+					outv[p.k + r] = bitcast<u32>(redV[0]);
+					candV[best] = -3.4e38;   // retir\xE9 des candidats pour la passe suivante
+				}
+				workgroupBarrier();          // l'\xE9criture ci-dessus doit \xEAtre vue par tous avant la suite
+			}
+		}`,top_k:`
+		struct P { n: u32, k: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> logits: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> outv: array<u32>;
+		var<workgroup> candV: array<f32, 1024>;
+		var<workgroup> candI: array<u32, 1024>;
+		@compute @workgroup_size(128)
+		fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+			let t = lid.x;
+			var vs: array<f32, 8>;
+			var ix: array<u32, 8>;
+			for (var j = 0u; j < 8u; j = j + 1u) { vs[j] = -3.4e38; ix[j] = 0u; }
+			var minPos = 0u;
+			for (var i = t; i < p.n; i = i + 128u) {
+				let v = logits[i];
+				if (v > vs[minPos]) {
+					vs[minPos] = v; ix[minPos] = i;
+					minPos = 0u;
+					for (var j = 1u; j < 8u; j = j + 1u) { if (vs[j] < vs[minPos]) { minPos = j; } }
+				}
+			}
+			for (var j = 0u; j < 8u; j = j + 1u) { candV[t * 8u + j] = vs[j]; candI[t * 8u + j] = ix[j]; }
+			workgroupBarrier();
+			if (t == 0u) {
+				for (var r = 0u; r < p.k; r = r + 1u) {
+					var best = 0u; var bv = -3.4e38;
+					for (var c = 0u; c < 1024u; c = c + 1u) { if (candV[c] > bv) { bv = candV[c]; best = c; } }
+					outv[r] = candI[best];
+					outv[p.k + r] = bitcast<u32>(bv);
+					candV[best] = -3.4e38;
+				}
+			}
+		}`,argmax:`
+		struct P { n: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<u32>;
+		var<workgroup> sVal: array<f32, 256>;
+		var<workgroup> sIdx: array<u32, 256>;
+		@compute @workgroup_size(256)
+		fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+			let tid = lid.x;
+			var bestV = -3.0e38;
+			var bestI = 0u;
+			var i = tid;
+			loop {
+				if (i >= p.n) { break; }
+				let v = x[i];
+				if (v > bestV) { bestV = v; bestI = i; }
+				i = i + 256u;
+			}
+			sVal[tid] = bestV;
+			sIdx[tid] = bestI;
+			workgroupBarrier();
+			var stride = 128u;
+			loop {
+				if (stride == 0u) { break; }
+				if (tid < stride) {
+					if (sVal[tid + stride] > sVal[tid]) {
+						sVal[tid] = sVal[tid + stride];
+						sIdx[tid] = sIdx[tid + stride];
+					}
+				}
+				workgroupBarrier();
+				stride = stride / 2u;
+			}
+			if (tid == 0u) { o[0] = sIdx[0]; }
+		}`}});var la,fa=V(()=>{"use strict";la={moe_route:`
+		struct P { T: u32, E: u32, K: u32, scale: f32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> lg: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> ids: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> w: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let t = gid.x;
+			if (t >= p.T) { return; }
+			var sel: array<u32, 16>;
+			var val: array<f32, 16>;
+			for (var j = 0u; j < p.K; j = j + 1u) {
+				var best = 0xFFFFFFFFu; var bv = -3.4e38;
+				for (var i = 0u; i < p.E; i = i + 1u) {
+					var taken = false;
+					for (var q = 0u; q < j; q = q + 1u) { if (sel[q] == i) { taken = true; } }
+					let v = lg[t * p.E + i];
+					if (!taken && (best == 0xFFFFFFFFu || v > bv)) { best = i; bv = v; }
+				}
+				sel[j] = best; val[j] = bv;
+			}
+			var sum = 0.0;
+			let mx = val[0];
+			for (var j = 0u; j < p.K; j = j + 1u) { val[j] = exp(val[j] - mx); sum = sum + val[j]; }
+			for (var j = 0u; j < p.K; j = j + 1u) {
+				ids[t * p.K + j] = sel[j];
+				w[t * p.K + j] = val[j] / sum * p.scale;
+			}
+		}`,moe_sum:`
+		struct P { T: u32, K: u32, d: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> y: array<f32>;
+		@group(0) @binding(2) var<storage, read> w: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (idx >= p.T * p.d) { return; }
+			let t = idx / p.d; let i = idx % p.d;
+			var acc = 0.0;
+			for (var j = 0u; j < p.K; j = j + 1u) { acc = acc + y[(t * p.K + j) * p.d + i] * w[t * p.K + j]; }
+			o[idx] = acc;
+		}`}});var da,pa=V(()=>{"use strict";da={rwkv_token_shift:`
+		struct Dims { d: u32 };
+		@group(0) @binding(0) var<uniform> dm: Dims;
+		@group(0) @binding(1) var<storage, read> ln: array<f32>;
+		@group(0) @binding(2) var<storage, read> prev: array<f32>;
+		@group(0) @binding(3) var<storage, read> lerp: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let idx = gid.x; let D = dm.d;
+			if (idx >= D * 6u) { return; }
+			let i = idx % D;
+			out[idx] = ln[i] + (prev[i] - ln[i]) * lerp[idx];
+		}`,rwkv_wkv7:`
+		struct Dims { h: u32, n: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> r: array<f32>;
+		@group(0) @binding(2) var<storage, read> w: array<f32>;
+		@group(0) @binding(3) var<storage, read> k: array<f32>;
+		@group(0) @binding(4) var<storage, read> v: array<f32>;
+		@group(0) @binding(5) var<storage, read> a: array<f32>;
+		@group(0) @binding(6) var<storage, read> b: array<f32>;
+		@group(0) @binding(7) var<storage, read_write> S: array<f32>;
+		@group(0) @binding(8) var<storage, read_write> y: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let n = d.n;
+			let idx = gid.x;              // (t\xEAte, i) aplati
+			if (idx >= d.h * n) { return; }
+			let head = idx / n;
+			let i = idx % n;
+			let hb = head * n;           // base des vecteurs de cette t\xEAte
+			let rowBase = head * n * n + i * n; // base de la ligne i de l'\xE9tat de cette t\xEAte
+			let vi = v[hb + i];
+			var sa = 0.0;
+			for (var j = 0u; j < n; j = j + 1u) { sa = sa + a[hb + j] * S[rowBase + j]; }
+			var yi = 0.0;
+			for (var j = 0u; j < n; j = j + 1u) {
+				let s = w[hb + j] * S[rowBase + j] + vi * k[hb + j] + b[hb + j] * sa;
+				S[rowBase + j] = s;
+				yi = yi + r[hb + j] * s;
+			}
+			y[hb + i] = yi;
+		}`,rwkv_lerp:`
+		@group(0) @binding(0) var<storage, read> x: array<f32>;
+		@group(0) @binding(1) var<storage, read> prev: array<f32>;
+		@group(0) @binding(2) var<storage, read> lerp: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= arrayLength(&o)) { return; }
+			o[i] = x[i] + (prev[i] - x[i]) * lerp[i];
+		}`,rwkv_decay:`
+		@group(0) @binding(0) var<storage, read> w0: array<f32>;
+		@group(0) @binding(1) var<storage, read> wpre: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= arrayLength(&o)) { return; }
+			o[i] = exp(-0.606531 / (1.0 + exp(-(w0[i] + wpre[i]))));
+		}`,rwkv_bias_sigmoid:`
+		@group(0) @binding(0) var<storage, read> bb: array<f32>;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= arrayLength(&o)) { return; }
+			o[i] = 1.0 / (1.0 + exp(-(bb[i] + x[i])));
+		}`,rwkv_vresid:`
+		@group(0) @binding(0) var<storage, read_write> v: array<f32>;
+		@group(0) @binding(1) var<storage, read> vfirst: array<f32>;
+		@group(0) @binding(2) var<storage, read> v0: array<f32>;
+		@group(0) @binding(3) var<storage, read> vpre: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= arrayLength(&v)) { return; }
+			let s = 1.0 / (1.0 + exp(-(v0[i] + vpre[i])));
+			v[i] = v[i] + (vfirst[i] - v[i]) * s;
+		}`,rwkv_kprep:`
+		struct Dims { nh: u32, hs: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> k: array<f32>;
+		@group(0) @binding(2) var<storage, read> a: array<f32>;
+		@group(0) @binding(3) var<storage, read> kkw: array<f32>;
+		@group(0) @binding(4) var<storage, read> kaw: array<f32>;
+		@group(0) @binding(5) var<storage, read_write> kmod: array<f32>;
+		@group(0) @binding(6) var<storage, read_write> negkk: array<f32>;
+		@group(0) @binding(7) var<storage, read_write> kka: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let h = gid.x;
+			if (h >= d.nh) { return; }
+			let H = d.hs; let hb = h * H;
+			var n = 0.0;
+			for (var j = 0u; j < H; j = j + 1u) { let kv = k[hb + j] * kkw[hb + j]; n = n + kv * kv; }
+			var nn = sqrt(n);
+			if (nn == 0.0) { nn = 1e-12; }
+			for (var j = 0u; j < H; j = j + 1u) {
+				let i = hb + j;
+				let kkn = (k[i] * kkw[i]) / nn;
+				negkk[i] = -kkn;
+				kka[i] = kkn * a[i];
+				kmod[i] = k[i] * (1.0 + (a[i] - 1.0) * kaw[i]);
+			}
+		}`,rwkv_out_gn:`
+		struct Dims { nh: u32, hs: u32, eps: f32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> y: array<f32>;
+		@group(0) @binding(2) var<storage, read> r: array<f32>;
+		@group(0) @binding(3) var<storage, read> kmod: array<f32>;
+		@group(0) @binding(4) var<storage, read> rk: array<f32>;
+		@group(0) @binding(5) var<storage, read> v: array<f32>;
+		@group(0) @binding(6) var<storage, read> lnw: array<f32>;
+		@group(0) @binding(7) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let h = gid.x;
+			if (h >= d.nh) { return; }
+			let H = d.hs; let hb = h * H;
+			var m = 0.0;
+			for (var j = 0u; j < H; j = j + 1u) { m = m + y[hb + j]; }
+			m = m / f32(H);
+			var vv = 0.0;
+			for (var j = 0u; j < H; j = j + 1u) { let dj = y[hb + j] - m; vv = vv + dj * dj; }
+			vv = vv / f32(H);
+			let sc = 1.0 / sqrt(vv + d.eps);
+			var bonus = 0.0;
+			for (var j = 0u; j < H; j = j + 1u) { bonus = bonus + r[hb + j] * kmod[hb + j] * rk[hb + j]; }
+			// lnw contient [gamma | beta] concat\xE9n\xE9s (2\xB7D) \u2014 8 storage max par stage, on fusionne.
+			let D = d.nh * H;
+			for (var j = 0u; j < H; j = j + 1u) {
+				let i = hb + j;
+				o[i] = (y[i] - m) * sc * lnw[i] + lnw[D + i] + bonus * v[i];
+			}
+		}`}});var ma,ga=V(()=>{"use strict";ma={lfm2_shortconv:`
+		struct Dims { d: u32, lc: u32 };
+		@group(0) @binding(0) var<uniform> dm: Dims;
+		@group(0) @binding(1) var<storage, read> bcx: array<f32>;
+		@group(0) @binding(2) var<storage, read> w: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> state: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> outv: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let i = gid.x; let D = dm.d; let LC = dm.lc;
+			if (i >= D) { return; }
+			let bxn = bcx[i] * bcx[2u * D + i];
+			var y = w[i * LC + (LC - 1u)] * bxn;
+			for (var k = 0u; k + 1u < LC; k = k + 1u) {
+				y = y + w[i * LC + k] * state[k * D + i];
+			}
+			for (var k = 0u; k + 2u < LC; k = k + 1u) {
+				state[k * D + i] = state[(k + 1u) * D + i];
+			}
+			state[(LC - 2u) * D + i] = bxn;
+			outv[i] = y * bcx[D + i];
+		}`,lfm2_shortconv_batch:`
+		struct Dims { d: u32, lc: u32, t: u32 };
+		@group(0) @binding(0) var<uniform> dm: Dims;
+		@group(0) @binding(1) var<storage, read> bcx: array<f32>;
+		@group(0) @binding(2) var<storage, read> w: array<f32>;
+		@group(0) @binding(3) var<storage, read> state: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> outv: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			let D = dm.d; let LC = dm.lc; let T = dm.t;
+			if (idx >= T * D) { return; }
+			let t = idx / D; let i = idx % D;
+			let row = 3u * D;
+			var y = 0.0;
+			for (var k = 0u; k < LC; k = k + 1u) {
+				// indice DANS LE BATCH du token dont on lit bx (n\xE9gatif \u2192 \xE9tat entrant)
+				let j = i32(t) + i32(k) - (i32(LC) - 1);
+				var bx: f32;
+				if (j < 0) {
+					bx = state[u32(j + i32(LC) - 1) * D + i];
+				} else {
+					let b = u32(j) * row;
+					bx = bcx[b + i] * bcx[b + 2u * D + i];
+				}
+				y = y + w[i * LC + k] * bx;
+			}
+			outv[idx] = y * bcx[t * row + D + i];
+		}`,lfm2_shortconv_state:`
+		struct Dims { d: u32, lc: u32, t: u32 };
+		@group(0) @binding(0) var<uniform> dm: Dims;
+		@group(0) @binding(1) var<storage, read> bcx: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> state: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			let D = dm.d; let LC = dm.lc; let T = dm.t;
+			if (idx >= (LC - 1u) * D) { return; }
+			let k = idx / D; let i = idx % D;
+			let j = T + k + 1u - LC;
+			let b = j * 3u * D;
+			state[idx] = bcx[b + i] * bcx[b + 2u * D + i];
+		}`,qwen35_ssm_conv:`
+		struct ConvParams { D: u32, kernelSize: u32 };
+		@group(0) @binding(0) var<uniform> p: ConvParams;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> w: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> convState: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+		@compute @workgroup_size(64, 1, 1)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let d = gid.x;
+			if (d >= p.D) { return; }
+			var acc: f32 = 0.0;
+			acc = acc + convState[0u * p.D + d] * w[0u * p.D + d];
+			acc = acc + convState[1u * p.D + d] * w[1u * p.D + d];
+			acc = acc + convState[2u * p.D + d] * w[2u * p.D + d];
+			acc = acc + x[d] * w[3u * p.D + d];
+			convState[0u * p.D + d] = convState[1u * p.D + d];
+			convState[1u * p.D + d] = convState[2u * p.D + d];
+			convState[2u * p.D + d] = x[d];
+			out[d] = acc / (1.0 + exp(-acc));
+		}`,qwen35_conv_batch:`
+		struct P { T: u32, C: u32, snapT: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> w: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> st: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		@group(0) @binding(5) var<storage, read_write> snap: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let c = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (c >= p.C) { return; }
+			var s0 = st[c]; var s1 = st[p.C + c]; var s2 = st[2u * p.C + c];
+			let w0 = w[c * 4u]; let w1 = w[c * 4u + 1u]; let w2 = w[c * 4u + 2u]; let w3 = w[c * 4u + 3u];
+			for (var t = 0u; t < p.T; t = t + 1u) {
+				let xt = x[t * p.C + c];
+				let acc = s0 * w0 + s1 * w1 + s2 * w2 + xt * w3;
+				o[t * p.C + c] = acc / (1.0 + exp(-acc));
+				s0 = s1; s1 = s2; s2 = xt;
+				if (t == p.snapT) { snap[c] = s0; snap[p.C + c] = s1; snap[2u * p.C + c] = s2; }
+			}
+			st[c] = s0; st[p.C + c] = s1; st[2u * p.C + c] = s2;
+		}`,qwen35_gdn_batch:`
+		struct P { T: u32, Hv: u32, Hk: u32, S: u32, convStride: u32, kOff: u32, vOff: u32, eps: f32, snapT: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> conv: array<f32>;
+		@group(0) @binding(2) var<storage, read> alpha: array<f32>;
+		@group(0) @binding(3) var<storage, read> braw: array<f32>;
+		@group(0) @binding(4) var<storage, read> dt: array<f32>;
+		@group(0) @binding(5) var<storage, read> A: array<f32>;
+		@group(0) @binding(6) var<storage, read_write> S: array<f32>;
+		@group(0) @binding(7) var<storage, read_write> o: array<f32>;
+		@group(0) @binding(8) var<storage, read_write> snap: array<f32>;
+		var<workgroup> ks: array<f32, 128>;
+		var<workgroup> qs: array<f32, 128>;
+		var<workgroup> rk: array<f32, 128>;
+		var<workgroup> rq: array<f32, 128>;
+		@compute @workgroup_size(128)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let h = wid.x;
+			let j = lid.x;
+			let kh = h % p.Hk;
+			let sOff = h * p.S * p.S;
+			let qScale = 1.0 / sqrt(f32(p.S));
+			for (var t = 0u; t < p.T; t = t + 1u) {
+				let base = t * p.convStride;
+				let kv = conv[base + p.kOff + kh * p.S + j];
+				let qv = conv[base + kh * p.S + j];
+				rk[j] = kv * kv;
+				rq[j] = qv * qv;
+				workgroupBarrier();
+				for (var off = 64u; off > 0u; off = off >> 1u) {
+					if (j < off) { rk[j] = rk[j] + rk[j + off]; rq[j] = rq[j] + rq[j + off]; }
+					workgroupBarrier();
+				}
+				ks[j] = kv / sqrt(rk[0] + p.eps);
+				qs[j] = qv / sqrt(rq[0] + p.eps) * qScale;
+				workgroupBarrier();
+				let a = alpha[t * p.Hv + h] + dt[h];
+				let sp = select(log(1.0 + exp(a)), a, a > 20.0);
+				let g = exp(sp * A[h]);
+				let beta = 1.0 / (1.0 + exp(-braw[t * p.Hv + h]));
+				var sk = 0.0;
+				for (var i = 0u; i < p.S; i = i + 1u) { sk = sk + S[sOff + i * p.S + j] * ks[i]; }
+				let dlt = (conv[base + p.vOff + h * p.S + j] - g * sk) * beta;
+				var acc = 0.0;
+				for (var i = 0u; i < p.S; i = i + 1u) {
+					let idx = sOff + i * p.S + j;
+					let sNew = S[idx] * g + ks[i] * dlt;
+					S[idx] = sNew;
+					acc = acc + sNew * qs[i];
+				}
+				o[(t * p.Hv + h) * p.S + j] = acc;
+				// Instantan\xE9 apr\xE8s le token snapT (la colonne j de la lane : aucune course).
+				if (t == p.snapT) { for (var i = 0u; i < p.S; i = i + 1u) { snap[sOff + i * p.S + j] = S[sOff + i * p.S + j]; } }
+				workgroupBarrier(); // ks/qs/rk/rq r\xE9\xE9crits au token suivant
+			}
+		}`,qwen35_deltanet_step:`
+		struct DeltaParams { Sk: u32, Sv: u32, numHeads: u32 };
+		@group(0) @binding(0) var<uniform> p: DeltaParams;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> k: array<f32>;
+		@group(0) @binding(3) var<storage, read> v: array<f32>;
+		@group(0) @binding(4) var<storage, read> decay: array<f32>;
+		@group(0) @binding(5) var<storage, read> beta: array<f32>;
+		@group(0) @binding(6) var<storage, read_write> S: array<f32>;
+		@group(0) @binding(7) var<storage, read_write> out: array<f32>;
+		@compute @workgroup_size(64, 1, 1)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let j = gid.x;
+			let h = gid.y;
+			if (j >= p.Sv || h >= p.numHeads) { return; }
+			let g = exp(decay[h]);
+			let b = beta[h];
+			let headStateOffset = h * (p.Sk * p.Sv);
+			let headKOffset = h * p.Sk;
+			let headVOffset = h * p.Sv;
+
+			var sk: f32 = 0.0;
+			for (var i: u32 = 0u; i < p.Sk; i = i + 1u) {
+				let sIdx = headStateOffset + i * p.Sv + j;
+				sk = sk + (S[sIdx] * g) * k[headKOffset + i];
+			}
+
+			let d = (v[headVOffset + j] - sk) * b;
+
+			var o: f32 = 0.0;
+			for (var i: u32 = 0u; i < p.Sk; i = i + 1u) {
+				let sIdx = headStateOffset + i * p.Sv + j;
+				let sNew = S[sIdx] * g + k[headKOffset + i] * d;
+				S[sIdx] = sNew;
+				o = o + sNew * q[headKOffset + i];
+			}
+			out[headVOffset + j] = o;
+		}`}});var ha,ba=V(()=>{"use strict";ha={conv2d_igemm_q8:`
+		struct P { Cin: u32, H: u32, W: u32, Cout: u32, kh: u32, kw: u32, stride: u32, pad: u32, OH: u32, OW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> bias: array<f32>;
+		@group(0) @binding(5) var<storage, read_write> o: array<f32>;
+		var<workgroup> Asv: array<vec4<f32>, 256>;  // [16 k][16 groupes de 4 pixels]
+		var<workgroup> Wsv: array<vec4<f32>, 512>;  // [16 k][32 groupes de 4 canaux]
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let mm = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(mm) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(mm) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn q8x4(word: u32, s: f32) -> vec4<f32> {
+			return vec4<f32>(
+				f32(i32(word << 24u) >> 24u),
+				f32(i32(word << 16u) >> 24u),
+				f32(i32(word << 8u) >> 24u),
+				f32(i32(word) >> 24u)) * s;
+		}
+		fn wvec(col: u32, kp: u32, k: u32) -> vec4<f32> {
+			if (col >= p.Cout) { return vec4<f32>(0.0); }
+			let idx = col * k + kp;
+			let si = idx >> 5u;
+			let sw = sc[si >> 1u];
+			return q8x4(codes[idx >> 2u], f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u)));
+		}
+		fn px(r: u32, m: u32, ci: u32, ky: u32, kx: u32) -> f32 {
+			if (r >= m) { return 0.0; }
+			let oy = r / p.OW; let ox = r - oy * p.OW;
+			let iy = i32(oy * p.stride + ky) - i32(p.pad);
+			let ix = i32(ox * p.stride + kx) - i32(p.pad);
+			if (iy < 0 || ix < 0 || iy >= i32(p.H) || ix >= i32(p.W)) { return 0.0; }
+			return inp[(ci * p.H + u32(iy)) * p.W + u32(ix)];
+		}
+		fn st(r: u32, col: u32, m: u32, v: f32) {
+			if (r < m && col < p.Cout) { o[col * m + r] = v + bias[col]; }
+		}
+		fn st4(r: u32, c0: u32, m: u32, v: vec4<f32>) {
+			st(r, c0, m, v.x); st(r, c0 + 1u, m, v.y); st(r, c0 + 2u, m, v.z); st(r, c0 + 3u, m, v.w);
+		}
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+			let m = p.OH * p.OW;
+			let khw = p.kh * p.kw;
+			let k = p.Cin * khw;
+			let row0 = wid.y * 64u;
+			let col0 = wid.x * 128u;
+			let wCG = (tid >> 2u) & 31u; let wKq = tid & 3u;
+			let tA = tid - 128u;
+			let tr = (tid >> 4u) * 4u; let tc = (tid & 15u) * 8u;
+			var r00 = vec4<f32>(0.0); var r01 = vec4<f32>(0.0);
+			var r10 = vec4<f32>(0.0); var r11 = vec4<f32>(0.0);
+			var r20 = vec4<f32>(0.0); var r21 = vec4<f32>(0.0);
+			var r30 = vec4<f32>(0.0); var r31 = vec4<f32>(0.0);
+			let nTiles = (k + 15u) / 16u;
+			for (var t = 0u; t < nTiles; t = t + 1u) {
+				let kk = t * 16u;
+				if (tid < 128u) {
+					let kp = kk + wKq * 4u;
+					let cBase = col0 + wCG * 4u;
+					var v0 = vec4<f32>(0.0); var v1 = vec4<f32>(0.0); var v2 = vec4<f32>(0.0); var v3 = vec4<f32>(0.0);
+					if (kp < k) {
+						v0 = wvec(cBase, kp, k); v1 = wvec(cBase + 1u, kp, k);
+						v2 = wvec(cBase + 2u, kp, k); v3 = wvec(cBase + 3u, kp, k);
+					}
+					// Transposition 4\xD74 en registres : composantes STATIQUES uniquement (le\xE7on Metal du GEMM v2).
+					let wb = (wKq * 4u) * 32u + wCG;
+					Wsv[wb] = vec4<f32>(v0.x, v1.x, v2.x, v3.x);
+					Wsv[wb + 32u] = vec4<f32>(v0.y, v1.y, v2.y, v3.y);
+					Wsv[wb + 64u] = vec4<f32>(v0.z, v1.z, v2.z, v3.z);
+					Wsv[wb + 96u] = vec4<f32>(v0.w, v1.w, v2.w, v3.w);
+				} else {
+					for (var q = 0u; q < 2u; q = q + 1u) {
+						let slot = tA * 2u + q;
+						let aK = slot >> 4u; let aRG = slot & 15u;
+						let kp = kk + aK;
+						let ar = row0 + aRG * 4u;
+						var av = vec4<f32>(0.0);
+						if (kp < k) {
+							let ci = kp / khw; let rr = kp - ci * khw;
+							let ky = rr / p.kw; let kx = rr - ky * p.kw;
+							av = vec4<f32>(px(ar, m, ci, ky, kx), px(ar + 1u, m, ci, ky, kx), px(ar + 2u, m, ci, ky, kx), px(ar + 3u, m, ci, ky, kx));
+						}
+						Asv[aK * 16u + aRG] = av;
+					}
+				}
+				workgroupBarrier();
+				for (var i = 0u; i < 16u; i = i + 1u) {
+					let avc = Asv[i * 16u + (tr >> 2u)];
+					let wb2 = i * 32u + (tc >> 2u);
+					let wv0 = Wsv[wb2]; let wv1 = Wsv[wb2 + 1u];
+					r00 = fma(vec4<f32>(avc.x), wv0, r00); r01 = fma(vec4<f32>(avc.x), wv1, r01);
+					r10 = fma(vec4<f32>(avc.y), wv0, r10); r11 = fma(vec4<f32>(avc.y), wv1, r11);
+					r20 = fma(vec4<f32>(avc.z), wv0, r20); r21 = fma(vec4<f32>(avc.z), wv1, r21);
+					r30 = fma(vec4<f32>(avc.w), wv0, r30); r31 = fma(vec4<f32>(avc.w), wv1, r31);
+				}
+				workgroupBarrier();
+			}
+			let gr = row0 + tr; let gc = col0 + tc;
+			st4(gr, gc, m, r00); st4(gr, gc + 4u, m, r01);
+			st4(gr + 1u, gc, m, r10); st4(gr + 1u, gc + 4u, m, r11);
+			st4(gr + 2u, gc, m, r20); st4(gr + 2u, gc + 4u, m, r21);
+			st4(gr + 3u, gc, m, r30); st4(gr + 3u, gc + 4u, m, r31);
+		}`,silu:`
+		@group(0) @binding(0) var<storage, read> x: array<f32>;
+		@group(0) @binding(1) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= arrayLength(&o)) { return; }
+			let v = x[i];
+			o[i] = v / (1.0 + exp(-v));
+		}`,group_norm:`
+		struct P { C: u32, HW: u32, G: u32, eps: f32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> gamma: array<f32>;
+		@group(0) @binding(3) var<storage, read> beta: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		var<workgroup> ssum: array<f32, 256>;
+		var<workgroup> ssq: array<f32, 256>;
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let g = wid.x;
+			if (g >= p.G) { return; }            // uniform across the workgroup \u2192 no barrier in divergence
+			let cpg = p.C / p.G;                  // channels per group
+			let n = cpg * p.HW;                   // elements in this group
+			let base = g * cpg * p.HW;
+			var s = 0.0; var sq = 0.0;
+			var i = lid.x;
+			loop {
+				if (i >= n) { break; }
+				let v = x[base + i];
+				s = s + v; sq = sq + v * v;
+				i = i + 256u;
+			}
+			ssum[lid.x] = s; ssq[lid.x] = sq;
+			workgroupBarrier();
+			var stride = 128u;
+			loop {
+				if (stride == 0u) { break; }
+				if (lid.x < stride) { ssum[lid.x] = ssum[lid.x] + ssum[lid.x + stride]; ssq[lid.x] = ssq[lid.x] + ssq[lid.x + stride]; }
+				workgroupBarrier();
+				stride = stride / 2u;
+			}
+			let mean = ssum[0] / f32(n);
+			let varr = ssq[0] / f32(n) - mean * mean;
+			let inv = 1.0 / sqrt(varr + p.eps);
+			var j = lid.x;
+			loop {
+				if (j >= n) { break; }
+				let ch = g * cpg + j / p.HW;
+				o[base + j] = (x[base + j] - mean) * inv * gamma[ch] + beta[ch];
+				j = j + 256u;
+			}
+		}`,im2col:`
+		struct P { Cin: u32, H: u32, W: u32, kh: u32, kw: u32, stride: u32, pad: u32, OH: u32, OW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> col: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			let np = p.OH * p.OW;                 // number of output pixels
+			let K = p.Cin * p.kh * p.kw;          // patch length
+			if (idx >= K * np) { return; }
+			let krow = idx / np;                  // which (cin, ky, kx)
+			let pix = idx % np;                   // which output pixel
+			let kx = krow % p.kw;
+			let ky = (krow / p.kw) % p.kh;
+			let cin = krow / (p.kw * p.kh);
+			let ox = pix % p.OW;
+			let oy = pix / p.OW;
+			let iy = i32(oy * p.stride + ky) - i32(p.pad);
+			let ix = i32(ox * p.stride + kx) - i32(p.pad);
+			var v = 0.0;
+			if (iy >= 0 && iy < i32(p.H) && ix >= 0 && ix < i32(p.W)) {
+				v = inp[cin * p.H * p.W + u32(iy) * p.W + u32(ix)];
+			}
+			col[idx] = v;
+		}`,relu:`
+		@group(0) @binding(0) var<storage, read> x: array<f32>;
+		@group(0) @binding(1) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= arrayLength(&o)) { return; }
+			o[i] = max(x[i], 0.0);
+		}`,add_channel_bias:`
+		struct P { C: u32, HW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> bias: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= p.C * p.HW) { return; }
+			o[i] = x[i] + bias[i / p.HW];
+		}`,transpose2d:`
+		struct P { rows: u32, cols: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (idx >= p.rows * p.cols) { return; }
+			let row = idx / p.cols;
+			let col = idx % p.cols;
+			o[col * p.rows + row] = x[idx];
+		}`,geglu_split:`
+		struct P { rows: u32, F: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> proj: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (idx >= p.rows * p.F) { return; }
+			let row = idx / p.F;
+			let i = idx % p.F;
+			let base = row * 2u * p.F;
+			let hid = proj[base + i];
+			let g = proj[base + p.F + i];
+			let arg = clamp(0.7978845608 * (g + 0.044715 * g * g * g), -20.0, 20.0);
+			o[idx] = hid * (0.5 * g * (1.0 + tanh(arg)));
+		}`,upsample_nearest:`
+		struct P { C: u32, H: u32, W: u32, scale: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			let OW = p.W * p.scale;
+			let OH = p.H * p.scale;
+			if (idx >= p.C * OH * OW) { return; }
+			let ox = idx % OW;
+			let oy = (idx / OW) % OH;
+			let c = idx / (OW * OH);
+			let iy = oy / p.scale;
+			let ix = ox / p.scale;
+			o[idx] = inp[c * p.H * p.W + iy * p.W + ix];
+		}`,conv2d_direct_q8:`
+		struct P { Cin: u32, H: u32, W: u32, Cout: u32, kh: u32, kw: u32, stride: u32, pad: u32, OH: u32, OW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> bias: array<f32>;
+		@group(0) @binding(5) var<storage, read_write> o: array<f32>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		// weight[i] = signed byte i of codes (4 per u32 word) \xD7 its 32-group's f16 scale.
+		fn wq8(i: u32) -> f32 {
+			let q = f32(i32(codes[i >> 2u] << ((3u - (i & 3u)) * 8u)) >> 24u);
+			let si = i >> 5u;
+			let sw = sc[si >> 1u];
+			return q * f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u));
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			let np = p.OH * p.OW;
+			if (idx >= p.Cout * np) { return; }
+			let ox = idx % p.OW;
+			let oy = (idx / p.OW) % p.OH;
+			let co = idx / np;
+			var acc = bias[co];
+			for (var ci = 0u; ci < p.Cin; ci = ci + 1u) {
+				let inBase = ci * p.H * p.W;
+				let wBase = (co * p.Cin + ci) * p.kh * p.kw;
+				for (var ky = 0u; ky < p.kh; ky = ky + 1u) {
+					let iy = i32(oy * p.stride + ky) - i32(p.pad);
+					if (iy < 0 || iy >= i32(p.H)) { continue; }
+					for (var kx = 0u; kx < p.kw; kx = kx + 1u) {
+						let ix = i32(ox * p.stride + kx) - i32(p.pad);
+						if (ix < 0 || ix >= i32(p.W)) { continue; }
+						acc = acc + inp[inBase + u32(iy) * p.W + u32(ix)] * wq8(wBase + ky * p.kw + kx);
+					}
+				}
+			}
+			o[idx] = acc;
+		}`,conv2d_direct_q4:`
+		struct P { Cin: u32, H: u32, W: u32, Cout: u32, kh: u32, kw: u32, stride: u32, pad: u32, OH: u32, OW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read> nib: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> mn: array<u32>;
+		@group(0) @binding(5) var<storage, read> bias: array<f32>;
+		@group(0) @binding(6) var<storage, read_write> o: array<f32>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn wq4(i: u32) -> f32 {
+			let q = f32((nib[i >> 3u] >> ((i & 7u) * 4u)) & 0xFu);
+			let si = i >> 5u;
+			let half = (si & 1u) == 1u;
+			let s = f16d(select(sc[si >> 1u] & 0xFFFFu, sc[si >> 1u] >> 16u, half));
+			let m = f16d(select(mn[si >> 1u] & 0xFFFFu, mn[si >> 1u] >> 16u, half));
+			return q * s + m;
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			let np = p.OH * p.OW;
+			if (idx >= p.Cout * np) { return; }
+			let ox = idx % p.OW;
+			let oy = (idx / p.OW) % p.OH;
+			let co = idx / np;
+			var acc = bias[co];
+			for (var ci = 0u; ci < p.Cin; ci = ci + 1u) {
+				let inBase = ci * p.H * p.W;
+				let wBase = (co * p.Cin + ci) * p.kh * p.kw;
+				for (var ky = 0u; ky < p.kh; ky = ky + 1u) {
+					let iy = i32(oy * p.stride + ky) - i32(p.pad);
+					if (iy < 0 || iy >= i32(p.H)) { continue; }
+					for (var kx = 0u; kx < p.kw; kx = kx + 1u) {
+						let ix = i32(ox * p.stride + kx) - i32(p.pad);
+						if (ix < 0 || ix >= i32(p.W)) { continue; }
+						acc = acc + inp[inBase + u32(iy) * p.W + u32(ix)] * wq4(wBase + ky * p.kw + kx);
+					}
+				}
+			}
+			o[idx] = acc;
+		}`,conv2d_3x3_tiled:`
+		struct P { Cin: u32, H: u32, W: u32, Cout: u32, kh: u32, kw: u32, stride: u32, pad: u32, OH: u32, OW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read> wt: array<f32>;
+		@group(0) @binding(3) var<storage, read> bias: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		var<workgroup> tile: array<f32, 324>; // 18\xD718 input patch (16 out + 1px halo each side)
+		var<workgroup> wloc: array<f32, 9>;   // the 3\xD73 weights of (co, ci)
+		@compute @workgroup_size(16, 16)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let co = wid.z;
+			let oy0 = wid.y * 16u;
+			let ox0 = wid.x * 16u;
+			let oy = oy0 + lid.y;
+			let ox = ox0 + lid.x;
+			let inBounds = oy < p.OH && ox < p.OW;
+			let tid = lid.y * 16u + lid.x;
+			var acc = 0.0;
+			for (var ci = 0u; ci < p.Cin; ci = ci + 1u) {
+				let base = ci * p.H * p.W;
+				// Cooperative patch load (324 cells over 256 threads \u2192 \u22642 each). Guarded branch, not
+				// select(): select evaluates both sides and an OOB index would read garbage.
+				for (var t = tid; t < 324u; t = t + 256u) {
+					let iy = i32(oy0 + t / 18u) - 1;
+					let ix = i32(ox0 + t % 18u) - 1;
+					var v = 0.0;
+					if (iy >= 0 && iy < i32(p.H) && ix >= 0 && ix < i32(p.W)) { v = inp[base + u32(iy) * p.W + u32(ix)]; }
+					tile[t] = v;
+				}
+				if (tid < 9u) { wloc[tid] = wt[(co * p.Cin + ci) * 9u + tid]; }
+				workgroupBarrier();
+				if (inBounds) {
+					let r0 = lid.y * 18u + lid.x;        // top-left of this output's 3\xD73 window in the patch
+					acc = acc
+						+ tile[r0]           * wloc[0u] + tile[r0 + 1u]        * wloc[1u] + tile[r0 + 2u]        * wloc[2u]
+						+ tile[r0 + 18u]     * wloc[3u] + tile[r0 + 19u]       * wloc[4u] + tile[r0 + 20u]       * wloc[5u]
+						+ tile[r0 + 36u]     * wloc[6u] + tile[r0 + 37u]       * wloc[7u] + tile[r0 + 38u]       * wloc[8u];
+				}
+				workgroupBarrier(); // the next ci overwrites the patch
+			}
+			if (inBounds) { o[(co * p.OH + oy) * p.OW + ox] = acc + bias[co]; }
+		}`,conv2d_3x3_tiled_q8:`
+		struct P { Cin: u32, H: u32, W: u32, Cout: u32, kh: u32, kw: u32, stride: u32, pad: u32, OH: u32, OW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> bias: array<f32>;
+		@group(0) @binding(5) var<storage, read_write> o: array<f32>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn wq8(i: u32) -> f32 {
+			let q = f32(i32(codes[i >> 2u] << ((3u - (i & 3u)) * 8u)) >> 24u);
+			let si = i >> 5u;
+			let sw = sc[si >> 1u];
+			return q * f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u));
+		}
+		var<workgroup> tile: array<f32, 324>;
+		var<workgroup> wloc: array<f32, 72>;   // 8 canaux de sortie \xD7 9 poids
+		@compute @workgroup_size(16, 16)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let co0 = wid.z * 8u;
+			let oy0 = wid.y * 16u;
+			let ox0 = wid.x * 16u;
+			let oy = oy0 + lid.y;
+			let ox = ox0 + lid.x;
+			let inBounds = oy < p.OH && ox < p.OW;
+			let tid = lid.y * 16u + lid.x;
+			var acc: array<f32, 8>;
+			for (var j = 0u; j < 8u; j = j + 1u) { acc[j] = 0.0; }
+			for (var ci = 0u; ci < p.Cin; ci = ci + 1u) {
+				let base = ci * p.H * p.W;
+				// Le patch d'entr\xE9e : charg\xE9 UNE fois pour les 8 canaux de sortie (c'est tout l'objet
+				// du bloc). Branche gard\xE9e, pas select() : un indice hors bornes lirait n'importe quoi.
+				for (var t = tid; t < 324u; t = t + 256u) {
+					let iy = i32(oy0 + t / 18u) - 1;
+					let ix = i32(ox0 + t % 18u) - 1;
+					var v = 0.0;
+					if (iy >= 0 && iy < i32(p.H) && ix >= 0 && ix < i32(p.W)) { v = inp[base + u32(iy) * p.W + u32(ix)]; }
+					tile[t] = v;
+				}
+				// Les 72 poids du bloc, d\xE9quantifi\xE9s une seule fois par les 72 premiers threads.
+				if (tid < 72u) {
+					let j = tid / 9u;
+					let co = co0 + j;
+					if (co < p.Cout) { wloc[tid] = wq8((co * p.Cin + ci) * 9u + (tid % 9u)); }
+					else { wloc[tid] = 0.0; }
+				}
+				workgroupBarrier();
+				if (inBounds) {
+					let r0 = lid.y * 18u + lid.x;
+					// Les 9 valeurs du patch sont lues UNE fois puis r\xE9utilis\xE9es pour les 8 canaux :
+					// 72 FMA pour 18 lectures partag\xE9es, contre 9 pour 18 dans la version d'avant.
+					let v0 = tile[r0];       let v1 = tile[r0 + 1u];  let v2 = tile[r0 + 2u];
+					let v3 = tile[r0 + 18u]; let v4 = tile[r0 + 19u]; let v5 = tile[r0 + 20u];
+					let v6 = tile[r0 + 36u]; let v7 = tile[r0 + 37u]; let v8 = tile[r0 + 38u];
+					for (var j = 0u; j < 8u; j = j + 1u) {
+						let b = j * 9u;
+						acc[j] = acc[j]
+							+ v0 * wloc[b]      + v1 * wloc[b + 1u] + v2 * wloc[b + 2u]
+							+ v3 * wloc[b + 3u] + v4 * wloc[b + 4u] + v5 * wloc[b + 5u]
+							+ v6 * wloc[b + 6u] + v7 * wloc[b + 7u] + v8 * wloc[b + 8u];
+					}
+				}
+				workgroupBarrier();
+			}
+			if (inBounds) {
+				for (var j = 0u; j < 8u; j = j + 1u) {
+					let co = co0 + j;
+					if (co < p.Cout) { o[(co * p.OH + oy) * p.OW + ox] = acc[j] + bias[co]; }
+				}
+			}
+		}`,conv2d_1x1_q8:`
+		struct P { Cin: u32, H: u32, W: u32, Cout: u32, kh: u32, kw: u32, stride: u32, pad: u32, OH: u32, OW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> bias: array<f32>;
+		@group(0) @binding(5) var<storage, read_write> o: array<f32>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn wq8(i: u32) -> f32 {
+			let q = f32(i32(codes[i >> 2u] << ((3u - (i & 3u)) * 8u)) >> 24u);
+			let si = i >> 5u;
+			let sw = sc[si >> 1u];
+			return q * f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u));
+		}
+		var<workgroup> wloc: array<f32, 256>;   // 8 canaux de sortie \xD7 32 canaux d'entr\xE9e
+		@compute @workgroup_size(16, 16)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let co0 = wid.z * 8u;
+			let oy = wid.y * 16u + lid.y;
+			let ox = wid.x * 16u + lid.x;
+			let dedans = oy < p.OH && ox < p.OW;
+			let np = p.OH * p.OW;
+			let pos = oy * p.OW + ox;
+			let tid = lid.y * 16u + lid.x;
+			var acc: array<f32, 8>;
+			for (var j = 0u; j < 8u; j = j + 1u) { acc[j] = 0.0; }
+			// Les poids par PAQUETS de 32 canaux d'entr\xE9e : une barri\xE8re tous les 32 ci au lieu d'une
+			// par ci (Cin monte \xE0 1920 sur les raccourcis montants du UNet). Les 256 threads chargent
+			// exactement les 8\xD732 poids du paquet.
+			for (var cb = 0u; cb < p.Cin; cb = cb + 32u) {
+				let j = tid / 32u;
+				let k = tid % 32u;
+				let co = co0 + j;
+				let ci = cb + k;
+				wloc[tid] = select(0.0, wq8(co * p.Cin + ci), co < p.Cout && ci < p.Cin);
+				workgroupBarrier();
+				if (dedans) {
+					var fin = 32u;
+					if (p.Cin - cb < 32u) { fin = p.Cin - cb; }
+					// Une lecture globale par canal d'entr\xE9e, r\xE9utilis\xE9e pour les 8 canaux de sortie :
+					// c'est tout le gain (le kernel direct la relisait pour CHAQUE canal de sortie).
+					for (var k2 = 0u; k2 < fin; k2 = k2 + 1u) {
+						let v = inp[(cb + k2) * np + pos];
+						for (var j2 = 0u; j2 < 8u; j2 = j2 + 1u) { acc[j2] = acc[j2] + v * wloc[j2 * 32u + k2]; }
+					}
+				}
+				workgroupBarrier();
+			}
+			if (dedans) {
+				for (var j = 0u; j < 8u; j = j + 1u) {
+					let co = co0 + j;
+					if (co < p.Cout) { o[co * np + pos] = acc[j] + bias[co]; }
+				}
+			}
+		}`,conv2d_3x3_tiled_q4:`
+		struct P { Cin: u32, H: u32, W: u32, Cout: u32, kh: u32, kw: u32, stride: u32, pad: u32, OH: u32, OW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read> nib: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> mn: array<u32>;
+		@group(0) @binding(5) var<storage, read> bias: array<f32>;
+		@group(0) @binding(6) var<storage, read_write> o: array<f32>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn wq4(i: u32) -> f32 {
+			let q = f32((nib[i >> 3u] >> ((i & 7u) * 4u)) & 0xFu);
+			let si = i >> 5u;
+			let half = (si & 1u) == 1u;
+			let s = f16d(select(sc[si >> 1u] & 0xFFFFu, sc[si >> 1u] >> 16u, half));
+			let m = f16d(select(mn[si >> 1u] & 0xFFFFu, mn[si >> 1u] >> 16u, half));
+			return q * s + m;
+		}
+		var<workgroup> tile: array<f32, 324>;
+		var<workgroup> wloc: array<f32, 72>;   // 8 canaux de sortie \xD7 9 poids
+		@compute @workgroup_size(16, 16)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let co0 = wid.z * 8u;
+			let oy0 = wid.y * 16u;
+			let ox0 = wid.x * 16u;
+			let oy = oy0 + lid.y;
+			let ox = ox0 + lid.x;
+			let inBounds = oy < p.OH && ox < p.OW;
+			let tid = lid.y * 16u + lid.x;
+			var acc: array<f32, 8>;
+			for (var j = 0u; j < 8u; j = j + 1u) { acc[j] = 0.0; }
+			for (var ci = 0u; ci < p.Cin; ci = ci + 1u) {
+				let base = ci * p.H * p.W;
+				// Le patch d'entr\xE9e : charg\xE9 UNE fois pour les 8 canaux de sortie (c'est tout l'objet
+				// du bloc). Branche gard\xE9e, pas select() : un indice hors bornes lirait n'importe quoi.
+				for (var t = tid; t < 324u; t = t + 256u) {
+					let iy = i32(oy0 + t / 18u) - 1;
+					let ix = i32(ox0 + t % 18u) - 1;
+					var v = 0.0;
+					if (iy >= 0 && iy < i32(p.H) && ix >= 0 && ix < i32(p.W)) { v = inp[base + u32(iy) * p.W + u32(ix)]; }
+					tile[t] = v;
+				}
+				// Les 72 poids du bloc, d\xE9quantifi\xE9s une seule fois par les 72 premiers threads.
+				if (tid < 72u) {
+					let j = tid / 9u;
+					let co = co0 + j;
+					if (co < p.Cout) { wloc[tid] = wq4((co * p.Cin + ci) * 9u + (tid % 9u)); }
+					else { wloc[tid] = 0.0; }
+				}
+				workgroupBarrier();
+				if (inBounds) {
+					let r0 = lid.y * 18u + lid.x;
+					// Les 9 valeurs du patch sont lues UNE fois puis r\xE9utilis\xE9es pour les 8 canaux :
+					// 72 FMA pour 18 lectures partag\xE9es, contre 9 pour 18 dans la version d'avant.
+					let v0 = tile[r0];       let v1 = tile[r0 + 1u];  let v2 = tile[r0 + 2u];
+					let v3 = tile[r0 + 18u]; let v4 = tile[r0 + 19u]; let v5 = tile[r0 + 20u];
+					let v6 = tile[r0 + 36u]; let v7 = tile[r0 + 37u]; let v8 = tile[r0 + 38u];
+					for (var j = 0u; j < 8u; j = j + 1u) {
+						let b = j * 9u;
+						acc[j] = acc[j]
+							+ v0 * wloc[b]      + v1 * wloc[b + 1u] + v2 * wloc[b + 2u]
+							+ v3 * wloc[b + 3u] + v4 * wloc[b + 4u] + v5 * wloc[b + 5u]
+							+ v6 * wloc[b + 6u] + v7 * wloc[b + 7u] + v8 * wloc[b + 8u];
+					}
+				}
+				workgroupBarrier();
+			}
+			if (inBounds) {
+				for (var j = 0u; j < 8u; j = j + 1u) {
+					let co = co0 + j;
+					if (co < p.Cout) { o[(co * p.OH + oy) * p.OW + ox] = acc[j] + bias[co]; }
+				}
+			}
+		}`,conv2d_3x3_s2_tiled_q8:`
+		struct P { Cin: u32, H: u32, W: u32, Cout: u32, kh: u32, kw: u32, stride: u32, pad: u32, OH: u32, OW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> bias: array<f32>;
+		@group(0) @binding(5) var<storage, read_write> o: array<f32>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn wq8(i: u32) -> f32 {
+			let q = f32(i32(codes[i >> 2u] << ((3u - (i & 3u)) * 8u)) >> 24u);
+			let si = i >> 5u;
+			let sw = sc[si >> 1u];
+			return q * f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u));
+		}
+		var<workgroup> tile: array<f32, 561>;
+		var<workgroup> wloc: array<f32, 72>;
+		@compute @workgroup_size(16, 8)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let co0 = wid.z * 8u;
+			let oy0 = wid.y * 8u;
+			let ox0 = wid.x * 16u;
+			let oy = oy0 + lid.y;
+			let ox = ox0 + lid.x;
+			let inBounds = oy < p.OH && ox < p.OW;
+			let tid = lid.y * 16u + lid.x;
+			var acc: array<f32, 8>;
+			for (var j = 0u; j < 8u; j = j + 1u) { acc[j] = 0.0; }
+			for (var ci = 0u; ci < p.Cin; ci = ci + 1u) {
+				let base = ci * p.H * p.W;
+				for (var t = tid; t < 561u; t = t + 128u) {
+					let ty = t / 33u;
+					let tx = t % 33u;
+					let iy = i32(oy0 * 2u + ty) - 1;
+					let ix = i32(ox0 * 2u + tx) - 1;
+					var v = 0.0;
+					if (iy >= 0 && iy < i32(p.H) && ix >= 0 && ix < i32(p.W)) { v = inp[base + u32(iy) * p.W + u32(ix)]; }
+					tile[t] = v;
+				}
+				if (tid < 72u) {
+					let j = tid / 9u;
+					let co = co0 + j;
+					if (co < p.Cout) { wloc[tid] = wq8((co * p.Cin + ci) * 9u + (tid % 9u)); }
+					else { wloc[tid] = 0.0; }
+				}
+				workgroupBarrier();
+				if (inBounds) {
+					let r0 = (lid.y * 2u) * 33u + (lid.x * 2u);
+					let v0 = tile[r0];       let v1 = tile[r0 + 1u];  let v2 = tile[r0 + 2u];
+					let v3 = tile[r0 + 33u]; let v4 = tile[r0 + 34u]; let v5 = tile[r0 + 35u];
+					let v6 = tile[r0 + 66u]; let v7 = tile[r0 + 67u]; let v8 = tile[r0 + 68u];
+					for (var j = 0u; j < 8u; j = j + 1u) {
+						let b = j * 9u;
+						acc[j] = acc[j]
+							+ v0 * wloc[b]      + v1 * wloc[b + 1u] + v2 * wloc[b + 2u]
+							+ v3 * wloc[b + 3u] + v4 * wloc[b + 4u] + v5 * wloc[b + 5u]
+							+ v6 * wloc[b + 6u] + v7 * wloc[b + 7u] + v8 * wloc[b + 8u];
+					}
+				}
+				workgroupBarrier();
+			}
+			if (inBounds) {
+				for (var j = 0u; j < 8u; j = j + 1u) {
+					let co = co0 + j;
+					if (co < p.Cout) { o[(co * p.OH + oy) * p.OW + ox] = acc[j] + bias[co]; }
+				}
+			}
+		}`,conv2d_3x3_s2_tiled_q4:`
+		struct P { Cin: u32, H: u32, W: u32, Cout: u32, kh: u32, kw: u32, stride: u32, pad: u32, OH: u32, OW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read> nib: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> mn: array<u32>;
+		@group(0) @binding(5) var<storage, read> bias: array<f32>;
+		@group(0) @binding(6) var<storage, read_write> o: array<f32>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn wq4(i: u32) -> f32 {
+			let q = f32((nib[i >> 3u] >> ((i & 7u) * 4u)) & 0xFu);
+			let si = i >> 5u;
+			let half = (si & 1u) == 1u;
+			let s = f16d(select(sc[si >> 1u] & 0xFFFFu, sc[si >> 1u] >> 16u, half));
+			let m = f16d(select(mn[si >> 1u] & 0xFFFFu, mn[si >> 1u] >> 16u, half));
+			return q * s + m;
+		}
+		var<workgroup> tile: array<f32, 561>;
+		var<workgroup> wloc: array<f32, 72>;
+		@compute @workgroup_size(16, 8)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let co0 = wid.z * 8u;
+			let oy0 = wid.y * 8u;
+			let ox0 = wid.x * 16u;
+			let oy = oy0 + lid.y;
+			let ox = ox0 + lid.x;
+			let inBounds = oy < p.OH && ox < p.OW;
+			let tid = lid.y * 16u + lid.x;
+			var acc: array<f32, 8>;
+			for (var j = 0u; j < 8u; j = j + 1u) { acc[j] = 0.0; }
+			for (var ci = 0u; ci < p.Cin; ci = ci + 1u) {
+				let base = ci * p.H * p.W;
+				for (var t = tid; t < 561u; t = t + 128u) {
+					let ty = t / 33u;
+					let tx = t % 33u;
+					let iy = i32(oy0 * 2u + ty) - 1;
+					let ix = i32(ox0 * 2u + tx) - 1;
+					var v = 0.0;
+					if (iy >= 0 && iy < i32(p.H) && ix >= 0 && ix < i32(p.W)) { v = inp[base + u32(iy) * p.W + u32(ix)]; }
+					tile[t] = v;
+				}
+				if (tid < 72u) {
+					let j = tid / 9u;
+					let co = co0 + j;
+					if (co < p.Cout) { wloc[tid] = wq4((co * p.Cin + ci) * 9u + (tid % 9u)); }
+					else { wloc[tid] = 0.0; }
+				}
+				workgroupBarrier();
+				if (inBounds) {
+					let r0 = (lid.y * 2u) * 33u + (lid.x * 2u);
+					let v0 = tile[r0];       let v1 = tile[r0 + 1u];  let v2 = tile[r0 + 2u];
+					let v3 = tile[r0 + 33u]; let v4 = tile[r0 + 34u]; let v5 = tile[r0 + 35u];
+					let v6 = tile[r0 + 66u]; let v7 = tile[r0 + 67u]; let v8 = tile[r0 + 68u];
+					for (var j = 0u; j < 8u; j = j + 1u) {
+						let b = j * 9u;
+						acc[j] = acc[j]
+							+ v0 * wloc[b]      + v1 * wloc[b + 1u] + v2 * wloc[b + 2u]
+							+ v3 * wloc[b + 3u] + v4 * wloc[b + 4u] + v5 * wloc[b + 5u]
+							+ v6 * wloc[b + 6u] + v7 * wloc[b + 7u] + v8 * wloc[b + 8u];
+					}
+				}
+				workgroupBarrier();
+			}
+			if (inBounds) {
+				for (var j = 0u; j < 8u; j = j + 1u) {
+					let co = co0 + j;
+					if (co < p.Cout) { o[(co * p.OH + oy) * p.OW + ox] = acc[j] + bias[co]; }
+				}
+			}
+		}`,group_norm_subgroup:`
+		enable subgroups;
+		struct P { C: u32, HW: u32, G: u32, eps: f32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> gamma: array<f32>;
+		@group(0) @binding(3) var<storage, read> beta: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		var<workgroup> ssum: array<f32, 64>;
+		var<workgroup> ssq: array<f32, 64>;
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(subgroup_invocation_id) sgi: u32, @builtin(subgroup_size) sgs: u32) {
+			let g = wid.x;
+			if (g >= p.G) { return; }
+			let cpg = p.C / p.G;
+			let n = cpg * p.HW;
+			let base = g * cpg * p.HW;
+			var s = 0.0; var sq = 0.0;
+			var i = lid.x;
+			loop {
+				if (i >= n) { break; }
+				let v = x[base + i];
+				s = s + v; sq = sq + v * v;
+				i = i + 256u;
+			}
+			let sg_s = subgroupAdd(s);
+			let sg_sq = subgroupAdd(sq);
+			let num_sg = min((256u + sgs - 1u) / sgs, 64u);
+			let sg_id = lid.x / sgs;
+			if (sgi == 0u && sg_id < 64u) {
+				ssum[sg_id] = sg_s;
+				ssq[sg_id] = sg_sq;
+			}
+			workgroupBarrier();
+			var acc_s = 0.0;
+			var acc_sq = 0.0;
+			for (var k = sgi; k < num_sg; k = k + sgs) { acc_s = acc_s + ssum[k]; acc_sq = acc_sq + ssq[k]; }
+			let total_s = subgroupAdd(acc_s);
+			let total_sq = subgroupAdd(acc_sq);
+			let mean = total_s / f32(n);
+			// max(\u2026, 0) : E[x\xB2] - moyenne\xB2 est math\xE9matiquement positif mais peut passer sous z\xE9ro en
+			// f32 sur un groupe presque constant \u2014 sqrt d'un n\xE9gatif rendrait NaN sur tout le groupe.
+			let varr = max(total_sq / f32(n) - mean * mean, 0.0);
+			let inv = 1.0 / sqrt(varr + p.eps);
+			var j = lid.x;
+			loop {
+				if (j >= n) { break; }
+				let ch = g * cpg + j / p.HW;
+				o[base + j] = (x[base + j] - mean) * inv * gamma[ch] + beta[ch];
+				j = j + 256u;
+			}
+		}`,upscale2x_enhanced:`
+		struct P { C: u32, H: u32, W: u32, sharpness: f32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+
+		fn sampleInp(c: u32, y: i32, x: i32) -> f32 {
+			let cy = u32(clamp(y, 0, i32(p.H) - 1));
+			let cx = u32(clamp(x, 0, i32(p.W) - 1));
+			return inp[(c * p.H + cy) * p.W + cx];
+		}
+
+		// Laplacien discret \xE0 5 points en (y,x). sampleInp borne les coordonn\xE9es, donc les bords se
+		// comportent comme un prolongement par la valeur du bord (pas de halo noir).
+		fn laplacien(c: u32, y: i32, x: i32) -> f32 {
+			let centre = sampleInp(c, y, x);
+			return (sampleInp(c, y - 1, x) + sampleInp(c, y + 1, x) + sampleInp(c, y, x - 1) + sampleInp(c, y, x + 1)) * 0.25 - centre;
+		}
+
+		fn cubic(x: f32) -> vec4<f32> {
+			let x2 = x * x;
+			let x3 = x2 * x;
+			let w0 = -0.5 * x3 + x2 - 0.5 * x;
+			let w1 = 1.5 * x3 - 2.5 * x2 + 1.0;
+			let w2 = -1.5 * x3 + 2.0 * x2 + 0.5 * x;
+			let w3 = 0.5 * x3 - 0.5 * x2;
+			return vec4<f32>(w0, w1, w2, w3);
+		}
+
+		@compute @workgroup_size(16, 16)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let ox = gid.x;
+			let oy = gid.y;
+			let c = gid.z;
+			let outW = p.W * 2u;
+			let outH = p.H * 2u;
+			if (ox >= outW || oy >= outH || c >= p.C) { return; }
+
+			let srcX = (f32(ox) + 0.5) * 0.5 - 0.5;
+			let srcY = (f32(oy) + 0.5) * 0.5 - 0.5;
+
+			let x0 = i32(floor(srcX));
+			let y0 = i32(floor(srcY));
+			let fx = srcX - f32(x0);
+			let fy = srcY - f32(y0);
+
+			let wx = cubic(fx);
+			let wy = cubic(fy);
+
+			var bicubicVal = 0.0;
+			for (var j = 0; j < 4; j = j + 1) {
+				let py = y0 - 1 + j;
+				var rowVal = 0.0;
+				for (var i = 0; i < 4; i = i + 1) {
+					let px = x0 - 1 + i;
+					let s = sampleInp(c, py, px);
+					rowVal = rowVal + s * wx[i];
+				}
+				bicubicVal = bicubicVal + rowVal * wy[j];
+			}
+
+			// Rehaussement d'ar\xEAtes : on retire au r\xE9sultat un laplacien (moyenne des 4 voisins moins le
+			// centre) \u2014 soustraire un flou, c'est accentuer. Le laplacien est INTERPOL\xC9 \xE0 la position
+			// r\xE9\xE9chantillonn\xE9e : \xE9valu\xE9 au seul pixel source floor(srcX/Y), les 4 pixels de sortie
+			// issus d'un m\xEAme pixel source recevaient tous la M\xCAME correction, ce qui redessinait la
+			// grille source en damier de blocs 2\xD72 sur les contours francs. Quatre laplaciens aux coins
+			// entiers, puis une bilin\xE9aire : le rehaussement varie alors contin\xFBment comme le bicubique
+			// qu'il corrige. Co\xFBt : 12 lectures de plus, toutes dans le m\xEAme voisinage d\xE9j\xE0 chaud.
+			let lap00 = laplacien(c, y0, x0);
+			let lap01 = laplacien(c, y0, x0 + 1);
+			let lap10 = laplacien(c, y0 + 1, x0);
+			let lap11 = laplacien(c, y0 + 1, x0 + 1);
+			let lapTop = mix(lap00, lap01, fx);
+			let lapBot = mix(lap10, lap11, fx);
+			let laplacian = mix(lapTop, lapBot, fy);
+
+			let enhanced = bicubicVal - p.sharpness * laplacian;
+			let clamped = clamp(enhanced, 0.0, 1.0);
+
+			o[(c * outH + oy) * outW + ox] = clamped;
+		}`,conv2d_1x1_q4:`
+		struct P { Cin: u32, H: u32, W: u32, Cout: u32, kh: u32, kw: u32, stride: u32, pad: u32, OH: u32, OW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read> nib: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> mn: array<u32>;
+		@group(0) @binding(5) var<storage, read> bias: array<f32>;
+		@group(0) @binding(6) var<storage, read_write> o: array<f32>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn wq4(i: u32) -> f32 {
+			let q = f32((nib[i >> 3u] >> ((i & 7u) * 4u)) & 0xFu);
+			let si = i >> 5u;
+			let half = (si & 1u) == 1u;
+			let s = f16d(select(sc[si >> 1u] & 0xFFFFu, sc[si >> 1u] >> 16u, half));
+			let m = f16d(select(mn[si >> 1u] & 0xFFFFu, mn[si >> 1u] >> 16u, half));
+			return q * s + m;
+		}
+		var<workgroup> wloc: array<f32, 256>;   // 8 canaux de sortie \xD7 32 canaux d'entr\xE9e
+		@compute @workgroup_size(16, 16)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let co0 = wid.z * 8u;
+			let oy = wid.y * 16u + lid.y;
+			let ox = wid.x * 16u + lid.x;
+			let dedans = oy < p.OH && ox < p.OW;
+			let np = p.OH * p.OW;
+			let pos = oy * p.OW + ox;
+			let tid = lid.y * 16u + lid.x;
+			var acc: array<f32, 8>;
+			for (var j = 0u; j < 8u; j = j + 1u) { acc[j] = 0.0; }
+			// Les poids par PAQUETS de 32 canaux d'entr\xE9e : une barri\xE8re tous les 32 ci au lieu d'une
+			// par ci (Cin monte \xE0 1920 sur les raccourcis montants du UNet). Les 256 threads chargent
+			// exactement les 8\xD732 poids du paquet.
+			for (var cb = 0u; cb < p.Cin; cb = cb + 32u) {
+				let j = tid / 32u;
+				let k = tid % 32u;
+				let co = co0 + j;
+				let ci = cb + k;
+				wloc[tid] = select(0.0, wq4(co * p.Cin + ci), co < p.Cout && ci < p.Cin);
+				workgroupBarrier();
+				if (dedans) {
+					var fin = 32u;
+					if (p.Cin - cb < 32u) { fin = p.Cin - cb; }
+					// Une lecture globale par canal d'entr\xE9e, r\xE9utilis\xE9e pour les 8 canaux de sortie :
+					// c'est tout le gain (le kernel direct la relisait pour CHAQUE canal de sortie).
+					for (var k2 = 0u; k2 < fin; k2 = k2 + 1u) {
+						let v = inp[(cb + k2) * np + pos];
+						for (var j2 = 0u; j2 < 8u; j2 = j2 + 1u) { acc[j2] = acc[j2] + v * wloc[j2 * 32u + k2]; }
+					}
+				}
+				workgroupBarrier();
+			}
+			if (dedans) {
+				for (var j = 0u; j < 8u; j = j + 1u) {
+					let co = co0 + j;
+					if (co < p.Cout) { o[co * np + pos] = acc[j] + bias[co]; }
+				}
+			}
+		}`,conv2d_direct:`
+		struct P { Cin: u32, H: u32, W: u32, Cout: u32, kh: u32, kw: u32, stride: u32, pad: u32, OH: u32, OW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read> wt: array<f32>;
+		@group(0) @binding(3) var<storage, read> bias: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			let np = p.OH * p.OW;
+			if (idx >= p.Cout * np) { return; }
+			let ox = idx % p.OW;
+			let oy = (idx / p.OW) % p.OH;
+			let co = idx / np;
+			var acc = bias[co];
+			for (var ci = 0u; ci < p.Cin; ci = ci + 1u) {
+				let inBase = ci * p.H * p.W;
+				let wBase = (co * p.Cin + ci) * p.kh * p.kw;
+				for (var ky = 0u; ky < p.kh; ky = ky + 1u) {
+					let iy = i32(oy * p.stride + ky) - i32(p.pad);
+					if (iy < 0 || iy >= i32(p.H)) { continue; }
+					for (var kx = 0u; kx < p.kw; kx = kx + 1u) {
+						let ix = i32(ox * p.stride + kx) - i32(p.pad);
+						if (ix < 0 || ix >= i32(p.W)) { continue; }
+						acc = acc + inp[inBase + u32(iy) * p.W + u32(ix)] * wt[wBase + ky * p.kw + kx];
+					}
+				}
+			}
+			o[idx] = acc;
+		}`,layernorm:`
+		struct P { rows: u32, dim: u32, eps: f32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> gamma: array<f32>;
+		@group(0) @binding(3) var<storage, read> beta: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+			let r = gid.x;
+			if (r >= p.rows) { return; }
+			let base = r * p.dim;
+			var mean = 0.0;
+			for (var i = 0u; i < p.dim; i = i + 1u) { mean = mean + x[base + i]; }
+			mean = mean / f32(p.dim);
+			var v = 0.0;
+			for (var i = 0u; i < p.dim; i = i + 1u) { let d = x[base + i] - mean; v = v + d * d; }
+			let inv = 1.0 / sqrt(v / f32(p.dim) + p.eps);
+			for (var i = 0u; i < p.dim; i = i + 1u) {
+				o[base + i] = (x[base + i] - mean) * inv * gamma[i] + beta[i];
+			}
+		}`,quick_gelu:`
+		@group(0) @binding(0) var<storage, read> x: array<f32>;
+		@group(0) @binding(1) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= arrayLength(&o)) { return; }
+			let v = x[i];
+			o[i] = v / (1.0 + exp(-1.702 * v));
+		}`,gelu:`
+		@group(0) @binding(0) var<storage, read> x: array<f32>;
+		@group(0) @binding(1) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= arrayLength(&o)) { return; }
+			let v = x[i];
+			let arg = clamp(0.7978845608 * (v + 0.044715 * v * v * v), -20.0, 20.0);
+			o[i] = 0.5 * v * (1.0 + tanh(arg));
+		}`}});var va,wa=V(()=>{"use strict";va={rife_act:`
+		struct P { n: u32, leaky: u32, mul: f32, slope: f32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= p.n) { return; }
+			let v = x[i] * p.mul;
+			o[i] = select(v, v * p.slope, p.leaky == 1u && v < 0.0);
+		}`,rife_resconv:`
+		struct P { C: u32, HW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> cv: array<f32>;
+		@group(0) @binding(2) var<storage, read> x: array<f32>;
+		@group(0) @binding(3) var<storage, read> beta: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= p.C * p.HW) { return; }
+			let v = cv[i] * beta[i / p.HW] + x[i];
+			o[i] = select(v, v * 0.2, v < 0.0);
+		}`,conv_transpose2d:`
+		struct P { Cin: u32, H: u32, W: u32, Cout: u32, k: u32, s: u32, pad: u32, OH: u32, OW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read> w: array<f32>;
+		@group(0) @binding(3) var<storage, read> bias: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= p.Cout * p.OH * p.OW) { return; }
+			let ox = i32(i % p.OW); let oy = i32((i / p.OW) % p.OH); let co = i / (p.OW * p.OH);
+			let s = i32(p.s); let pd = i32(p.pad); let k = i32(p.k);
+			var acc = bias[co];
+			for (var ky = 0; ky < k; ky = ky + 1) {
+				let ty = oy + pd - ky;
+				if (ty < 0 || ty % s != 0) { continue; }
+				let iy = ty / s;
+				if (iy >= i32(p.H)) { continue; }
+				for (var kx = 0; kx < k; kx = kx + 1) {
+					let tx = ox + pd - kx;
+					if (tx < 0 || tx % s != 0) { continue; }
+					let ix = tx / s;
+					if (ix >= i32(p.W)) { continue; }
+					for (var ci = 0u; ci < p.Cin; ci = ci + 1u) {
+						acc = acc + inp[(ci * p.H + u32(iy)) * p.W + u32(ix)] * w[((ci * p.Cout + co) * p.k + u32(ky)) * p.k + u32(kx)];
+					}
+				}
+			}
+			o[i] = acc;
+		}`,pixel_shuffle2:`
+		struct P { C: u32, H: u32, W: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			let OW = p.W * 2u; let OH = p.H * 2u;
+			if (i >= p.C * OH * OW) { return; }
+			let ox = i % OW; let oy = (i / OW) % OH; let c = i / (OW * OH);
+			let ic = c * 4u + (oy % 2u) * 2u + (ox % 2u);
+			o[i] = x[(ic * p.H + oy / 2u) * p.W + ox / 2u];
+		}`,resize_bilinear:`
+		struct P { C: u32, H: u32, W: u32, OH: u32, OW: u32, ry: f32, rx: f32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= p.C * p.OH * p.OW) { return; }
+			let ox = i % p.OW; let oy = (i / p.OW) % p.OH; let c = i / (p.OW * p.OH);
+			let sy = max((f32(oy) + 0.5) * p.ry - 0.5, 0.0);
+			let sx = max((f32(ox) + 0.5) * p.rx - 0.5, 0.0);
+			let y0 = min(u32(sy), p.H - 1u); let x0 = min(u32(sx), p.W - 1u);
+			let y1 = min(y0 + 1u, p.H - 1u); let x1 = min(x0 + 1u, p.W - 1u);
+			let ly = sy - f32(y0); let lx = sx - f32(x0);
+			let b = c * p.H * p.W;
+			let top = x[b + y0 * p.W + x0] * (1.0 - lx) + x[b + y0 * p.W + x1] * lx;
+			let bot = x[b + y1 * p.W + x0] * (1.0 - lx) + x[b + y1 * p.W + x1] * lx;
+			o[i] = top * (1.0 - ly) + bot * ly;
+		}`,warp_bilinear:`
+		struct P { C: u32, H: u32, W: u32, fc: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> flow: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			let HW = p.H * p.W;
+			if (i >= p.C * HW) { return; }
+			let px = i % HW; let c = i / HW;
+			let xx = f32(px % p.W); let yy = f32(px / p.W);
+			let sx = clamp(xx + flow[p.fc * HW + px], 0.0, f32(p.W - 1u));
+			let sy = clamp(yy + flow[(p.fc + 1u) * HW + px], 0.0, f32(p.H - 1u));
+			let x0 = u32(floor(sx)); let y0 = u32(floor(sy));
+			let x1 = min(x0 + 1u, p.W - 1u); let y1 = min(y0 + 1u, p.H - 1u);
+			let lx = sx - f32(x0); let ly = sy - f32(y0);
+			let b = c * HW;
+			let top = x[b + y0 * p.W + x0] * (1.0 - lx) + x[b + y0 * p.W + x1] * lx;
+			let bot = x[b + y1 * p.W + x0] * (1.0 - lx) + x[b + y1 * p.W + x1] * lx;
+			o[i] = top * (1.0 - ly) + bot * ly;
+		}`,rife_blend:`
+		struct P { C: u32, HW: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> w0: array<f32>;
+		@group(0) @binding(2) var<storage, read> w1: array<f32>;
+		@group(0) @binding(3) var<storage, read> m: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= p.C * p.HW) { return; }
+			let sg = 1.0 / (1.0 + exp(-m[i % p.HW]));
+			o[i] = w0[i] * sg + w1[i] * (1.0 - sg);
+		}`,conv3d_igemm_q8:`
+		struct P { Cin: u32, T: u32, H: u32, W: u32, Cout: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read> codes: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> bias: array<f32>;
+		@group(0) @binding(5) var<storage, read_write> o: array<f32>;
+		var<workgroup> Asv: array<vec4<f32>, 256>;
+		var<workgroup> Wsv: array<vec4<f32>, 512>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let mm = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(mm) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(mm) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn q8x4(word: u32, s: f32) -> vec4<f32> {
+			return vec4<f32>(f32(i32(word << 24u) >> 24u), f32(i32(word << 16u) >> 24u), f32(i32(word << 8u) >> 24u), f32(i32(word) >> 24u)) * s;
+		}
+		fn wvec(col: u32, kp: u32, k: u32) -> vec4<f32> {
+			if (col >= p.Cout) { return vec4<f32>(0.0); }
+			let idx = col * k + kp;
+			let si = idx >> 5u;
+			let sw = sc[si >> 1u];
+			return q8x4(codes[idx >> 2u], f16d(select(sw & 0xFFFFu, sw >> 16u, (si & 1u) == 1u)));
+		}
+		fn px(r: u32, m: u32, ci: u32, kt: u32, kh: u32, kw: u32) -> f32 {
+			if (r >= m) { return 0.0; }
+			let HW = p.H * p.W;
+			let t = r / HW; let rem = r - t * HW; let y = rem / p.W; let x = rem - y * p.W;
+			let it = clamp(i32(t) + i32(kt) - 1, 0, i32(p.T) - 1);
+			let iy = i32(y) + i32(kh) - 1; let ix = i32(x) + i32(kw) - 1;
+			if (iy < 0 || ix < 0 || iy >= i32(p.H) || ix >= i32(p.W)) { return 0.0; }
+			return inp[((ci * p.T + u32(it)) * p.H + u32(iy)) * p.W + u32(ix)];
+		}
+		fn st(r: u32, col: u32, m: u32, v: f32) {
+			if (r < m && col < p.Cout) { o[col * m + r] = v + bias[col]; }
+		}
+		fn st4(r: u32, c0: u32, m: u32, v: vec4<f32>) {
+			st(r, c0, m, v.x); st(r, c0 + 1u, m, v.y); st(r, c0 + 2u, m, v.z); st(r, c0 + 3u, m, v.w);
+		}
+		@compute @workgroup_size(256)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+			let m = p.T * p.H * p.W;
+			let k = p.Cin * 27u;
+			let row0 = wid.y * 64u;
+			let col0 = wid.x * 128u;
+			let wCG = (tid >> 2u) & 31u; let wKq = tid & 3u;
+			let tA = tid - 128u;
+			let tr = (tid >> 4u) * 4u; let tc = (tid & 15u) * 8u;
+			var r00 = vec4<f32>(0.0); var r01 = vec4<f32>(0.0);
+			var r10 = vec4<f32>(0.0); var r11 = vec4<f32>(0.0);
+			var r20 = vec4<f32>(0.0); var r21 = vec4<f32>(0.0);
+			var r30 = vec4<f32>(0.0); var r31 = vec4<f32>(0.0);
+			let nTiles = (k + 15u) / 16u;
+			for (var t = 0u; t < nTiles; t = t + 1u) {
+				let kk = t * 16u;
+				if (tid < 128u) {
+					let kp = kk + wKq * 4u;
+					let cBase = col0 + wCG * 4u;
+					var v0 = vec4<f32>(0.0); var v1 = vec4<f32>(0.0); var v2 = vec4<f32>(0.0); var v3 = vec4<f32>(0.0);
+					if (kp < k) {
+						v0 = wvec(cBase, kp, k); v1 = wvec(cBase + 1u, kp, k);
+						v2 = wvec(cBase + 2u, kp, k); v3 = wvec(cBase + 3u, kp, k);
+					}
+					let wb = (wKq * 4u) * 32u + wCG;
+					Wsv[wb] = vec4<f32>(v0.x, v1.x, v2.x, v3.x);
+					Wsv[wb + 32u] = vec4<f32>(v0.y, v1.y, v2.y, v3.y);
+					Wsv[wb + 64u] = vec4<f32>(v0.z, v1.z, v2.z, v3.z);
+					Wsv[wb + 96u] = vec4<f32>(v0.w, v1.w, v2.w, v3.w);
+				} else {
+					for (var q = 0u; q < 2u; q = q + 1u) {
+						let slot = tA * 2u + q;
+						let aK = slot >> 4u; let aRG = slot & 15u;
+						let kp = kk + aK;
+						let ar = row0 + aRG * 4u;
+						var av = vec4<f32>(0.0);
+						if (kp < k) {
+							let ci = kp / 27u; let rr = kp - ci * 27u;
+							let kt = rr / 9u; let kh = (rr / 3u) % 3u; let kw = rr % 3u;
+							av = vec4<f32>(px(ar, m, ci, kt, kh, kw), px(ar + 1u, m, ci, kt, kh, kw), px(ar + 2u, m, ci, kt, kh, kw), px(ar + 3u, m, ci, kt, kh, kw));
+						}
+						Asv[aK * 16u + aRG] = av;
+					}
+				}
+				workgroupBarrier();
+				for (var i = 0u; i < 16u; i = i + 1u) {
+					let avc = Asv[i * 16u + (tr >> 2u)];
+					let wb2 = i * 32u + (tc >> 2u);
+					let wv0 = Wsv[wb2]; let wv1 = Wsv[wb2 + 1u];
+					r00 = fma(vec4<f32>(avc.x), wv0, r00); r01 = fma(vec4<f32>(avc.x), wv1, r01);
+					r10 = fma(vec4<f32>(avc.y), wv0, r10); r11 = fma(vec4<f32>(avc.y), wv1, r11);
+					r20 = fma(vec4<f32>(avc.z), wv0, r20); r21 = fma(vec4<f32>(avc.z), wv1, r21);
+					r30 = fma(vec4<f32>(avc.w), wv0, r30); r31 = fma(vec4<f32>(avc.w), wv1, r31);
+				}
+				workgroupBarrier();
+			}
+			let gr = row0 + tr; let gc = col0 + tc;
+			st4(gr, gc, m, r00); st4(gr, gc + 4u, m, r01);
+			st4(gr + 1u, gc, m, r10); st4(gr + 1u, gc + 4u, m, r11);
+			st4(gr + 2u, gc, m, r20); st4(gr + 2u, gc + 4u, m, r21);
+			st4(gr + 3u, gc, m, r30); st4(gr + 3u, gc + 4u, m, r31);
+		}`,attention_bias:`
+		struct P { L: u32, H: u32, DK: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> k: array<f32>;
+		@group(0) @binding(3) var<storage, read> v: array<f32>;
+		@group(0) @binding(4) var<storage, read> bias: array<f32>;
+		@group(0) @binding(5) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (idx >= p.L * p.H) { return; }
+			let i = idx / p.H; let h = idx % p.H;
+			let D = p.H * p.DK;
+			var sc: array<f32, 256>;
+			var mx = -3.0e38;
+			for (var j = 0u; j < p.L; j = j + 1u) {
+				var acc = 0.0;
+				for (var d = 0u; d < p.DK; d = d + 1u) { acc = acc + q[i * D + h * p.DK + d] * k[j * D + h * p.DK + d]; }
+				let sv = acc + bias[(h * p.L + i) * p.L + j];
+				sc[j] = sv; mx = max(mx, sv);
+			}
+			var den = 0.0;
+			for (var j = 0u; j < p.L; j = j + 1u) { let e = exp(sc[j] - mx); sc[j] = e; den = den + e; }
+			let inv = 1.0 / den;
+			for (var d = 0u; d < p.DK; d = d + 1u) {
+				var acc = 0.0;
+				for (var j = 0u; j < p.L; j = j + 1u) { acc = acc + sc[j] * v[j * D + h * p.DK + d]; }
+				o[i * D + h * p.DK + d] = acc * inv;
+			}
+		}`,rope_ltx:`
+		struct P { rows: u32, half: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> cs: array<f32>;
+		@group(0) @binding(3) var<storage, read> sn: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= p.rows * p.half) { return; }
+			let x0 = x[2u * i]; let x1 = x[2u * i + 1u]; let c = cs[i]; let s = sn[i];
+			o[2u * i] = x0 * c - x1 * s;
+			o[2u * i + 1u] = x1 * c + x0 * s;
+		}`,ltx_modulate:`
+		struct P { rows: u32, dim: u32, shiftOff: u32, scaleOff: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> ada: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= p.rows * p.dim) { return; }
+			let c = i % p.dim;
+			o[i] = x[i] * (1.0 + ada[p.scaleOff + c]) + ada[p.shiftOff + c];
+		}`,ltx_gated_add:`
+		struct P { rows: u32, dim: u32, gateOff: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> y: array<f32>;
+		@group(0) @binding(3) var<storage, read> ada: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let i = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (i >= p.rows * p.dim) { return; }
+			o[i] = x[i] + ada[p.gateOff + (i % p.dim)] * y[i];
+		}`,ltx_norm_act:`
+		struct P { C: u32, S: u32, shiftOff: u32, scaleOff: u32, eps: f32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> ada: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let s = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (s >= p.S) { return; }
+			var ss = 0.0;
+			for (var c = 0u; c < p.C; c = c + 1u) { let v = x[c * p.S + s]; ss = ss + v * v; }
+			let inv = inverseSqrt(ss / f32(p.C) + p.eps);
+			for (var c = 0u; c < p.C; c = c + 1u) {
+				let v = x[c * p.S + s] * inv * (1.0 + ada[p.scaleOff + c]) + ada[p.shiftOff + c];
+				o[c * p.S + s] = v / (1.0 + exp(-v));
+			}
+		}`,ltx_d2s:`
+		struct P { C: u32, T: u32, H: u32, W: u32, Cres: u32, hasRes: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> cv: array<f32>;
+		@group(0) @binding(2) var<storage, read> res: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			let OT = 2u * p.T - 1u; let OH = 2u * p.H; let OW = 2u * p.W;
+			if (idx >= p.C * OT * OH * OW) { return; }
+			let ox = idx % OW; let oy = (idx / OW) % OH; let ot = (idx / (OW * OH)) % OT; let c = idx / (OW * OH * OT);
+			let f = ot + 1u; let t = f / 2u; let stt = f % 2u;
+			let h = oy / 2u; let sh = oy % 2u; let w = ox / 2u; let sw = ox % 2u;
+			let HW = p.H * p.W;
+			let cin = ((c * 2u + stt) * 2u + sh) * 2u + sw;
+			var v = cv[(cin * p.T + t) * HW + h * p.W + w];
+			if (p.hasRes == 1u) {
+				let cr = c % (p.Cres / 8u);
+				let rin = ((cr * 2u + stt) * 2u + sh) * 2u + sw;
+				v = v + res[(rin * p.T + t) * HW + h * p.W + w];
+			}
+			o[idx] = v;
+		}`,ltx_unpatchify:`
+		struct P { C: u32, T: u32, H: u32, W: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			let OH = 4u * p.H; let OW = 4u * p.W;
+			if (idx >= p.C * p.T * OH * OW) { return; }
+			let ox = idx % OW; let oy = (idx / OW) % OH; let t = (idx / (OW * OH)) % p.T; let c = idx / (OW * OH * p.T);
+			let h = oy / 4u; let pb = oy % 4u; let w = ox / 4u; let pa = ox % 4u;
+			let cin = (c * 4u + pa) * 4u + pb;
+			o[idx] = x[(cin * p.T + t) * p.H * p.W + h * p.W + w];
+		}`,video_motion_gather:`
+		struct P { F: u32, C: u32, S: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> inp: array<f32>;
+		@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (idx >= p.S * p.F * p.C) { return; }
+			let c = idx % p.C;
+			let r = idx / p.C;          // s\xB7F + f
+			let f = r % p.F;
+			let s = r / p.F;
+			o[idx] = inp[f * p.C * p.S + c * p.S + s];
+		}`,video_motion_scatter:`
+		struct P { F: u32, C: u32, S: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> h: array<f32>;
+		@group(0) @binding(2) var<storage, read> res: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (idx >= p.F * p.C * p.S) { return; }
+			let s = idx % p.S;
+			let t = idx / p.S;
+			let c = t % p.C;
+			let f = t / p.C;
+			o[idx] = h[(s * p.F + f) * p.C + c] + res[idx];
+		}`,video_add_pe:`
+		struct P { F: u32, C: u32, S: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> x: array<f32>;
+		@group(0) @binding(2) var<storage, read> pe: array<f32>;
+		@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let idx = (wid.y * nwg.x + wid.x) * 64u + lid.x;
+			if (idx >= p.S * p.F * p.C) { return; }
+			let c = idx % p.C;
+			let f = (idx / p.C) % p.F;
+			o[idx] = x[idx] + pe[f * p.C + c];
+		}`,attn_temporal:`
+		struct P { S: u32, F: u32, heads: u32, hd: u32, scale: f32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> q: array<f32>;
+		@group(0) @binding(2) var<storage, read> k: array<f32>;
+		@group(0) @binding(3) var<storage, read> v: array<f32>;
+		@group(0) @binding(4) var<storage, read_write> o: array<f32>;
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let unit = (wid.y * nwg.x + wid.x) * 64u + lid.x; // (ligne\xB7heads + t\xEAte)
+			if (unit >= p.S * p.F * p.heads) { return; }
+			let h = unit % p.heads;
+			let r = unit / p.heads;      // s\xB7F + ti
+			let s = r / p.F;
+			let C = p.heads * p.hd;
+			let blockBase = s * p.F;     // 1re ligne du bloc s
+			let qBase = r * C + h * p.hd;
+			var m = -3.0e38;
+			for (var tj = 0u; tj < p.F; tj = tj + 1u) {
+				let kB = (blockBase + tj) * C + h * p.hd;
+				var dot = 0.0;
+				for (var d = 0u; d < p.hd; d = d + 1u) { dot = dot + q[qBase + d] * k[kB + d]; }
+				m = max(m, dot * p.scale);
+			}
+			for (var d = 0u; d < p.hd; d = d + 1u) { o[qBase + d] = 0.0; }
+			var denom = 0.0;
+			for (var tj = 0u; tj < p.F; tj = tj + 1u) {
+				let kB = (blockBase + tj) * C + h * p.hd;
+				var dot = 0.0;
+				for (var d = 0u; d < p.hd; d = d + 1u) { dot = dot + q[qBase + d] * k[kB + d]; }
+				let w = exp(dot * p.scale - m);
+				denom = denom + w;
+				let vB = (blockBase + tj) * C + h * p.hd;
+				for (var d = 0u; d < p.hd; d = d + 1u) { o[qBase + d] = o[qBase + d] + w * v[vB + d]; }
+			}
+			let inv = 1.0 / denom;
+			for (var d = 0u; d < p.hd; d = d + 1u) { o[qBase + d] = o[qBase + d] * inv; }
+		}`}});var ya,ka=V(()=>{"use strict";ya={dspark_markov:`
+		struct P { n: u32, row: u32, prevOff: u32, pad: u32 };
+		@group(0) @binding(0) var<uniform> p: P;
+		@group(0) @binding(1) var<storage, read> prevBuf: array<u32>;
+		@group(0) @binding(2) var<storage, read> w1: array<u32>;
+		@group(0) @binding(3) var<storage, read> w2: array<u32>;
+		@group(0) @binding(4) var<storage, read> logits: array<f32>;
+		@group(0) @binding(5) var<storage, read_write> col: array<f32>;
+		var<workgroup> mk: array<f32, 256>;
+		fn b1(base: u32, k: u32) -> u32 { return (w1[base + (k >> 2u)] >> ((k & 3u) * 8u)) & 0xFFu; }
+		fn b2(base: u32, k: u32) -> u32 { return (w2[base + (k >> 2u)] >> ((k & 3u) * 8u)) & 0xFFu; }
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let t = lid.x;
+			// \u2500\u2500 w1[prev] \u2192 mk : voie t = sous-bloc t/8, mot t%8 (4 valeurs) \u2500\u2500
+			let base = prevBuf[p.prevOff] * 36u;
+			let j8 = t >> 3u;
+			var sc: u32; var mn: u32;
+			if (j8 < 4u) { sc = b1(base, 4u + j8) & 63u; mn = b1(base, 8u + j8) & 63u; }
+			else { sc = (b1(base, 8u + j8) & 0xFu) | ((b1(base, j8) >> 6u) << 4u); mn = (b1(base, 8u + j8) >> 4u) | ((b1(base, 4u + j8) >> 6u) << 4u); }
+			let dm = unpack2x16float(w1[base]);
+			let dd = dm.x * f32(sc); let mm = dm.y * f32(mn);
+			let word = w1[base + 4u + (j8 >> 1u) * 8u + (t & 7u)] >> ((j8 & 1u) * 4u);
+			let o = j8 * 32u + (t & 7u) * 4u;
+			mk[o] = f32(word & 0xFu) * dd - mm;
+			mk[o + 1u] = f32((word >> 8u) & 0xFu) * dd - mm;
+			mk[o + 2u] = f32((word >> 16u) & 0xFu) * dd - mm;
+			mk[o + 3u] = f32((word >> 24u) & 0xFu) * dd - mm;
+			workgroupBarrier();
+			// \u2500\u2500 une ligne de w2 par voie \u2500\u2500
+			let r = (wid.y * nwg.x + wid.x) * 64u + t;
+			if (r >= p.n) { return; }
+			let rb = r * 36u;
+			let dm2 = unpack2x16float(w2[rb]);
+			var acc = 0.0;
+			for (var j = 0u; j < 8u; j = j + 1u) {
+				var s2: u32; var m2: u32;
+				if (j < 4u) { s2 = b2(rb, 4u + j) & 63u; m2 = b2(rb, 8u + j) & 63u; }
+				else { s2 = (b2(rb, 8u + j) & 0xFu) | ((b2(rb, j) >> 6u) << 4u); m2 = (b2(rb, 8u + j) >> 4u) | ((b2(rb, 4u + j) >> 6u) << 4u); }
+				let qb = rb + 4u + (j >> 1u) * 8u;
+				let sh = (j & 1u) * 4u;
+				var dq = 0.0; var sx = 0.0;
+				for (var w = 0u; w < 8u; w = w + 1u) {
+					let q = w2[qb + w] >> sh;
+					let k0 = j * 32u + w * 4u;
+					let x = vec4<f32>(mk[k0], mk[k0 + 1u], mk[k0 + 2u], mk[k0 + 3u]);
+					dq = dq + dot(vec4<f32>(f32(q & 0xFu), f32((q >> 8u) & 0xFu), f32((q >> 16u) & 0xFu), f32((q >> 24u) & 0xFu)), x);
+					sx = sx + x.x + x.y + x.z + x.w;
+				}
+				acc = acc + dm2.x * f32(s2) * dq - dm2.y * f32(m2) * sx;
+			}
+			col[r] = logits[p.row * p.n + r] + acc;
+		}`}});function xa(r,n,t,e,a){let s=(u,o,c)=>{if(!u.includes(o))throw new Error(`moeGemv : motif absent \xAB ${o} \xBB`);return u.replace(o,c)},i=s(r,"@group(0) @binding(3) var<storage, read_write> c: array<f32>;",`@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+		@group(0) @binding(4) var<storage, read> ids: array<u32>;`);return i=s(i,"let col = wid.y * d.stride + wid.x;",`let col = wid.y * d.stride + wid.x;
+			let slot = wid.z; let ex = ids[slot]; let arow = slot / d.m;`),i=s(i,n,t),i=s(i,e,a),s(i,"if (tid == 0u && col < d.n) { c[col] = part[0]; }","if (tid == 0u && col < d.n) { c[slot * d.n + col] = part[0]; }")}function _a(r,n){return`
+	struct Dims { S: u32, k: u32, n: u32, aDiv: u32 };
+	@group(0) @binding(0) var<uniform> d: Dims;
+	@group(0) @binding(1) var<storage, read> a: array<f32>;
+	@group(0) @binding(2) var<storage, read> q: array<u32>;
+	@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+	@group(0) @binding(4) var<storage, read> perm: array<u32>;
+	@group(0) @binding(5) var<storage, read> off: array<u32>;
+	var<workgroup> As: array<f32, 512>;   // [16 k][32 cases]
+	var<workgroup> Ws: array<f32, 1024>;  // [16 k][64 colonnes]
+	var<workgroup> mOff: u32;
+	var<workgroup> mEnd: u32;
+	fn f16d(h: u32) -> f32 {
+		let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let mm = h & 0x3FFu; var v: f32;
+		if (e == 0u) { v = f32(mm) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+		else { v = (1.0 + f32(mm) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+		return select(v, -v, s == 1u);
+	}
+	${n}
+	@compute @workgroup_size(256)
+	fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+		let ex = wid.z;
+		// Bornes lues par un thread puis diffus\xE9es par workgroupUniformLoad : la sortie anticip\xE9e qui
+		// suit doit \xEAtre UNIFORME (les barri\xE8res de la boucle l'exigent \u2014 analyse d'uniformit\xE9 WGSL).
+		if (tid == 0u) { mOff = off[ex]; mEnd = off[ex + 1u]; }
+		let o0 = workgroupUniformLoad(&mOff);
+		let cnt = workgroupUniformLoad(&mEnd) - o0;
+		let row0 = wid.y * 32u;
+		if (row0 >= cnt) { return; }
+		let k = d.k; let n = d.n;
+		let col0 = wid.x * 64u;
+		let aRow = tid >> 3u; let aK = (tid & 7u) * 2u;
+		let aOk = row0 + aRow < cnt;
+		var aBase = 0u;
+		if (aOk) { aBase = (perm[o0 + row0 + aRow] / d.aDiv) * k; }
+		let wCol = tid >> 2u; let wK = (tid & 3u) * 4u;
+		let wGCol = col0 + wCol;
+		let tr = (tid >> 4u) * 2u; let tc = (tid & 15u) * 4u;
+		var acc0 = 0.0; var acc1 = 0.0; var acc2 = 0.0; var acc3 = 0.0;
+		var acc4 = 0.0; var acc5 = 0.0; var acc6 = 0.0; var acc7 = 0.0;
+		for (var kk = 0u; kk < k; kk = kk + 16u) {
+			As[aK * 32u + aRow] = select(0.0, a[aBase + kk + aK], aOk);
+			As[(aK + 1u) * 32u + aRow] = select(0.0, a[aBase + kk + aK + 1u], aOk);
+			var v = vec4<f32>(0.0);
+			if (wGCol < n) { v = ${r}(ex * n + wGCol, kk + wK); }
+			Ws[wK * 64u + wCol] = v.x;
+			Ws[(wK + 1u) * 64u + wCol] = v.y;
+			Ws[(wK + 2u) * 64u + wCol] = v.z;
+			Ws[(wK + 3u) * 64u + wCol] = v.w;
+			workgroupBarrier();
+			for (var i = 0u; i < 16u; i = i + 1u) {
+				let ab = i * 32u + tr; let wb = i * 64u + tc;
+				let av0 = As[ab]; let av1 = As[ab + 1u];
+				let wv0 = Ws[wb]; let wv1 = Ws[wb + 1u]; let wv2 = Ws[wb + 2u]; let wv3 = Ws[wb + 3u];
+				acc0 = acc0 + av0 * wv0; acc1 = acc1 + av0 * wv1; acc2 = acc2 + av0 * wv2; acc3 = acc3 + av0 * wv3;
+				acc4 = acc4 + av1 * wv0; acc5 = acc5 + av1 * wv1; acc6 = acc6 + av1 * wv2; acc7 = acc7 + av1 * wv3;
+			}
+			workgroupBarrier();
+		}
+		let gc = col0 + tc;
+		if (row0 + tr < cnt) {
+			let s = perm[o0 + row0 + tr];
+			if (gc < n) { c[s * n + gc] = acc0; }
+			if (gc + 1u < n) { c[s * n + gc + 1u] = acc1; }
+			if (gc + 2u < n) { c[s * n + gc + 2u] = acc2; }
+			if (gc + 3u < n) { c[s * n + gc + 3u] = acc3; }
+		}
+		if (row0 + tr + 1u < cnt) {
+			let s = perm[o0 + row0 + tr + 1u];
+			if (gc < n) { c[s * n + gc] = acc4; }
+			if (gc + 1u < n) { c[s * n + gc + 1u] = acc5; }
+			if (gc + 2u < n) { c[s * n + gc + 2u] = acc6; }
+			if (gc + 3u < n) { c[s * n + gc + 3u] = acc7; }
+		}
+	}`}var je,Aa=V(()=>{"use strict";Vn();Xt();Zn();ta();na();ia();oa();ca();fa();pa();ga();ba();wa();ka();je={...In,...Yn,...Jn,...ea,...ra,...aa,...sa,...ua,...la,...da,...ma,...ha,...va,...ya};je.moe_q4k_vec=xa(je.matmul_t_q4k_vec,"let rowBase = col * (d.k / 256u) * 36u;","let rowBase = (ex * d.n + col) * (d.k / 256u) * 36u;","let aBase = g * 8u;","let aBase = arow * (d.k / 4u) + g * 8u;");je.moe_q6k_vec=xa(je.matmul_t_q6k_vec,"let rowBase = col * nBlk * 210u;","let rowBase = (ex * d.n + col) * nBlk * 210u;","let aB = b * 256u + half * 128u;","let aB = arow * d.k + b * 256u + half * 128u;");je.moe_group=`
+	struct P { S: u32, E: u32 };
+	@group(0) @binding(0) var<uniform> p: P;
+	@group(0) @binding(1) var<storage, read> ids: array<u32>;
+	@group(0) @binding(2) var<storage, read_write> perm: array<u32>;
+	@group(0) @binding(3) var<storage, read_write> off: array<u32>;
+	var<workgroup> cnt: array<u32, 512>;
+	@compute @workgroup_size(256)
+	fn main(@builtin(local_invocation_index) tid: u32) {
+		for (var e = tid; e < p.E; e = e + 256u) {
+			var c = 0u;
+			for (var s = 0u; s < p.S; s = s + 1u) { if (ids[s] == e) { c = c + 1u; } }
+			cnt[e] = c;
+		}
+		workgroupBarrier();
+		if (tid == 0u) {
+			var acc = 0u;
+			for (var e = 0u; e < p.E; e = e + 1u) { off[e] = acc; acc = acc + cnt[e]; }
+			off[p.E] = acc;
+		}
+		workgroupBarrier();
+		for (var e = tid; e < p.E; e = e + 256u) {
+			var o = off[e];
+			for (var s = 0u; s < p.S; s = s + 1u) { if (ids[s] == e) { perm[o] = s; o = o + 1u; } }
+		}
+	}`;je.moe_q4k_grouped=_a("dq4",`
+	fn byteAt(base: u32, i: u32) -> u32 { return (q[base + (i >> 2u)] >> ((i & 3u) * 8u)) & 0xFFu; }
+	fn dq4(row: u32, kidx: u32) -> vec4<f32> {
+		let base = row * (d.k / 256u) * 36u + (kidx / 256u) * 36u;
+		let j = (kidx % 256u) / 32u; let l = kidx % 32u;
+		let dm = q[base];
+		var sc6: u32; var mn6: u32;
+		if (j < 4u) { sc6 = byteAt(base, 4u + j) & 63u; mn6 = byteAt(base, 8u + j) & 63u; }
+		else {
+			sc6 = (byteAt(base, 8u + j) & 0xFu) | ((byteAt(base, j) >> 6u) << 4u);
+			mn6 = (byteAt(base, 8u + j) >> 4u) | ((byteAt(base, 4u + j) >> 6u) << 4u);
+		}
+		let word = q[base + 4u + (j >> 1u) * 8u + (l >> 2u)] >> ((j & 1u) * 4u);
+		let nib = vec4<f32>(f32(word & 0xFu), f32((word >> 8u) & 0xFu), f32((word >> 16u) & 0xFu), f32((word >> 24u) & 0xFu));
+		return f16d(dm & 0xFFFFu) * f32(sc6) * nib - vec4<f32>(f16d(dm >> 16u) * f32(mn6));
+	}`);je.moe_q6k_grouped=_a("dq6",`
+	fn gb(i: u32) -> u32 { return (q[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu; }
+	fn si8(b: u32) -> f32 { let s = i32(b); return f32(select(s, s - 256, s > 127)); }
+	fn dq6one(base: u32, t: u32) -> f32 {
+		let half = t / 128u; let tt = t % 128u; let qd = tt / 32u; let l = tt % 32u;
+		let qlb = gb(base + half * 64u + l + (qd & 1u) * 32u);
+		let lo = select(qlb & 0xFu, qlb >> 4u, qd >= 2u);
+		let hi = (gb(base + 128u + half * 32u + l) >> (2u * qd)) & 3u;
+		let sc = si8(gb(base + 192u + half * 8u + l / 16u + 2u * qd));
+		return sc * f32(i32(lo | (hi << 4u)) - 32);
+	}
+	fn dq6(row: u32, kidx: u32) -> vec4<f32> {
+		let base = row * (d.k / 256u) * 210u + (kidx / 256u) * 210u;
+		let t = kidx % 256u;
+		let dd = f16d(gb(base + 208u) | (gb(base + 209u) << 8u));
+		return dd * vec4<f32>(dq6one(base, t), dq6one(base, t + 1u), dq6one(base, t + 2u), dq6one(base, t + 3u));
+	}`);je.rmsnorm_grouped=`
+	struct P { rows: u32, dim: u32, groups: u32, eps: f32 };
+	@group(0) @binding(0) var<uniform> p: P;
+	@group(0) @binding(1) var<storage, read> x: array<f32>;
+	@group(0) @binding(2) var<storage, read> w: array<f32>;
+	@group(0) @binding(3) var<storage, read_write> o: array<f32>;
+	var<workgroup> part: array<f32, 64>;
+	@compute @workgroup_size(64)
+	fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+		let seg = wid.x;
+		let r = seg / p.groups; let g = seg % p.groups;
+		let gs = p.dim / p.groups;
+		let base = r * p.dim + g * gs;
+		var ss = 0.0;
+		for (var i = lid.x; i < gs; i = i + 64u) { let v = x[base + i]; ss = ss + v * v; }
+		part[lid.x] = ss;
+		workgroupBarrier();
+		for (var s = 32u; s > 0u; s = s >> 1u) {
+			if (lid.x < s) { part[lid.x] = part[lid.x] + part[lid.x + s]; }
+			workgroupBarrier();
+		}
+		let inv = 1.0 / sqrt(part[0] / f32(gs) + p.eps);
+		for (var i = lid.x; i < gs; i = i + 64u) { o[base + i] = x[base + i] * inv * w[g * gs + i]; }
+	}`});var Jt,Ga=V(()=>{"use strict";Jt=class{constructor(n){this.sets=[];this.cur=0;this.next=0;this.names=[];this.acc=new Map;this.dropped=0;this.pending=[];this.fenetre=0;this.device=n;let t=globalThis;for(let e=0;e<2;e++)this.sets.push({qs:n.createQuerySet({type:"timestamp",count:4096}),resolve:n.createBuffer({size:4096*8,usage:t.GPUBufferUsage.QUERY_RESOLVE|t.GPUBufferUsage.COPY_SRC}),read:n.createBuffer({size:4096*8,usage:t.GPUBufferUsage.COPY_DST|t.GPUBufferUsage.MAP_READ}),busy:!1})}slot(n){if(this.next+2>4096&&(this.rotate(),this.next+2>4096))return this.dropped++,null;let t=this.sets[this.cur];if(t.busy)return this.dropped++,null;let e=this.next;return this.next+=2,this.names.push(n),{querySet:t.qs,beginningOfPassWriteIndex:e,endOfPassWriteIndex:e+1}}rotate(){let n=this.cur,t=this.sets[n],e=this.names,a=this.next;if(this.cur=(this.cur+1)%2,this.next=0,this.names=[],!a||t.busy)return;t.busy=!0;let s=this.fenetre,i=this.device.createCommandEncoder();i.resolveQuerySet(t.qs,0,a,t.resolve,0),i.copyBufferToBuffer(t.resolve,0,t.read,0,a*8),this.device.queue.submit([i.finish()]);let u=globalThis,o=t.read.mapAsync(u.GPUMapMode.READ,0,a*8).then(()=>{let c=new BigUint64Array(t.read.getMappedRange(0,a*8).slice(0));if(t.read.unmap(),s===this.fenetre)for(let l=0;l<e.length;l++){let f=c[l*2],d=c[l*2+1];if(!f||!d||d<=f)continue;let p=Number(d-f),m=this.acc.get(e[l]);m?(m.calls++,m.ns+=p):this.acc.set(e[l],{calls:1,ns:p})}}).catch(()=>{}).finally(()=>{t.busy=!1});this.pending.push(o)}async report(){this.rotate();let n=this.pending;this.pending=[],await Promise.all(n);let t=0,e=0;for(let s of this.acc.values())t+=s.ns,e+=s.calls;return{passes:[...this.acc.entries()].map(([s,i])=>({name:s,calls:i.calls,totalMs:i.ns/1e6,meanUs:i.ns/i.calls/1e3,share:t?i.ns/t:0,reliable:i.calls>=50})).sort((s,i)=>i.totalMs-s.totalMs),totalMs:t/1e6,samples:e,dropped:this.dropped,quantumUs:100}}reset(){this.fenetre++,this.acc.clear(),this.dropped=0}destroy(){for(let n of this.sets)try{n.qs.destroy(),n.resolve.destroy(),n.read.destroy()}catch{}this.sets=[]}}});function Pa(r){let n=globalThis,t=()=>performance.now(),e=[],a=null,s=[],i=new WeakMap,u=r.createCommandEncoder.bind(r);r.createCommandEncoder=m=>{let g=u(m),h={t0:t(),tSubmit:0,submitMs:0,tDone:0,passes:0,binds:0,bindMs:0,layouts:0,layoutMs:0,writes:0,writeBytes:0,writeMs:0};a=h;let b=g.beginComputePass.bind(g);g.beginComputePass=w=>(h.passes++,b(w));let v=g.finish.bind(g);return g.finish=w=>{let y=v(w);return i.set(y,h),y},g};let o=r.createBindGroup.bind(r);r.createBindGroup=m=>{let g=t(),h=o(m);return a&&(a.binds++,a.bindMs+=t()-g),h};let c=r.createComputePipeline.bind(r);r.createComputePipeline=m=>{let g=c(m),h=g.getBindGroupLayout.bind(g);return g.getBindGroupLayout=b=>{let v=t(),w=h(b);return a&&(a.layouts++,a.layoutMs+=t()-v),w},g};let l=r.queue,f=l.writeBuffer.bind(l);l.writeBuffer=(...m)=>{let g=t();f(...m),a&&(a.writes++,a.writeBytes+=m[4]!==void 0?m[4]*(m[2]?.BYTES_PER_ELEMENT??1):m[2]?.byteLength??0,a.writeMs+=t()-g)};let d=l.submit.bind(l);l.submit=m=>{let g=t();d(m);let h=t()-g;for(let b of m){let v=i.get(b);v&&(v.tSubmit=g,v.submitMs=h,e.push(v),s.push(v),v===a&&(a=null))}e.length>5e4&&(e=e.slice(-25e3))};let p=r.createBuffer.bind(r);r.createBuffer=m=>{let g=p(m);if(m&&m.usage&n.GPUBufferUsage.MAP_READ){let h=g.mapAsync.bind(g);g.mapAsync=(...b)=>{let v=s;return s=[],h(...b).then(w=>{let y=t();for(let _ of v)_.tDone||(_.tDone=y);return w})}}return g},n.__encStat={reset(){e=[],s=[],a=null},frames(){return e.map(m=>({...m}))}},console.info("[webgpu] ?encstat=1 : chronom\xE9trage CPU par trame ACTIF \u2014 __encStat.frames()")}var Ua=V(()=>{"use strict"});var Zt,qa=V(()=>{"use strict";Zt=class{constructor(n){this.queue=n;this.seq=0;this.watching=!1;this.busySince=0;this.busyMs=0;this.windowStart=performance.now();this.dead=!1;let t=n.submit.bind(n);n.submit=e=>{t(e),this.onSubmit()}}onSubmit(){this.seq++,!(this.watching||this.dead)&&(this.watching=!0,this.busySince||(this.busySince=performance.now()),this.watch())}async watch(){for(;;){let n=this.seq;try{await this.queue.onSubmittedWorkDone()}catch{this.dead=!0}if(this.dead||this.seq===n)break}this.busySince&&(this.busyMs+=performance.now()-this.busySince),this.busySince=0,this.watching=!1}sample(){let n=performance.now(),t=this.busyMs;this.busySince&&(t+=n-this.busySince,this.busySince=n);let e=n-this.windowStart;return this.busyMs=0,this.windowStart=n,e>0?Math.max(0,Math.min(1,t/e)):0}}});function ko(){if(Ba!==null)return Ba;try{let r=globalThis.__brimkernSearch;if(typeof r=="string")return r}catch{}try{return typeof location<"u"?location.search:""}catch{return""}}function re(r){try{return new URLSearchParams(ko()).get(r)}catch{return null}}var Ba,Bt=V(()=>{"use strict";Ba=null});function Ae(r){let n=r>>15&1,t=r>>10&31,e=r&1023,a;return t===0?a=e*59604645e-15:t===31?a=65504:a=(1+e/1024)*2**(t-15),n===1?-a:a}function ce(r){let n=new Float32Array(1),t=new Uint32Array(n.buffer);n[0]=r;let e=t[0],a=e>>16&32768,s=(e>>23&255)-127+15,i=e&8388607;return s<=0?a:s>=31?a|31743:(i=(i>>13)+(i>>12&1),i===1024&&(i=0,s+=1),a|s<<10|i&1023)}function ke(r,n){let t=new Float32Array(n*256),e=new DataView(r.buffer,r.byteOffset);for(let a=0;a<n;a++){let s=a*144,i=Ae(e.getUint16(s,!0)),u=Ae(e.getUint16(s+2,!0)),o=d=>{let p=m=>r[s+4+m];return d<4?[p(d)&63,p(d+4)&63]:[p(d+4)&15|p(d-4)>>6<<4,p(d+4)>>4|p(d)>>6<<4]},c=a*256,l=0,f=0;for(let d=0;d<256;d+=64){let[p,m]=o(l),g=i*p,h=u*m,[b,v]=o(l+1),w=i*b,y=u*v;for(let _=0;_<32;_++){let G=r[s+16+f+_];t[c+d+_]=g*(G&15)-h,t[c+d+32+_]=w*(G>>4)-y}f+=32,l+=2}}return t}function St(r){return r>127?r-256:r}function er(r,n){let t=new Float32Array(n*32),e=new DataView(r.buffer,r.byteOffset);for(let a=0;a<n;a++){let s=a*34,i=Ae(e.getUint16(s,!0));for(let u=0;u<32;u++)t[a*32+u]=i*St(r[s+2+u])}return t}function tr(r,n){let t=new Float32Array(n*32),e=new DataView(r.buffer,r.byteOffset);for(let a=0;a<n;a++){let s=a*22,i=Ae(e.getUint16(s,!0)),u=e.getUint32(s+2,!0);for(let o=0;o<16;o++){let c=r[s+6+o],l=u>>>o<<4&16,f=u>>>o+12&16;t[a*32+o]=i*((c&15|l)-16),t[a*32+o+16]=i*((c>>4|f)-16)}}return t}function rr(r,n){let t=new Float32Array(n*32),e=new DataView(r.buffer,r.byteOffset);for(let a=0;a<n;a++){let s=a*18,i=Ae(e.getUint16(s,!0));for(let u=0;u<16;u++){let o=r[s+2+u];t[a*32+u]=i*((o&15)-8),t[a*32+u+16]=i*((o>>4)-8)}}return t}function nr(r,n){let t=new Float32Array(n*256),e=new DataView(r.buffer,r.byteOffset);for(let a=0;a<n;a++){let s=a*176,i=Ae(e.getUint16(s,!0)),u=Ae(e.getUint16(s+2,!0)),o=m=>{let g=h=>r[s+4+h];return m<4?[g(m)&63,g(m+4)&63]:[g(m+4)&15|g(m-4)>>6<<4,g(m+4)>>4|g(m)>>6<<4]},c=a*256,l=0,f=0,d=1,p=2;for(let m=0;m<256;m+=64){let[g,h]=o(l),b=i*g,v=u*h,[w,y]=o(l+1),_=i*w,G=u*y;for(let x=0;x<32;x++){let k=r[s+48+f+x],A=r[s+16+x];t[c+m+x]=b*((k&15)+(A&d?16:0))-v,t[c+m+32+x]=_*((k>>4)+(A&p?16:0))-G}f+=32,l+=2,d<<=2,p<<=2}}return t}function Ce(r,n){let t=new Float32Array(n*256),e=new DataView(r.buffer,r.byteOffset);for(let a=0;a<n;a++){let s=a*210,i=Ae(e.getUint16(s+208,!0)),u=a*256;for(let o=0;o<2;o++){let c=s+o*64,l=s+128+o*32,f=s+192+o*8,d=u+o*128;for(let p=0;p<32;p++){let m=p/16|0,g=r[c+p],h=r[c+p+32],b=r[l+p],v=(g&15|(b>>0&3)<<4)-32,w=(h&15|(b>>2&3)<<4)-32,y=(g>>4|(b>>4&3)<<4)-32,_=(h>>4|(b>>6&3)<<4)-32;t[d+p]=i*St(r[f+m])*v,t[d+p+32]=i*St(r[f+m+2])*w,t[d+p+64]=i*St(r[f+m+4])*y,t[d+p+96]=i*St(r[f+m+6])*_}}}return t}function it(r,n){let a=new Float32Array(n*256),s=0,i=new DataView(r.buffer,r.byteOffset);for(let u=0;u<n;u++){let o=u*110,c=Ae(i.getUint16(o+108,!0)),l=new Int32Array(4);for(let b=0;b<3;b++)l[b]=r[o+96+b*4]|r[o+96+b*4+1]<<8|r[o+96+b*4+2]<<16|r[o+96+b*4+3]<<24;let f=l[2];l[2]=l[0]>>>4&252645135|(f>>>4&50529027)<<4,l[3]=l[1]>>>4&252645135|(f>>>6&50529027)<<4,l[0]=l[0]&252645135|(f>>>0&50529027)<<4,l[1]=l[1]&252645135|(f>>>2&50529027)<<4;let d=new Int8Array(l.buffer),p=0,m=o+32,g=o,h=1;for(let b=0;b<256;b+=128){let v=0;for(let w=0;w<4;w++){let y=c*(d[p++]-32);for(let G=0;G<16;G++){let x=r[m+G]>>>v&3,k=r[g+G]&h?0:4;a[s++]=y*(x-k)}let _=c*(d[p++]-32);for(let G=0;G<16;G++){let x=r[m+16+G]>>>v&3,k=r[g+16+G]&h?0:4;a[s++]=_*(x-k)}v+=2,h=h<<1&255}m+=32}}return a}function st(r,n){let t=new Float32Array(n*32),e=new DataView(r.buffer,r.byteOffset);for(let a=0;a<n;a++){let s=a*20,i=Ae(e.getUint16(s,!0)),u=Ae(e.getUint16(s+2,!0)),o=a*32;for(let c=0;c<16;c++){let l=r[s+4+c];t[o+c]=(l&15)*i+u,t[o+c+16]=(l>>4)*i+u}}return t}function Hr(r,n,t=1024){for(let a=1;a<t;a*=2)for(let s=0;s<t;s+=2*a)for(let i=s;i<s+a;i++){let u=r[n+i],o=r[n+i+a];r[n+i]=u+o,r[n+i+a]=u-o}let e=1/Math.sqrt(t);for(let a=0;a<t;a++)r[n+a]*=e}function Nr(r,n,t,e,a){let s=new Float32Array(n*t);for(let i=0;i<n;i++){for(let u=0;u<t;u++){let o=u;if(a&&a.rep>1){let c=u%a.hd,l=Math.floor(u/a.hd);o=c+a.hd*(Math.floor(l/a.rep)+a.nk*(l%a.rep))}s[i*t+u]=r[i*t+o]*e[u]}for(let u=0;u<t;u+=1024)Hr(s,i*t+u)}return s}function $r(r,n){let t=Float32Array.from(r);for(let e=0;e<t.length;e+=1024)Hr(t,e);for(let e=0;e<t.length;e++)t[e]*=n[e];return t}function ar(r,n){let t=new Float32Array(n),e=new Uint32Array(t.buffer),a=new DataView(r.buffer,r.byteOffset,n*2);for(let s=0;s<n;s++)e[s]=a.getUint16(s*2,!0)<<16;return t}function Me(r,n){let t=new Float32Array(n*128),e=new DataView(r.buffer,r.byteOffset);for(let a=0;a<n;a++){let s=a*34,i=Ae(e.getUint16(s,!0)),u=a*128;for(let o=0;o<128;o++)t[u+o]=((r[s+2+(o>>2)]>>(o&3)*2&3)-1)*i}return t}function Sa(r,n,t,e,a,s,i,u){let o=s*i,c=a*o,l=new Float32Array(u*c);for(let f=0;f<u;f++)for(let d=0;d<a;d++)for(let p=0;p<s;p++)for(let m=0;m<i;m++){let g=t[f];for(let h=0;h<e;h++)for(let b=0;b<3;b++){let v=Math.min(Math.max(d+b-1,0),a-1);for(let w=0;w<3;w++){let y=p+w-1;if(!(y<0||y>=s))for(let _=0;_<3;_++){let G=m+_-1;G<0||G>=i||(g+=r[((h*a+v)*s+y)*i+G]*n[(((f*e+h)*3+b)*3+w)*3+_])}}}l[f*c+d*o+p*i+m]=g}return l}function Fa(r,n,t,e,a,s,i){let u=new Float32Array(t*e);for(let o=0;o<e;o++){let c=0;for(let f=0;f<t;f++){let d=r[f*e+o];c+=d*d}let l=1/Math.sqrt(c/t+i);for(let f=0;f<t;f++){let d=r[f*e+o]*l*(1+n[s+f])+n[a+f];u[f*e+o]=d/(1+Math.exp(-d))}}return u}function zr(r,n,t,e,a,s,i){let u=2*e-1,o=2*a,c=2*s,l=a*s,f=new Float32Array(t*u*o*c);for(let d=0;d<t;d++)for(let p=0;p<u;p++)for(let m=0;m<o;m++)for(let g=0;g<c;g++){let h=p+1,b=h>>1,v=h&1,w=m>>1,y=m&1,_=g>>1,G=g&1,x=r[((((d*2+v)*2+y)*2+G)*e+b)*l+w*s+_];if(n){let k=d%(i/8);x+=n[((((k*2+v)*2+y)*2+G)*e+b)*l+w*s+_]}f[((d*u+p)*o+m)*c+g]=x}return f}function Ma(r,n,t,e,a){let s=4*e,i=4*a,u=e*a,o=new Float32Array(n*t*s*i);for(let c=0;c<n;c++)for(let l=0;l<t;l++)for(let f=0;f<s;f++)for(let d=0;d<i;d++){let p=(c*4+(d&3))*4+(f&3);o[((c*t+l)*s+f)*i+d]=r[(p*t+l)*u+(f>>2)*a+(d>>2)]}return o}function Oa(r,n,t,e,a,s,i,u,o,c){let l=(a-1)*o-2*c+u,f=(s-1)*o-2*c+u,d=new Float32Array(i*l*f);for(let p=0;p<i;p++)d.fill(t[p],p*l*f,(p+1)*l*f);for(let p=0;p<e;p++)for(let m=0;m<a;m++)for(let g=0;g<s;g++){let h=r[(p*a+m)*s+g];for(let b=0;b<i;b++)for(let v=0;v<u;v++)for(let w=0;w<u;w++){let y=m*o-c+v,_=g*o-c+w;y<0||_<0||y>=l||_>=f||(d[(b*l+y)*f+_]+=h*n[((p*i+b)*u+v)*u+w])}}return d}function Ca(r,n,t,e){let a=new Float32Array(n*4*t*e),s=2*t,i=2*e;for(let u=0;u<n;u++)for(let o=0;o<s;o++)for(let c=0;c<i;c++)a[(u*s+o)*i+c]=r[((u*4+o%2*2+c%2)*t+(o>>1))*e+(c>>1)];return a}function Qr(r,n,t,e,a,s){let i=new Float32Array(n*a*s),u=t/a,o=e/s;for(let c=0;c<n;c++)for(let l=0;l<a;l++)for(let f=0;f<s;f++){let d=Math.max((l+.5)*u-.5,0),p=Math.max((f+.5)*o-.5,0),m=Math.min(Math.floor(d),t-1),g=Math.min(Math.floor(p),e-1),h=Math.min(m+1,t-1),b=Math.min(g+1,e-1),v=d-m,w=p-g,y=c*t*e,_=r[y+m*e+g]*(1-w)+r[y+m*e+b]*w,G=r[y+h*e+g]*(1-w)+r[y+h*e+b]*w;i[(c*a+l)*s+f]=_*(1-v)+G*v}return i}function Ta(r,n,t,e,a,s){let i=e*a,u=new Float32Array(t*i);for(let o=0;o<i;o++){let c=Math.min(Math.max(o%a+n[s*i+o],0),a-1),l=Math.min(Math.max(Math.floor(o/a)+n[(s+1)*i+o],0),e-1),f=Math.floor(c),d=Math.floor(l),p=Math.min(f+1,a-1),m=Math.min(d+1,e-1),g=c-f,h=l-d;for(let b=0;b<t;b++){let v=b*i,w=r[v+d*a+f]*(1-g)+r[v+d*a+p]*g,y=r[v+m*a+f]*(1-g)+r[v+m*a+p]*g;u[v+o]=w*(1-h)+y*h}}return u}function at(r,n,t,e,a){let s=new Float32Array(t*a);for(let i=0;i<t;i++)for(let u=0;u<a;u++){let o=0;for(let c=0;c<e;c++)o+=r[i*e+c]*n[c*a+u];s[i*a+u]=o}return s}function We(r,n,t,e,a=1e-5,s=!1){let i=new Float32Array(t*e);for(let u=0;u<t;u++){let o=0;for(let l=0;l<e;l++)o+=r[u*e+l]**2;let c=1/Math.sqrt(o/e+a);for(let l=0;l<e;l++)i[u*e+l]=r[u*e+l]*c*(s?1+n[l]:n[l])}return i}function Ra(r,n,t,e,a,s,i){let u=new Float32Array(r.length),o=e/2,c=s[0],l=s[0]+s[1];for(let f=0;f<t;f++){let d=Math.floor(f/a),p=f*e;for(let m=0;m<o;m++){let g=m<c?0:m<l?1:2,b=n[d*3+g]/i**(2*m/e),v=Math.cos(b),w=Math.sin(b),y=r[p+m],_=r[p+m+o];u[p+m]=y*v-_*w,u[p+m+o]=_*v+y*w}}return u}function Ft(r,n,t,e,a=0,s=1e4,i){let u=new Float32Array(r.length),o=t/2;for(let c=0;c<n;c++){let l=a+Math.floor(c/e),f=c*t;for(let d=0;d<o;d++){let p=l/(s**(2*d/t)*(i?i[d]:1)),m=Math.cos(p),g=Math.sin(p),h=r[f+2*d],b=r[f+2*d+1];u[f+2*d]=h*m-b*g,u[f+2*d+1]=b*m+h*g}}return u}function Ea(r,n,t,e,a,s=0,i=1e4){let u=new Float32Array(r.length),o=e/2;for(let c=0;c<t;c++){let l=s+Math.floor(c/a),f=c*e;for(let d=0;d<o;d++){let p=l/(i**(2*d/e)*n[d]),m=Math.cos(p),g=Math.sin(p),h=r[f+d],b=r[f+d+o];u[f+d]=h*m-b*g,u[f+d+o]=b*m+h*g}}return u}function ht(r,n,t,e,a=0,s=1e4){let i=new Float32Array(r.length),u=t/2;for(let o=0;o<n;o++){let c=a+Math.floor(o/e),l=o*t;for(let f=0;f<u;f++){let d=c/s**(2*f/t),p=Math.cos(d),m=Math.sin(d),g=r[l+f],h=r[l+f+u];i[l+f]=g*p-h*m,i[l+f+u]=h*p+g*m}}return i}function Wr(r,n,t){return r.map((e,a)=>e+n[a%t])}function Ue(r,n,t,e,a,s,i,u=0,o,c=0,l=0){let f=new Float32Array(e*a*i),d=o??1/Math.sqrt(i),p=g=>c>0?c*Math.tanh(g/c):g,m=a/s;for(let g=0;g<e;g++)for(let h=0;h<a;h++){let b=Math.floor(h/m),v=(g*a+h)*i,w=u+g,y=l>0?Math.max(0,w+1-l):0,_=[],G=-1/0;for(let k=y;k<=w;k++){let A=(k*s+b)*i,U=0;for(let S=0;S<i;S++)U+=r[v+S]*n[A+S];let P=p(U*d);_[k]=P,P>G&&(G=P)}let x=0;for(let k=y;k<=w;k++)_[k]=Math.exp(_[k]-G),x+=_[k];for(let k=y;k<=w;k++){let A=_[k]/x,U=(k*s+b)*i;for(let P=0;P<i;P++)f[v+P]+=A*t[U+P]}}return f}function Ir(r){return .5*r*(1+Math.tanh(.7978845608*(r+.044715*r*r*r)))}function ir(r,n,t){let{seq:e,d:a,nHeads:s,nKvHeads:i,headDim:u,ffn:o,ropeTheta:c,eps:l}=n,f=i*u,d=s*u,p=n.rmsGainOnePlus===!0,m=n.attnLogitSoftcap??0,g=We(r,t.attnNorm,e,a,l,p),h=at(g,t.wq,e,a,d),b=at(g,t.wk,e,a,f),v=at(g,t.wv,e,a,f);t.bq&&(h=Wr(h,t.bq,d)),t.bk&&(b=Wr(b,t.bk,f)),t.bv&&(v=Wr(v,t.bv,f)),t.qNorm&&(h=We(h,t.qNorm,e*s,u,l,p)),t.kNorm&&(b=We(b,t.kNorm,e*i,u,l,p));let w=ht(h,e*s,u,s,0,c),y=ht(b,e*i,u,i,0,c),_=Ue(w,y,v,e,s,i,u,0,n.attnScale,m),G=at(_,t.wo,e,d,a);t.postAttnNorm&&(G=We(G,t.postAttnNorm,e,a,l,p));let x=r.map((F,q)=>F+G[q]),k=We(x,t.ffnNorm,e,a,l,p),A=at(k,t.wgate,e,a,o),U=at(k,t.wup,e,a,o),P=n.act==="gelu"?A.map((F,q)=>Ir(F)*U[q]):A.map((F,q)=>F/(1+Math.exp(-F))*U[q]),S=at(P,t.wdown,e,o,a);return t.postFfnNorm&&(S=We(S,t.postFfnNorm,e,a,l,p)),x.map((F,q)=>F+S[q])}var Be=V(()=>{"use strict"});var bt=V(()=>{"use strict"});function et(r){let n=new Float32Array(1),t=new Uint32Array(n.buffer);n[0]=r;let e=t[0],a=e>>16&32768,s=(e>>23&255)-127+15,i=e&8388607;if(s<=0){if(s<-10)return a;let o=(i|8388608)>>>0,c=14-s,l=o>>>c,f=o&(1<<c)-1,d=1<<c-1;return(f>d||f===d&&l&1)&&l++,a|l}return s>=31?a|31743:(i=(i>>13)+(i>>12&1),i===1024&&(i=0,s+=1),a|s<<10|i&1023)}function xe(r){let n=r>>15&1,t=r>>10&31,e=r&1023,a;return t===0?a=e*59604645e-15:t===31?a=e?NaN:1/0:a=(1+e/1024)*2**(t-15),n===1?-a:a}var vt=V(()=>{"use strict"});function De(r){let n=r.length;if(n%He!==0)throw new Error(`q4web: length ${n} not a multiple of ${He}`);let t=n/He,e=new Uint8Array(n/2),a=new Uint16Array(t),s=new Uint16Array(t);for(let i=0;i<t;i++){let u=i*He,o=1/0,c=-1/0;for(let g=0;g<He;g++){let h=r[u+g];h<o&&(o=h),h>c&&(c=h)}let l=(c-o)/15||1e-8,f=et(l),d=et(o);a[i]=f,s[i]=d;let p=xe(f)||1e-8,m=xe(d);for(let g=0;g<He;g++){let h=Math.round((r[u+g]-m)/p);h=h<0?0:h>15?15:h;let b=u+g;(g&1)===0?e[b>>1]=h:e[b>>1]|=h<<4}}return{nibbles:e,scales:a,mins:s,nElems:n}}function Se(r,n){let t=n/He,e=n/2,a=r.slice(0,e),s=new Uint16Array(t),i=new Uint16Array(t),u=new DataView(r.buffer,r.byteOffset);for(let o=0;o<t;o++)s[o]=u.getUint16(e+o*2,!0);for(let o=0;o<t;o++)i[o]=u.getUint16(e+t*2+o*2,!0);return{nibbles:a,scales:s,mins:i,nElems:n}}function be(r){let n=new Float32Array(r.nElems),t=r.nElems/He;for(let e=0;e<t;e++){let a=xe(r.scales[e]),s=xe(r.mins[e]),i=e*He;for(let u=0;u<He;u++){let o=i+u,c=r.nibbles[o>>1],l=(u&1)===0?c&15:c>>4;n[o]=l*a+s}}return n}var He,ot=V(()=>{"use strict";vt();He=32});function Fe(r){let n=r.length;if(n%Ne!==0)throw new Error(`q8web: length ${n} not a multiple of ${Ne}`);let t=n/Ne,e=new Int8Array(n),a=new Uint16Array(t);for(let s=0;s<t;s++){let i=s*Ne,u=0;for(let f=0;f<Ne;f++){let d=Math.abs(r[i+f]);d>u&&(u=d)}let o=u/127||1e-8,c=et(o);a[s]=c;let l=xe(c)||1e-8;for(let f=0;f<Ne;f++){let d=Math.round(r[i+f]/l);d=d<-127?-127:d>127?127:d,e[i+f]=d}}return{codes:e,scales:a,nElems:n}}function Te(r,n){let t=n/Ne,e=new Int8Array(r.buffer.slice(r.byteOffset,r.byteOffset+n)),a=new Uint16Array(t),s=new DataView(r.buffer,r.byteOffset);for(let i=0;i<t;i++)a[i]=s.getUint16(n+i*2,!0);return{codes:e,scales:a,nElems:n}}function he(r){let n=new Float32Array(r.nElems),t=r.nElems/Ne;for(let e=0;e<t;e++){let a=xe(r.scales[e]),s=e*Ne;for(let i=0;i<Ne;i++)n[s+i]=r.codes[s+i]*a}return n}var Ne,ut=V(()=>{"use strict";vt();Ne=32});function La(r){return{fail:s=>(r.validationFailure=s,console.error("[selfValidate] FAILED at:",s,"(hasF16="+r.hasF16+")"),!1),close:(s,i)=>s.length===i.length&&s.every((u,o)=>Math.abs(u-i[o])<.001),rand:s=>Float32Array.from({length:s},()=>Math.random()*2-1),closeRel:(s,i,u=.003)=>s.length===i.length&&s.every((o,c)=>Math.abs(o-i[c])<=u*(1+Math.abs(i[c])))}}var Da=V(()=>{"use strict"});function Ka(r){let n=r.length;if(n%$e!==0)throw new Error(`q3web: length ${n} not a multiple of ${$e}`);let t=n/$e,e=new Uint32Array(n/16),a=new Uint32Array(n/32),s=new Uint16Array(t),i=new Uint16Array(t);for(let u=0;u<t;u++){let o=u*$e,c=1/0,l=-1/0;for(let h=0;h<$e;h++){let b=r[o+h];b<c&&(c=b),b>l&&(l=b)}let f=(l-c)/7||1e-8,d=et(f),p=et(c);s[u]=d,i[u]=p;let m=xe(d)||1e-8,g=xe(p);for(let h=0;h<$e;h++){let b=Math.round((r[o+h]-g)/m);b=b<0?0:b>7?7:b;let v=o+h;e[v>>4]|=(b&3)<<(v&15)*2,a[v>>5]|=b>>2<<(v&31)}}return{lo:e,hi:a,scales:s,mins:i,nElems:n}}function Ee(r,n){let t=n/$e,e=n/16,a=n/32,s=e*4,i=a*4,u=new DataView(r.buffer,r.byteOffset),o=new Uint32Array(e),c=new Uint32Array(a),l=new Uint16Array(t),f=new Uint16Array(t);for(let m=0;m<e;m++)o[m]=u.getUint32(m*4,!0);for(let m=0;m<a;m++)c[m]=u.getUint32(s+m*4,!0);let d=s+i,p=d+t*2;for(let m=0;m<t;m++)l[m]=u.getUint16(d+m*2,!0);for(let m=0;m<t;m++)f[m]=u.getUint16(p+m*2,!0);return{lo:o,hi:c,scales:l,mins:f,nElems:n}}function Qe(r){let n=new Float32Array(r.nElems),t=r.nElems/$e;for(let e=0;e<t;e++){let a=xe(r.scales[e]),s=xe(r.mins[e]),i=e*$e;for(let u=0;u<$e;u++){let o=i+u,c=r.lo[o>>4]>>(o&15)*2&3|(r.hi[o>>5]>>(o&31)&1)<<2;n[o]=c*a+s}}return n}var $e,wt=V(()=>{"use strict";vt();$e=32});async function Ha(r,n){let{fail:t,close:e,rand:a}=n,s=3,i=4,u=5,o=a(s*i),c=a(i*u),l=new Float32Array(s*u);for(let f=0;f<s;f++)for(let d=0;d<u;d++){let p=0;for(let m=0;m<i;m++)p+=o[f*i+m]*c[m*u+d];l[f*u+d]=p}if(!e(await r.matmul(o,c,s,i,u),l))return t("matmul");{let f=(p,m,g,h,b)=>{let v=new Float32Array(g*b);for(let w=0;w<g;w++)for(let y=0;y<b;y++){let _=0;for(let G=0;G<h;G++)_+=p[w*h+G]*m[y*h+G];v[w*b+y]=_}return v},d=async(p,m,g)=>{let h=a(p*m),b=a(g*m);return e(await r.matmulT(h,b,p,m,g),f(h,b,p,m,g))};if(!await d(3,8,5))return t("matmulT.vec4(3,8,5)");if(!await d(1,16,7))return t("matmulT.vec4(1,16,7)");if(!await d(2,6,4))return t("matmulT.scalar(2,6,4)");if(r.hasF16){let h=a(16),b=a(112),v=r.uploadGpuF16(b),w=await r.matmulT(h,v,1,16,7,!0),y=new Float32Array(7);for(let A=0;A<7;A++){let U=0;for(let P=0;P<16;P++)U+=h[P]*b[A*16+P];y[A]=U}v.destroy?.();let _=A=>A.length===y.length&&A.every((U,P)=>Math.abs(U-y[P])<=.03*(1+Math.abs(y[P])));if(!_(w))return t("matmulT.f16");let G=r.uploadGpu(b),x=r.f32ToF16Gpu(G,112),k=await r.matmulT(h,x,1,16,7,!0);if(G.destroy?.(),x.destroy?.(),!_(k))return t("packf16")}if(r.hasF16&&r.f16SharedOk){let p=[{m:20,k:128,n:18},{m:32,k:64,n:64},{m:70,k:40,n:130},{m:33,k:48,n:7}];for(let m of p){let g=a(m.m*m.k),h=a(m.n*m.k),b=r.uploadGpuF16(h),v=await r.matmulT(g,b,m.m,m.k,m.n,!0);r.f16SharedOk=!1;let w=await r.matmulT(g,b,m.m,m.k,m.n,!0);if(r.f16SharedOk=!0,b.destroy?.(),!(v.length===w.length&&v.every((_,G)=>Math.abs(_-w[G])<=.001*(1+Math.abs(w[G]))))){r.f16SharedOk=!1,console.warn(`[selfValidate] matmul_t_f16w_shared KO sur ce GPU (m=${m.m}, k=${m.k}, n=${m.n}) : repli sur matmul_t_f16w (plus lent, m\xEAme r\xE9sultat).`);break}}}}{let m=a(128),g=a(768),h=De(g),b=r.uploadGpuRaw(h.nibbles),v=r.uploadGpuRaw(new Uint8Array(h.scales.buffer,h.scales.byteOffset,h.scales.byteLength)),w=r.uploadGpuRaw(new Uint8Array(h.mins.buffer,h.mins.byteOffset,h.mins.byteLength)),y=await r.matmulQ4(m,b,v,w,1,128,6),_=be(h),G=new Float32Array(6);for(let F=0;F<6;F++){let q=0;for(let B=0;B<128;B++)q+=m[B]*_[F*128+B];G[F]=q}if(b.destroy?.(),v.destroy?.(),w.destroy?.(),!e(y,G))return t("matmulQ4");let x=r.uploadGpu(g),k=r.f32ToQ4Gpu(x,768),A=await r.matmulQ4(m,k.nib,k.sc,k.mn,1,128,6),U=await za(r,k,768);x.destroy?.(),k.nib.destroy?.(),k.sc.destroy?.(),k.mn.destroy?.();let P=be(U),S=new Float32Array(6);for(let F=0;F<6;F++){let q=0;for(let B=0;B<128;B++)q+=m[B]*P[F*128+B];S[F]=q}if(!Wa(ja(U),ja(h),[U.scales,U.mins],[h.scales,h.mins])||!e(A,S))return t("quantize_q4")}{let m=a(640),g=a(768),h=Ka(g),b=r.uploadGpuRaw(new Uint8Array(h.lo.buffer,h.lo.byteOffset,h.lo.byteLength)),v=r.uploadGpuRaw(new Uint8Array(h.hi.buffer,h.hi.byteOffset,h.hi.byteLength)),w=r.uploadGpuRaw(new Uint8Array(h.scales.buffer,h.scales.byteOffset,h.scales.byteLength)),y=r.uploadGpuRaw(new Uint8Array(h.mins.buffer,h.mins.byteOffset,h.mins.byteLength)),_=await r.matmulQ3(m,b,v,w,y,5,128,6),G=Qe(h),x=new Float32Array(30);for(let k=0;k<5;k++)for(let A=0;A<6;A++){let U=0;for(let P=0;P<128;P++)U+=m[k*128+P]*G[A*128+P];x[k*6+A]=U}if(b.destroy?.(),v.destroy?.(),w.destroy?.(),y.destroy?.(),!e(_,x))return t("matmulQ3")}{let m=a(640),g=a(768),h=De(g),b=r.uploadGpuRaw(h.nibbles),v=r.uploadGpuRaw(new Uint8Array(h.scales.buffer,h.scales.byteOffset,h.scales.byteLength)),w=r.uploadGpuRaw(new Uint8Array(h.mins.buffer,h.mins.byteOffset,h.mins.byteLength)),y=await r.matmulQ4Tiled(m,b,v,w,5,128,6),_=be(h),G=new Float32Array(30);for(let x=0;x<5;x++)for(let k=0;k<6;k++){let A=0;for(let U=0;U<128;U++)A+=m[x*128+U]*_[k*128+U];G[x*6+k]=A}if(b.destroy?.(),v.destroy?.(),w.destroy?.(),!e(y,G))return t("matmul_q4_tiled")}for(let f of[{m:20,n:18},{m:32,n:64},{m:70,n:130}]){let d=f.m,p=128,m=f.n,g=a(d*p),h=a(m*p),b=De(h),v=r.uploadGpuRaw(b.nibbles),w=r.uploadGpuRaw(new Uint8Array(b.scales.buffer,b.scales.byteOffset,b.scales.byteLength)),y=r.uploadGpuRaw(new Uint8Array(b.mins.buffer,b.mins.byteOffset,b.mins.byteLength)),_=await r.matmulQ4Shared(g,v,w,y,d,p,m),G=be(b),x=new Float32Array(d*m);for(let k=0;k<d;k++)for(let A=0;A<m;A++){let U=0;for(let P=0;P<p;P++)U+=g[k*p+P]*G[A*p+P];x[k*m+A]=U}if(v.destroy?.(),w.destroy?.(),y.destroy?.(),!e(_,x))return t(`matmul_q4_shared(${d},${m})`)}{let m=a(128),g=a(768),h=Fe(g),b=r.uploadGpuRaw(new Uint8Array(h.codes.buffer,h.codes.byteOffset,h.codes.byteLength)),v=r.uploadGpuRaw(new Uint8Array(h.scales.buffer,h.scales.byteOffset,h.scales.byteLength)),w=await r.matmulQ8(m,b,v,1,128,6),y=he(h),_=new Float32Array(6);for(let S=0;S<6;S++){let F=0;for(let q=0;q<128;q++)F+=m[q]*y[S*128+q];_[S]=F}if(b.destroy?.(),v.destroy?.(),!e(w,_))return t("matmulQ8");let G=r.uploadGpu(g),x=r.f32ToQ8Gpu(G,768),k=await r.matmulQ8(m,x.codes,x.sc,1,128,6),A=await xo(r,x,768);G.destroy?.(),x.codes.destroy?.(),x.sc.destroy?.();let U=he(A),P=new Float32Array(6);for(let S=0;S<6;S++){let F=0;for(let q=0;q<128;q++)F+=m[q]*U[S*128+q];P[S]=F}if(!Wa(A.codes,h.codes,[A.scales],[h.scales])||!e(k,P))return t("quantize_q8")}{let m=a(640),g=a(768),h=Fe(g),b=r.uploadGpuRaw(new Uint8Array(h.codes.buffer,h.codes.byteOffset,h.codes.byteLength)),v=r.uploadGpuRaw(new Uint8Array(h.scales.buffer,h.scales.byteOffset,h.scales.byteLength)),w=await r.matmulQ8Tiled(m,b,v,5,128,6),y=he(h),_=new Float32Array(30);for(let G=0;G<5;G++)for(let x=0;x<6;x++){let k=0;for(let A=0;A<128;A++)k+=m[G*128+A]*y[x*128+A];_[G*6+x]=k}if(b.destroy?.(),v.destroy?.(),!e(w,_))return t("matmul_q8_tiled")}for(let f of[{k:128,n:6},{k:128,n:130},{k:4096,n:17}]){let d=f.k,p=f.n,m=a(d),g=a(p*d),h=De(g),b=r.uploadGpuRaw(h.nibbles),v=r.uploadGpuRaw(new Uint8Array(h.scales.buffer,h.scales.byteOffset,h.scales.byteLength)),w=r.uploadGpuRaw(new Uint8Array(h.mins.buffer,h.mins.byteOffset,h.mins.byteLength)),y=await r.matmulQ4Vec(m,b,v,w,d,p),_=be(h),G=new Float32Array(p);for(let F=0;F<p;F++){let q=0;for(let B=0;B<d;B++)q+=m[B]*_[F*d+B];G[F]=q}if(b.destroy?.(),v.destroy?.(),w.destroy?.(),!e(y,G))return t(`matmul_q4_vec(${d},${p})`);let x=Fe(g),k=r.uploadGpuRaw(new Uint8Array(x.codes.buffer,x.codes.byteOffset,x.codes.byteLength)),A=r.uploadGpuRaw(new Uint8Array(x.scales.buffer,x.scales.byteOffset,x.scales.byteLength)),U=await r.matmulQ8Vec(m,k,A,d,p),P=he(x),S=new Float32Array(p);for(let F=0;F<p;F++){let q=0;for(let B=0;B<d;B++)q+=m[B]*P[F*d+B];S[F]=q}if(k.destroy?.(),A.destroy?.(),!e(U,S))return t(`matmul_q8_vec(${d},${p})`)}for(let f of[{m:20,n:18},{m:32,n:64},{m:70,n:130}]){let d=f.m,p=128,m=f.n,g=a(d*p),h=a(m*p),b=Fe(h),v=r.uploadGpuRaw(new Uint8Array(b.codes.buffer,b.codes.byteOffset,b.codes.byteLength)),w=r.uploadGpuRaw(new Uint8Array(b.scales.buffer,b.scales.byteOffset,b.scales.byteLength)),y=await r.matmulQ8Shared(g,v,w,d,p,m),_=he(b),G=new Float32Array(d*m);for(let x=0;x<d;x++)for(let k=0;k<m;k++){let A=0;for(let U=0;U<p;U++)A+=g[x*p+U]*_[k*p+U];G[x*m+k]=A}if(v.destroy?.(),w.destroy?.(),!e(y,G))return t(`matmul_q8_shared(${d},${m})`)}if(r.qShared2Ok){let f=[{m:64,k:128,n:128},{m:65,k:128,n:130},{m:100,k:160,n:18},{m:70,k:96,n:200}];for(let d of f){let p=d.m,m=d.k,g=d.n,h=a(p*m),b=a(g*m),v=new Float32Array(p*g),w=Fe(b),y=he(w);for(let B=0;B<p;B++)for(let M=0;M<g;M++){let O=0;for(let T=0;T<m;T++)O+=h[B*m+T]*y[M*m+T];v[B*g+M]=O}let _=r.uploadGpuRaw(new Uint8Array(w.codes.buffer,w.codes.byteOffset,w.codes.byteLength)),G=r.uploadGpuRaw(new Uint8Array(w.scales.buffer,w.scales.byteOffset,w.scales.byteLength)),x=await r.matmulQ8Shared2(h,_,G,p,m,g);_.destroy?.(),G.destroy?.();let k=De(b),A=be(k),U=new Float32Array(p*g);for(let B=0;B<p;B++)for(let M=0;M<g;M++){let O=0;for(let T=0;T<m;T++)O+=h[B*m+T]*A[M*m+T];U[B*g+M]=O}let P=r.uploadGpuRaw(k.nibbles),S=r.uploadGpuRaw(new Uint8Array(k.scales.buffer,k.scales.byteOffset,k.scales.byteLength)),F=r.uploadGpuRaw(new Uint8Array(k.mins.buffer,k.mins.byteOffset,k.mins.byteLength)),q=await r.matmulQ4Shared2(h,P,S,F,p,m,g);if(P.destroy?.(),S.destroy?.(),F.destroy?.(),!e(x,v)||!e(q,U)){r.qShared2Ok=!1,console.warn(`[selfValidate] matmul_t_q8/q4_shared2 KO sur ce GPU (m=${p}, k=${m}, n=${g}) : repli sur les tuiles 32\xD764 v1 (plus lentes, m\xEAme r\xE9sultat).`);break}}}{let d=a(1632),p=new Uint8Array(d.buffer,d.byteOffset,d.byteLength),m=(g,h)=>g.length===h.length&&g.every((b,v)=>b===h[v]);if(!m(await r.quantizeToBytes("F32",p,1632,"q8"),await r.quantizeToBytes("F32",p,1632,"q8",256)))return t("quantize_chunk_q8");if(!m(await r.quantizeToBytes("F32",p,1632,"q4"),await r.quantizeToBytes("F32",p,1632,"q4",256)))return t("quantize_chunk_q4")}return!0}async function Na(r,n){let{rand:t}=n;if(r.gemvMOk){let e=globalThis,a=null,s=r.gemvRtOk;r.gemvRtOk=!1;try{for(let[i,u,o,c]of[["q8",1,2560,37],["q8",2,2560,37],["q4k",2,10240,7],["q8",2,10240,7],["q8",8,10240,5],["q4k",1,2560,29],["q4k",3,2560,29],["q4k",8,10240,5],["q8",5,2560,11],["q4",1,2560,33],["q4",4,10240,6]]){let l,f;if(i==="q4"){f=t(c*o);let _=r.uploadGpu(f);l=r.f32ToQ4Gpu(_,c*o),_.destroy?.(),f=be(await za(r,l,c*o))}else if(i==="q8"){f=t(c*o);let _=r.uploadGpu(f);l=r.f32ToQ8Gpu(_,c*o),_.destroy?.(),f=he(Fe(f))}else{let _=c*o/256,G=new Uint8Array(_*144);for(let x=0;x<G.length;x++)G[x]=Math.random()*256|0;for(let x=0;x<_;x++){let k=new DataView(G.buffer,x*144);k.setUint16(0,ce(.01+Math.random()*.02),!0),k.setUint16(2,ce(.005+Math.random()*.01),!0)}f=ke(G,_),l=r.uploadKq("Q4_K",G)}let d=t(u*o),p=new Float32Array(u*c);for(let _=0;_<u;_++)for(let G=0;G<c;G++){let x=0;for(let k=0;k<o;k++)x+=d[_*o+k]*f[G*o+k];p[_*c+G]=x}let m=r.storage(d.byteLength);r.device.queue.writeBuffer(m,0,d);let g=[],h=r.device.createCommandEncoder(),b=r.recMM(h,g,m,l,u,o,c,!1),v=r.device.createBuffer({size:u*c*4,usage:e.GPUBufferUsage.COPY_DST|e.GPUBufferUsage.MAP_READ});h.copyBufferToBuffer(b,0,v,0,u*c*4),r.device.queue.submit([h.finish()]),await v.mapAsync(e.GPUMapMode.READ);let w=new Float32Array(v.getMappedRange().slice(0));v.unmap(),v.destroy(),Qa(l),r.release([...g,m]);let y=0;for(let _ of p)y=Math.max(y,Math.abs(_));if(!w.every((_,G)=>Math.abs(_-p[G])<=.002*(y+1))){a=`${i} m=${u} k=${o} n=${c}`;break}}}catch(i){a=String(i)}finally{r.gemvRtOk=s}a?(r.gemvMOk=!1,console.error(`[selfValidate] GEMV 4 colonnes KO (${a}) : repli sur matmul_t_*_vec (m = 1) et les kernels de prefill (m \u2265 2).`)):console.log("[selfValidate] GEMV 4 colonnes OK (int8, q4, Q4_K natif, m = 1 \xE0 8)")}return!0}async function $a(r,n){let{rand:t}=n;if(!r.gemvRtOk)return!0;let e=globalThis,a=null;try{let s=[["q4k",2,2048,9],["q4k",3,2048,7],["q4k",5,10240,6],["q4k",8,2048,13],["q4k",9,2048,5],["q4k",12,4096,3],["q4k",16,2048,5],["q8",2,2048,11],["q8",4,8192,6],["q8",7,2048,9],["q8",8,2560,5],["q8",10,8192,3],["q8",16,2048,7]];for(let[i,u,o,c]of s){let l,f;if(i==="q8"){f=t(c*o);let _=r.uploadGpu(f);l=r.f32ToQ8Gpu(_,c*o),_.destroy?.(),f=he(Fe(f))}else{let _=c*o/256,G=new Uint8Array(_*144);for(let x=0;x<G.length;x++)G[x]=Math.random()*256|0;for(let x=0;x<_;x++){let k=new DataView(G.buffer,x*144);k.setUint16(0,ce(.01+Math.random()*.02),!0),k.setUint16(2,ce(.005+Math.random()*.01),!0)}f=ke(G,_),l=r.uploadKq("Q4_K",G)}let d=t(u*o),p=new Float32Array(u*c);for(let _=0;_<u;_++)for(let G=0;G<c;G++){let x=0;for(let k=0;k<o;k++)x+=d[_*o+k]*f[G*o+k];p[_*c+G]=x}let m=r.storage(d.byteLength);r.device.queue.writeBuffer(m,0,d);let g=[],h=r.device.createCommandEncoder(),b=r.recMM(h,g,m,l,u,o,c,!1),v=r.device.createBuffer({size:u*c*4,usage:e.GPUBufferUsage.COPY_DST|e.GPUBufferUsage.MAP_READ});h.copyBufferToBuffer(b,0,v,0,u*c*4),r.device.queue.submit([h.finish()]),await v.mapAsync(e.GPUMapMode.READ);let w=new Float32Array(v.getMappedRange().slice(0));v.unmap(),v.destroy(),Qa(l),r.release([...g,m]);let y=0;for(let _ of p)y=Math.max(y,Math.abs(_));if(!w.every((_,G)=>Math.abs(_-p[G])<=.002*(y+1))){a=`${i} m=${u} k=${o} n=${c}`;break}}}catch(s){a=String(s)}return a?(r.gemvRtOk=!1,console.error(`[selfValidate] GEMV tuil\xE9 KO (${a}) : repli sur les GEMV 4 colonnes et les kernels de prefill (m = 2 \xE0 16).`)):console.log("[selfValidate] GEMV tuil\xE9 OK (int8, Q4_K natif, m = 2 \xE0 16)"),!0}async function za(r,n,t){let e=t/32,a=Math.ceil(e/2)*4,[s,i,u]=await Promise.all([Mt(r,n.nib,t/2),Mt(r,n.sc,a),Mt(r,n.mn,a)]);return{nibbles:new Uint8Array(s),scales:new Uint16Array(i,0,e),mins:new Uint16Array(u,0,e),nElems:t}}async function xo(r,n,t){let e=t/32,[a,s]=await Promise.all([Mt(r,n.codes,t),Mt(r,n.sc,Math.ceil(e/2)*4)]);return{codes:new Int8Array(a),scales:new Uint16Array(s,0,e),nElems:t}}function Wa(r,n,t,e){if(r.length!==n.length)return!1;for(let a=0;a<r.length;a++)if(Math.abs(r[a]-n[a])>1)return!1;return t.every((a,s)=>a.length===e[s].length&&a.every((i,u)=>Math.abs(i-e[s][u])<=1))}async function Mt(r,n,t){let e=globalThis,a=r.device.createBuffer({size:t,usage:e.GPUBufferUsage.COPY_DST|e.GPUBufferUsage.MAP_READ}),s=r.device.createCommandEncoder();s.copyBufferToBuffer(n,0,a,0,t),r.device.queue.submit([s.finish()]),await a.mapAsync(e.GPUMapMode.READ);let i=a.getMappedRange().slice(0);return a.unmap(),a.destroy(),i}function Qa(r){r&&(r.kq?r.buf?.destroy?.():r.codes?(r.codes.destroy?.(),r.sc?.destroy?.()):r.nib?(r.nib.destroy?.(),r.sc?.destroy?.(),r.mn?.destroy?.()):r.destroy?.())}var ja,Ia=V(()=>{"use strict";ot();ut();wt();Be();Be();ja=r=>Uint8Array.from({length:r.nElems},(n,t)=>t&1?r.nibbles[t>>1]>>4:r.nibbles[t>>1]&15)});function Va(r){let n=new Uint8Array(r*144);for(let t=0;t<n.length;t++)n[t]=Math.random()*256|0;for(let t=0;t<r;t++){let e=new DataView(n.buffer,t*144);e.setUint16(0,ce(.01+Math.random()*.02),!0),e.setUint16(2,ce(.005+Math.random()*.01),!0)}return n}async function Ya(r,n){if(!r.dsparkOk)return!0;let t=globalThis,e=null;try{for(let[a,s,i]of[[333,217,3],[4113,4100,0]]){let u=Va(a),o=Va(a),c=ke(u.subarray(s*144,(s+1)*144),1),l=ke(o,a),f=n.rand(2*a),d=new Float32Array(a);for(let A=0;A<a;A++){let U=0;for(let P=0;P<256;P++)U+=l[A*256+P]*c[P];d[A]=f[a+A]+U}let p=r.uploadKq("Q4_K",u),m=r.uploadKq("Q4_K",o),g=new Uint32Array(8);g[i]=s;let h=r.storage(g.byteLength);r.device.queue.writeBuffer(h,0,g);let b=r.storage(f.byteLength);r.device.queue.writeBuffer(b,0,f);let v=[],w=r.device.createCommandEncoder(),y=r.recDsparkMarkov(w,v,h,i,p.buf,m.buf,b,1,a),_=r.device.createBuffer({size:a*4,usage:t.GPUBufferUsage.COPY_DST|t.GPUBufferUsage.MAP_READ});w.copyBufferToBuffer(y,0,_,0,a*4),r.device.queue.submit([w.finish()]),await _.mapAsync(t.GPUMapMode.READ);let G=new Float32Array(_.getMappedRange().slice(0));_.unmap(),_.destroy(),p.buf.destroy?.(),m.buf.destroy?.(),r.release([...v,h,b]);let x=0;for(let A of d)x=Math.max(x,Math.abs(A));let k=G.findIndex((A,U)=>!(Math.abs(A-d[U])<=.002*(x+1)));if(k>=0){e=`n=${a} ligne ${k} : ${G[k]} contre ${d[k]}`;break}}}catch(a){e=String(a)}return e?(r.dsparkOk=!1,console.error(`[selfValidate] Markov DSpark KO (${e}) : drafter coup\xE9, d\xE9codage jeton par jeton.`)):console.log("[selfValidate] Markov DSpark OK (Q4_K natif, w1[prev] lu sur le GPU)"),!0}var Xa=V(()=>{"use strict";Be()});async function Ja(r,n){let{fail:t,close:e,rand:a}=n,s=2,i=8,u=a(s*i),o=a(i),c=new Float32Array(s*i);for(let g=0;g<s;g++){let h=0;for(let v=0;v<i;v++)h+=u[g*i+v]**2;let b=1/Math.sqrt(h/i+1e-5);for(let v=0;v<i;v++)c[g*i+v]=u[g*i+v]*b*o[v]}if(!e(await r.rmsnorm(u,o,s,i),c))return t("rmsnorm");if(!e(await r.rmsnorm(u,o,s,i,1e-5,!0),We(u,o,s,i,1e-5,!0)))return t("rmsnorm.onePlus");let l=a(16),f=a(16),d=l.map((g,h)=>g/(1+Math.exp(-g))*f[h]);if(!e(await r.swiglu(l,f),d))return t("swiglu");let p=l.map((g,h)=>Ir(g)*f[h]);if(!e(await r.geglu(l,f),p))return t("geglu");let m=l.map((g,h)=>g+f[h]);if(!e(await r.add(l,f),m))return t("add");{let g=65535*64+257,h=new Float32Array(g),b=new Float32Array(g),v=[0,1,63,64,65535*64-1,65535*64,g-1];for(let _ of v)h[_]=_%7-3,b[_]=_%5-2;let w=await r.add(h,b),y=w.length===g;for(let _ of v)Math.abs(w[_]-(h[_]+b[_]))>1e-5&&(y=!1);if(!y)return t("grid1D.add(2D)")}return!0}async function Za(r,n){let{fail:t,rand:e,closeRel:a}=n;{let l=e(8);if(!a(await r.rope(l,2,4,2,1,1e4),ht(l,2,4,2,1,1e4)))return t("rope")}{let l=e(384),f=new Float32Array(64/2).fill(1);if(!a(await r.ropeFactors(l,f,6,64,2,7,5e5),ht(l,6,64,2,7,5e5)))return t("rope_factors.ones");let d=Float32Array.from({length:64/2},(p,m)=>1+m%5*.7);if(!a(await r.ropeFactors(l,d,6,64,2,7,5e5),Ea(l,d,6,64,2,7,5e5)))return t("rope_factors")}{let l=e(384);if(!a(await r.rope(l,6,64,2,7,5e5,!0),Ft(l,6,64,2,7,5e5)))return t("rope.interleaved");let f=e(8);if(!a(await r.rope(f,2,4,2,3,1e4,!0),Ft(f,2,4,2,3,1e4)))return t("rope.interleaved.hd4");let d=e(384);if(!a(await r.rope(d,6,64,2,0,5e5,!0),Ft(d,6,64,2,0,5e5)))return t("rope.interleaved.pos0");let p=64/2,m=new Float32Array(384);for(let w=0;w<6;w++)for(let y=0;y<p;y++)m[w*64+2*y]=l[w*64+y],m[w*64+2*y+1]=l[w*64+y+p];let g=await r.rope(m,6,64,2,7,5e5,!0),h=await r.rope(l,6,64,2,7,5e5,!1),b=new Float32Array(384);for(let w=0;w<6;w++)for(let y=0;y<p;y++)b[w*64+2*y]=h[w*64+y],b[w*64+2*y+1]=h[w*64+y+p];if(!a(g,b))return t("rope.interleaved.equivalence");let v=Float32Array.from({length:p},(w,y)=>1+y%5*.7);if(!a(await r.ropeFactors(l,v,6,64,2,7,5e5,!0),Ft(l,6,64,2,7,5e5,v)))return t("rope_factors.interleaved")}{let u=[16,24,24],o=1e6,c=3,l=c*2,f=5,d=e(l*128),p=new Uint32Array(c*3);for(let b=0;b<c;b++){let v=f+b;p.set([v,v,v],b*3)}let m=new Uint32Array([5,5,5,5,6,9,5,7,5]),g=a(await r.ropeMrope(d,p,l,128,2,u,o),ht(d,l,128,2,f,o)),h=a(await r.ropeMrope(d,m,l,128,2,u,o),Ra(d,m,l,128,2,u,o));(!g||!h)&&(r.mropeOk=!1,console.error(`[selfValidate] rope_mrope KO sur ce GPU (${g?"positions 3D":"d\xE9g\xE9n\xE9r\xE9\u2260rope"}). Vision d\xE9sactiv\xE9e, chat texte intact.`))}return!0}async function ei(r,n){let{fail:t,rand:e,closeRel:a}=n;{let f=e(32),d=e(32),p=e(32);if(!a(await r.attention(f,d,p,2,4,2,4,2),Ue(f,d,p,2,4,2,4,2)))return t("attention");let m=.3,g=5;if(!a(await r.attention(f,d,p,2,4,2,4,2,m,g),Ue(f,d,p,2,4,2,4,2,m,g)))return t("attention.softcap");{let G=e(24),x=e(48),k=e(48);for(let A of[1,4,8,64]){if(!a(await r.attention(G,x,k,3,2,1,4,9,void 0,0,A),Ue(G,x,k,3,2,1,4,9,void 0,0,A)))return t(`attention.window(${A})`);if(!a(await r.attentionDecode(G,x,k,3,2,1,4,9,void 0,0,A),Ue(G,x,k,3,2,1,4,9,void 0,0,A)))return t(`attention_decode.window(${A})`)}}{let h=await r.quantizeKvReadback(d,4,2,4),b=await r.quantizeKvReadback(p,4,2,4),v=await r.attentionQ8Kv(f,h.codes,h.scales,b.codes,b.scales,2,4,2,4,2),w=(k,A)=>{let U=new Float32Array(32);for(let P=0;P<4;P++)for(let S=0;S<2;S++){let F=A[P*2+S];for(let q=0;q<4;q++){let B=P*2*4+S*4+q,M=k[B>>2]>>(B&3)*8&255;U[B]=(M<128?M:M-256)*F}}return U},y=w(h.codes,h.scales),_=w(b.codes,b.scales),G=Ue(f,y,_,2,4,2,4,2);if(!a(v,G,.005))return t("attention.q8kv");let x=0;for(let k=0;k<d.length;k++)x=Math.max(x,Math.abs(y[k]-d[k]));if(x>.05)return t("quantize_kv.error")}}{let s=u=>{r.attnDecodeOk=!1,console.error("[selfValidate] attention d\xE9codage HS sur ce GPU (\xE9tape :",u,") \u2192 repli kernels classiques (plus lents \xE0 contexte long, corrects)")},i=[{nT:1,nH:14,nKv:2,hd:64,past:300},{nT:10,nH:14,nKv:2,hd:64,past:173}];for(let u of i){if(!r.attnDecodeOk)break;let o=u.past+u.nT,c=e(u.nT*u.nH*u.hd),l=e(o*u.nKv*u.hd),f=e(o*u.nKv*u.hd);if(!a(await r.attentionDecode(c,l,f,u.nT,u.nH,u.nKv,u.hd,u.past),Ue(c,l,f,u.nT,u.nH,u.nKv,u.hd,u.past))){s(`decode(nT=${u.nT})`);break}let d=await r.quantizeKvReadback(l,o,u.nKv,u.hd),p=await r.quantizeKvReadback(f,o,u.nKv,u.hd),m=await r.attentionQ8KvDecode(c,d.codes,d.scales,p.codes,p.scales,u.nT,u.nH,u.nKv,u.hd,u.past),g=await r.attentionQ8Kv(c,d.codes,d.scales,p.codes,p.scales,u.nT,u.nH,u.nKv,u.hd,u.past);if(!a(m,g,.005)){s(`decode.q8kv(nT=${u.nT})`);break}}if(r.attnDecodeOk){let d=e(64),p=e(350*8),m=e(350*8);a(await r.attentionDecode(d,p,m,2,4,2,8,173,.3,5),Ue(d,p,m,2,4,2,8,173,.3,5))||s("decode.softcap")}if(r.attnDecodeOk){let d=e(256),p=e(9088),m=e(9088);a(await r.attentionDecode(d,p,m,1,2,1,128,70),Ue(d,p,m,1,2,1,128,70))||s("decode.hd128")}}{let s=o=>{r.attnPrefillOk=!1,console.error("[selfValidate] attention prefill tuil\xE9e HS sur ce GPU (\xE9tape :",o,") \u2192 repli kernel classique (plus lent en prefill, correct)")},i=[{nT:37,nH:14,nKv:2,hd:64,past:0,sc:void 0,cap:0,win:0},{nT:13,nH:14,nKv:2,hd:64,past:173,sc:void 0,cap:0,win:0},{nT:1,nH:14,nKv:2,hd:64,past:300,sc:void 0,cap:0,win:0},{nT:4,nH:4,nKv:2,hd:32,past:7,sc:void 0,cap:0,win:0},{nT:5,nH:4,nKv:2,hd:32,past:0,sc:void 0,cap:0,win:0},{nT:9,nH:2,nKv:1,hd:128,past:70,sc:void 0,cap:0,win:0},{nT:6,nH:4,nKv:2,hd:8,past:17,sc:.3,cap:5,win:0}];for(let o of i){let c=o.past+o.nT,l=e(o.nT*o.nH*o.hd),f=e(c*o.nKv*o.hd),d=e(c*o.nKv*o.hd);if(!a(await r.attentionPrefill(l,f,d,o.nT,o.nH,o.nKv,o.hd,o.past,o.sc,o.cap,o.win),Ue(l,f,d,o.nT,o.nH,o.nKv,o.hd,o.past,o.sc,o.cap,o.win))){s(`prefill(nT=${o.nT},hd=${o.hd},past=${o.past}${o.cap>0?",softcap":""})`);break}}if(r.attnPrefillOk){let m=e(80),g=e(76),h=e(76);for(let b of[1,4,8,64])if(!a(await r.attentionPrefill(m,g,h,10,2,1,4,9,void 0,0,b),Ue(m,g,h,10,2,1,4,9,void 0,0,b))){s(`prefill.window(${b})`);break}}let u=[{nT:37,nH:14,nKv:2,hd:64,past:0,win:0},{nT:13,nH:14,nKv:2,hd:64,past:173,win:0},{nT:10,nH:2,nKv:1,hd:8,past:9,win:4}];for(let o of u){if(!r.attnPrefillOk)break;let c=o.past+o.nT,l=e(o.nT*o.nH*o.hd),f=e(c*o.nKv*o.hd),d=e(c*o.nKv*o.hd),p=await r.quantizeKvReadback(f,c,o.nKv,o.hd),m=await r.quantizeKvReadback(d,c,o.nKv,o.hd),g=await r.attentionQ8KvPrefill(l,p.codes,p.scales,m.codes,m.scales,o.nT,o.nH,o.nKv,o.hd,o.past,void 0,0,o.win),h=await r.attentionQ8Kv(l,p.codes,p.scales,m.codes,m.scales,o.nT,o.nH,o.nKv,o.hd,o.past,void 0,0,o.win);if(!a(g,h,.005)){s(`prefill.q8kv(nT=${o.nT},win=${o.win})`);break}}}return!0}async function ti(r,n){let{rand:t,closeRel:e}=n;{let a=i=>{r.rmsVecOk=!1,console.error("[selfValidate] RMSNorm parall\xE8le HS sur ce GPU (\xE9tape :",i,") \u2192 repli kernel une-ligne-par-thread (correct, plus lent en d\xE9codage)")},s=[{rows:1,dim:1024,onePlus:!1},{rows:1,dim:1536,onePlus:!1},{rows:1,dim:100,onePlus:!1},{rows:14,dim:64,onePlus:!1},{rows:37,dim:2048,onePlus:!1},{rows:3,dim:128,onePlus:!0}];for(let i of s){let u=t(i.rows*i.dim),o=t(i.dim),c=await r.rmsnormVec(u,o,i.rows,i.dim,1e-6,i.onePlus),l=await r.rmsnorm(u,o,i.rows,i.dim,1e-6,i.onePlus);if(!e(c,l,.005)){a(`rmsnorm_vec(${i.rows}\xD7${i.dim}${i.onePlus?",1+w":""})`);break}}}return!0}async function ri(r,n){let{fail:t,rand:e,closeRel:a}=n;{let d={seq:3,d:16,nHeads:4,nKvHeads:2,headDim:4,ffn:16,ropeTheta:1e4,eps:1e-6},p={attnNorm:e(16),wq:e(256),wk:e(128),wv:e(128),wo:e(256),bq:e(16),bk:e(8),bv:e(8),ffnNorm:e(16),wgate:e(256),wup:e(256),wdown:e(256)},m=e(48);if(!a(await r.layerForward(m,d,p),ir(m,d,p),.005))return t("layerForward")}{let p={seq:3,d:12,nHeads:4,nKvHeads:2,headDim:4,ffn:16,ropeTheta:1e4,eps:1e-6,attnScale:1/Math.sqrt(4),attnLogitSoftcap:5,act:"gelu",rmsGainOnePlus:!0},m={attnNorm:e(12),wq:e(192),wk:e(96),wv:e(96),wo:e(192),ffnNorm:e(12),wgate:e(192),wup:e(192),wdown:e(192),postAttnNorm:e(12),postFfnNorm:e(12)},g=e(36);if(!a(await r.layerForward(g,p,m),ir(g,p,m),.005))return t("layerForward.gemma2")}{let p={seq:3,d:12,nHeads:4,nKvHeads:2,headDim:4,ffn:16,ropeTheta:1e6,eps:1e-6},m={attnNorm:e(12),wq:e(192),wk:e(96),wv:e(96),wo:e(192),ffnNorm:e(12),wgate:e(192),wup:e(192),wdown:e(192),qNorm:e(4),kNorm:e(4)},g=e(36);if(!a(await r.layerForward(g,p,m),ir(g,p,m),.005))return t("layerForward.qwen3")}return!0}async function ni(r,n){if(!r.attnSplitOk)return!0;let{rand:t,closeRel:e}=n,a=globalThis,s=o=>{let c=r.storage(o.byteLength);return r.device.queue.writeBuffer(c,0,o),c},i=async(o,c)=>{let l=[],f=r.device.createCommandEncoder(),d=c(f,l),p=r.device.createBuffer({size:o*4,usage:a.GPUBufferUsage.COPY_DST|a.GPUBufferUsage.MAP_READ});f.copyBufferToBuffer(d,0,p,0,o*4),r.device.queue.submit([f.finish()]),await p.mapAsync(a.GPUMapMode.READ);let m=new Float32Array(p.getMappedRange().slice(0));return p.unmap(),p.destroy(),r.release(l),m},u=null;try{for(let o of[{nT:1,nH:16,nKv:8,hd:128,past:700,sc:void 0,cap:0,win:0},{nT:1,nH:16,nKv:8,hd:128,past:700,sc:.5,cap:0,win:0},{nT:1,nH:14,nKv:2,hd:64,past:300,sc:1,cap:0,win:0},{nT:7,nH:16,nKv:8,hd:128,past:400,sc:.5,cap:0,win:0},{nT:3,nH:4,nKv:2,hd:64,past:600,sc:.3,cap:5,win:256},{nT:8,nH:16,nKv:2,hd:32,past:2500,sc:1,cap:0,win:0},{nT:1,nH:8,nKv:2,hd:256,past:700,sc:.25,cap:0,win:512},{nT:1,nH:8,nKv:2,hd:512,past:300,sc:.2,cap:0,win:0},{nT:4,nH:16,nKv:4,hd:256,past:200,sc:.25,cap:0,win:0}]){let c=o.past+o.nT,l=`nT=${o.nT} t\xEAtes=${o.nH}/${o.nKv} hd=${o.hd} contexte=${c}${o.win?` fen\xEAtre=${o.win}`:""}`;if(!r.attnSplitPlan(o.nT,o.nH,o.hd,c,o.win)){u=`plan absent (${l})`;break}let f=t(o.nT*o.nH*o.hd),d=t(c*o.nKv*o.hd),p=t(c*o.nKv*o.hd),m=s(f),g=s(d),h=s(p),b=await i(o.nT*o.nH*o.hd,(v,w)=>r.recAttention(v,w,m,g,h,o.nT,o.nH,o.nKv,o.hd,c,o.past,o.sc,o.cap,o.win));if(r.release([m,g,h]),!e(b,Ue(f,d,p,o.nT,o.nH,o.nKv,o.hd,o.past,o.sc,o.cap,o.win),.001)){u=l;break}}if(!u)for(let o of[{nT:1,nH:16,nKv:8,hd:128,past:700,win:0},{nT:5,nH:14,nKv:2,hd:64,past:300,win:128}]){let c=o.past+o.nT,l=`int8 nT=${o.nT} hd=${o.hd} contexte=${c}${o.win?` fen\xEAtre=${o.win}`:""}`;if(!r.attnSplitPlan(o.nT,o.nH,o.hd,c,o.win)){u=`plan absent (${l})`;break}let f=t(o.nT*o.nH*o.hd),d=t(c*o.nKv*o.hd),p=t(c*o.nKv*o.hd);for(let w=0;w<f.length;w++)f[w]*=4;let m=await r.quantizeKvReadback(d,c,o.nKv,o.hd),g=await r.quantizeKvReadback(p,c,o.nKv,o.hd),h=[s(f),s(m.codes),s(m.scales),s(g.codes),s(g.scales)],b=await i(o.nT*o.nH*o.hd,(w,y)=>r.recAttentionQ8(w,y,h[0],h[1],h[2],h[3],h[4],o.nT,o.nH,o.nKv,o.hd,c,o.past,void 0,0,o.win));r.release(h);let v=await r.attentionQ8Kv(f,m.codes,m.scales,g.codes,g.scales,o.nT,o.nH,o.nKv,o.hd,o.past,void 0,0,o.win);if(!e(b,v,.001)){u=l;break}}}catch(o){u=String(o)}return u?(r.attnSplitOk=!1,console.error(`[selfValidate] attention de d\xE9codage d\xE9coup\xE9e (split-K) KO (${u}) : repli sur un workgroup par t\xEAte.`)):console.log("[selfValidate] attention split-K OK (f32, int8, t\xEAtes 64-512, fen\xEAtre, softcap, nT \u2264 8, tranches \xE9largies)"),!0}async function ai(r,n){let{rand:t}=n,e=r.attnSplitOk;r.attnSplitOk=!1;try{if(r.attnWideOk){let a=(o,c)=>o.length===c.length&&o.every((l,f)=>Math.abs(l-c[f])<=.001*(1+Math.abs(c[f]))),s=globalThis,i=o=>{let c=r.storage(o.byteLength);return r.device.queue.writeBuffer(c,0,o),c},u=null;try{for(let o of[{hd:256,nH:8,nKv:2,win:512,nT:1,past:700,sc:1,cap:0},{hd:512,nH:8,nKv:2,win:0,nT:1,past:130,sc:1,cap:0},{hd:512,nH:8,nKv:2,win:0,nT:5,past:70,sc:1,cap:0},{hd:256,nH:8,nKv:2,win:40,nT:7,past:90,sc:1,cap:0},{hd:256,nH:16,nKv:4,win:0,nT:3,past:66,sc:1/16,cap:0},{hd:256,nH:4,nKv:1,win:0,nT:2,past:10,sc:1/16,cap:5}]){let c=o.past+o.nT,l=t(o.nT*o.nH*o.hd),f=t(c*o.nKv*o.hd),d=t(c*o.nKv*o.hd),p=i(l),m=i(f),g=i(d),h=[],b=r.device.createCommandEncoder(),v=r.recAttention(b,h,p,m,g,o.nT,o.nH,o.nKv,o.hd,c,o.past,o.sc,o.cap,o.win),w=o.nT*o.nH*o.hd,y=r.device.createBuffer({size:w*4,usage:s.GPUBufferUsage.COPY_DST|s.GPUBufferUsage.MAP_READ});b.copyBufferToBuffer(v,0,y,0,w*4),r.device.queue.submit([b.finish()]),await y.mapAsync(s.GPUMapMode.READ);let _=new Float32Array(y.getMappedRange().slice(0));if(y.unmap(),y.destroy(),r.release([...h,p,m,g]),!a(_,Ue(l,f,d,o.nT,o.nH,o.nKv,o.hd,o.past,o.sc,o.cap,o.win))){u=`hd=${o.hd} nT=${o.nT} past=${o.past} fen\xEAtre=${o.win}`;break}}}catch(o){u=String(o)}u?(r.attnWideOk=!1,console.error(`[selfValidate] attention large KO (${u}) : repli sur le kernel un-thread-par-t\xEAte.`)):console.log("[selfValidate] attention large OK (t\xEAtes 256/512, fen\xEAtre, GQA, softcap, d\xE9codage + prefill)")}}finally{r.attnSplitOk=e}return!0}var ii=V(()=>{"use strict";Be();bt()});async function si(r,n){let{rand:t}=n;{let e=s=>{r.topKParOk=!1,console.error("[selfValidate] top-K parall\xE8le HS sur ce GPU (\xE9tape :",s,") \u2192 repli s\xE9lection sur un thread (correcte, plus lente)")},a=[{n:151936,k:64,ties:!1,label:"vocab Qwen (151936)"},{n:65536,k:64,ties:!1,label:"vocab World (65536)"},{n:1e3,k:64,ties:!1,label:"n non multiple de 128"},{n:300,k:64,ties:!1,label:"n < 1024 candidats"},{n:4096,k:8,ties:!1,label:"petit K"},{n:8192,k:64,ties:!0,label:"EX \xC6QUO (d\xE9partage)"}];for(let s of a){if(!r.topKParOk)break;let i=s.ties?Float32Array.from({length:s.n},(l,f)=>Math.round(Math.random()*6)+(f%7===0?3:0)):t(s.n),u=await r.topKReadback(i,s.k,"top_k"),o=await r.topKReadback(i,s.k,"top_k_par");if(!(u.length===o.length&&u.every((l,f)=>l===o[f]))){let l=u.findIndex((f,d)=>f!==o[d]);e(`top_k_par(${s.label}). Premier \xE9cart au rang ${l} : ${u[l]} vs ${o[l]}`);break}}}return!0}async function oi(r,n){let{fail:t,rand:e,closeRel:a}=n;{let f={d:16,nHeads:4,nKvHeads:2,headDim:4,ffn:16,ropeTheta:1e4,eps:1e-6},d={attnNorm:e(16),wq:e(256),wk:e(128),wv:e(128),wo:e(256),bq:e(16),bk:e(8),bv:e(8),ffnNorm:e(16),wgate:e(256),wup:e(256),wdown:e(256)},p=e(48),g=(await r.layerForward(p,{...f,seq:3},d)).slice(32,48),h=new Float32Array(0),b=await r.layerForwardKV(p.slice(0,32),{...f,seq:2},d,0,h,h),v=await r.layerForwardKV(p.slice(32,48),{...f,seq:1},d,2,b.k,b.v);if(!a(v.out,g,.005))return t("layerForwardKV")}{let u=e(4),o=e(40),c=new Float32Array(10);for(let p=0;p<10;p++){let m=0;for(let g=0;g<4;g++)m+=u[g]*o[p*4+g];c[p]=m}let l=0;for(let p=1;p<10;p++)c[p]>c[l]&&(l=p);let f=r.uploadGpu(o),d=await r.argmaxProjection(u,[{buf:f,rows:10,r0:0}],4,10,!1);if(f.destroy?.(),d!==l)return t("argmaxProjection")}{let f={seq:4,d:16,nHeads:4,nKvHeads:2,headDim:4,ffn:16,ropeTheta:1e4,eps:1e-6},d={attnNorm:e(16),wq:e(256),wk:e(128),wv:e(128),wo:e(256),bq:e(16),bk:e(8),bv:e(8),ffnNorm:e(16),wgate:e(256),wup:e(256),wdown:e(256)},p=e(16),m=e(64),g=new Float32Array(0),h=await r.layerForwardKV(m,{...f,seq:4},d,0,g,g,!0),b=We(h.out.slice(48,64),p,1,16,1e-6),v={attnNorm:r.uploadGpu(d.attnNorm),wq:r.uploadGpu(d.wq),wk:r.uploadGpu(d.wk),wv:r.uploadGpu(d.wv),wo:r.uploadGpu(d.wo),ffnNorm:r.uploadGpu(d.ffnNorm),wgate:r.uploadGpu(d.wgate),wup:r.uploadGpu(d.wup),wdown:r.uploadGpu(d.wdown),bq:r.uploadGpu(d.bq),bk:r.uploadGpu(d.bk),bv:r.uploadGpu(d.bv)},w=r.uploadGpu(p),y=r.kvQuant;r.kvQuant=!1,r.resetKvGpu();let _=await r.runDecodeGpu(m,{...f,seq:4},[v],0,w,"selftest-A");if(!a(_,b,.008))return r.resetKvGpu(),r.kvQuant=y,t("runDecodeGpu.prefill");await r.runDecodeGpu(m.slice(0,48),{...f,seq:3},[v],0,w,"selftest-B");let G=await r.runDecodeGpu(m.slice(48,64),{...f,seq:1},[v],3,w,"selftest-B");if(!a(G,b,.008))return r.resetKvGpu(),r.kvQuant=y,t("runDecodeGpu.decode");r.kvQuant=y,r.resetKvGpu();for(let x of Object.values(v))x?.destroy?.();w.destroy?.()}{let c=Float32Array.from({length:152064},()=>(Math.random()*2-1)*8),l=[...new Set(Array.from({length:40},()=>Math.floor(Math.random()*152064)))],f=c.slice();for(let U=0;U<152064;U++)f[U]=30*Math.tanh(f[U]/30);for(let U of l)f[U]=f[U]>0?f[U]/1.15:f[U]*1.15;let d=Array.from(f.keys()).sort((U,P)=>f[P]-f[U]).slice(0,64),p=globalThis,m=[],g=r.storage(152064*4);r.device.queue.writeBuffer(g,0,c),m.push(g);let h=r.device.createCommandEncoder(),b=r.uniform([152064],{offset:4,value:30});r.recordPass(h,"softcap_logits",[b,g],r.grid1D(152064));let v=r.bufU32(Uint32Array.from(l),p.GPUBufferUsage.STORAGE|p.GPUBufferUsage.COPY_DST),w=r.uniform([l.length],{offset:4,value:1.15});r.recordPass(h,"penalize_logits",[w,v,g],r.grid1D(l.length));let y=r.storage(512),_=r.uniform([152064,64]);r.recordPass(h,r.topKParOk?"top_k_par":"top_k",[_,g,y],[1,1,1]),m.push(b,v,w,_,y);let G=r.device.createBuffer({size:512,usage:p.GPUBufferUsage.COPY_DST|p.GPUBufferUsage.MAP_READ});h.copyBufferToBuffer(y,0,G,0,512),r.device.queue.submit([h.finish()]),await G.mapAsync(p.GPUMapMode.READ);let x=new Uint32Array(G.getMappedRange().slice(0));G.unmap(),G.destroy(),r.release(m);let k=x.slice(0,64),A=new Float32Array(x.buffer,256,64);r.topKOk=!0;for(let U=0;U<64;U++){let P=Math.abs(A[U]-f[d[U]])<=1e-4*(1+Math.abs(f[d[U]])),S=Math.abs(f[k[U]]-A[U])<=1e-4*(1+Math.abs(A[U]));if(!P||!S){r.topKOk=!1,console.error(`[selfValidate] top_k KO sur ce GPU (rang ${U}) : repli sur le sampling CPU plein-vocab (plus lent, m\xEAme r\xE9sultat).`);break}}}return!0}var ui=V(()=>{"use strict";Be()});async function ci(r,n){let{fail:t,closeRel:e}=n;{let s=new Uint8Array(720);for(let u=0;u<5;u++){let o=u*144,c=new DataView(s.buffer);c.setUint16(o,ce(.005+Math.random()*.05),!0),c.setUint16(o+2,ce(.001+Math.random()*.02),!0);for(let l=4;l<144;l++)s[o+l]=Math.random()*256|0}let i=await r.dequantizeQ4K(s,5*256);if(!e(i,ke(s,5),1e-4))return t("dequant.Q4_K")}{let a=p=>{let m=new Uint8Array(p);for(let g=0;g<p;g++)m[g]=Math.random()*256|0;return m},s=(p,m)=>{let g=new DataView(p.buffer),h=b=>m===210?b*210+208:b*m;for(let b=0;b*m<p.length;b++)g.setUint16(h(b),ce(.005+Math.random()*.05),!0);return p},u=s(a(136),34);if(!e(await r.dequantizeByType("Q8_0",u,128),er(u,4),1e-4))return t("dequant.Q8_0");let o=s(a(88),22);if(!e(await r.dequantizeByType("Q5_0",o,128),tr(o,4),1e-4))return t("dequant.Q5_0");let c=s(a(840),210);if(!e(await r.dequantizeByType("Q6_K",c,4*256),Ce(c,4),1e-4))return t("dequant.Q6_K");let l=s(a(72),18);if(!e(await r.dequantizeByType("Q4_0",l,128),rr(l,4),1e-4))return t("dequant.Q4_0");let f=a(704),d=new DataView(f.buffer);for(let p=0;p<4;p++)d.setUint16(p*176,ce(.005+Math.random()*.05),!0),d.setUint16(p*176+2,ce(.001+Math.random()*.02),!0);if(!e(await r.dequantizeByType("Q5_K",f,4*256),nr(f,4),1e-4))return t("dequant.Q5_K");if(r.dequantQ3kOk){let p=a(440),m=new DataView(p.buffer);for(let h=0;h<4;h++)m.setUint16(h*110+108,ce(.005+Math.random()*.05),!0);let g=await r.dequantizeByType("Q3_K",p,4*256);e(g,it(p,4),1e-4)||(r.dequantQ3kOk=!1,console.warn("[selfValidate] dequant.Q3_K en \xE9chec, repli sur CPU"))}if(r.dequantQ41Ok){let p=a(80),m=new DataView(p.buffer);for(let h=0;h<4;h++)m.setUint16(h*20,ce(.005+Math.random()*.05),!0),m.setUint16(h*20+2,ce(.001+Math.random()*.02),!0);let g=await r.dequantizeByType("Q4_1",p,128);e(g,st(p,4),1e-4)||(r.dequantQ41Ok=!1,console.warn("[selfValidate] dequant.Q4_1 en \xE9chec, repli sur CPU"))}if(r.dequantPq2Ok){let p=a(136),m=new DataView(p.buffer);for(let h=0;h<4;h++)m.setUint16(h*34,ce(.005+Math.random()*.05),!0);let g=await r.dequantizeByType("PQ2_0",p,512);e(g,Me(p,4),1e-4)||(r.dequantPq2Ok=!1,console.warn("[selfValidate] dequant.PQ2_0 en \xE9chec, repli sur CPU"))}}return!0}async function li(r,n){let{rand:t}=n;if(r.kqOk){let e=globalThis,a=(u,o,c)=>{let l=u==="Q4_K"?144:210,f=o*c/256,d=new Uint8Array(f*l);for(let p=0;p<d.length;p++)d[p]=Math.random()*256|0;for(let p=0;p<f;p++){let m=new DataView(d.buffer,p*l);u==="Q4_K"?(m.setUint16(0,ce(.01+Math.random()*.02),!0),m.setUint16(2,ce(.005+Math.random()*.01),!0)):m.setUint16(208,ce(.002+Math.random()*.004),!0)}return d},s=(u,o,c)=>{let l=0;for(let f of o)l=Math.max(l,Math.abs(f));return u.length===o.length&&u.every((f,d)=>Math.abs(f-o[d])<=c*(l+1))},i=null;try{for(let[u,o,c,l]of[["Q4_K",1,2560,37],["Q4_K",1,10240,5],["Q6_K",1,2560,37],["Q6_K",1,10240,5],["Q4_K",3,2560,9],["Q6_K",70,512,20]]){let f=a(u,l,c),d=u==="Q4_K"?ke(f,l*c/256):Ce(f,l*c/256),p=t(o*c),m=new Float32Array(o*l);for(let G=0;G<o;G++)for(let x=0;x<l;x++){let k=0;for(let A=0;A<c;A++)k+=p[G*c+A]*d[x*c+A];m[G*l+x]=k}let g=r.uploadKq(u,f),h=r.storage(p.byteLength);r.device.queue.writeBuffer(h,0,p);let b=[],v=r.device.createCommandEncoder(),w=r.recMM(v,b,h,g,o,c,l,!1),y=r.device.createBuffer({size:o*l*4,usage:e.GPUBufferUsage.COPY_DST|e.GPUBufferUsage.MAP_READ});v.copyBufferToBuffer(w,0,y,0,o*l*4),r.device.queue.submit([v.finish()]),await y.mapAsync(e.GPUMapMode.READ);let _=new Float32Array(y.getMappedRange().slice(0));if(y.unmap(),y.destroy(),g.buf.destroy(),r.release([...b,h]),!s(_,m,o===1?.002:.02)){i=`${u} m=${o} k=${c} n=${l}`;break}}}catch(u){i=String(u)}i?(r.kqOk=!1,console.error(`[selfValidate] poids K-quant natifs KO (${i}) : requantification int8.`)):console.log("[selfValidate] poids K-quant natifs OK (GEMV Q4_K/Q6_K, prefill via int8)")}return!0}async function fi(r,n){let{rand:t}=n;{let i=globalThis,u=async(c,l,f,d,p,m)=>{let g=r.storage(l.byteLength);r.device.queue.writeBuffer(g,0,l);let h=r.storage(f.byteLength);r.device.queue.writeBuffer(h,0,f);let b=r.uniform([d,p,m?.hd??1,m?.nk??1,m?.rep??1]),v=r.storage(d*p*4),w=r.device.createCommandEncoder();r.recordPass(w,c,[b,g,h,v],c==="hadamard_rows"?[p/1024,d,1]:r.grid1D(d*p));let y=r.device.createBuffer({size:d*p*4,usage:i.GPUBufferUsage.COPY_DST|i.GPUBufferUsage.MAP_READ});w.copyBufferToBuffer(v,0,y,0,d*p*4),r.device.queue.submit([w.finish()]),await y.mapAsync(i.GPUMapMode.READ);let _=new Float32Array(y.getMappedRange().slice(0));return y.unmap(),y.destroy(),r.release([g,h,b,v]),_},o=async c=>{for(let[l,f,d]of[[1,5120,void 0],[3,6144,{hd:128,nk:16,rep:3}],[2,17408,void 0]]){let p=Float32Array.from({length:l*f},()=>Math.random()*2-1),m=Float32Array.from({length:f},()=>Math.random()<.5?-1:1),g=Nr(p,l,f,m,d),h=await u(c,p,m,l,f,d);for(let b=0;b<g.length;b++)if(!(Math.abs(h[b]-g[b])<=1e-4*(1+Math.abs(g[b]))))return`T=${l} W=${f}${d?" (perm)":""} : [${b}] ${h[b]} au lieu de ${g[b]}`}return null};try{let c=await o("hadamard_rows_naive");if(c)r.hadamardOk=!1,r.fwhtOk=!1,console.error(`[selfValidate] rotation de Hadamard KO (${c}) : un mod\xE8le \xE0 poids repli\xE9s refusera de charger.`);else if(r.fwhtOk){let l=await o("hadamard_rows");l?(r.fwhtOk=!1,console.error(`[selfValidate] FWHT KO (${l}) : repli sur le kernel na\xEFf.`)):console.log("[selfValidate] rotation de Hadamard OK (FWHT, 5 120 / 6 144 permut\xE9e / 17 408)")}}catch(c){r.hadamardOk=!1,r.fwhtOk=!1,console.error("[selfValidate] rotation de Hadamard KO :",c)}}let e=r.pq2GemmOk,a=async(i,u,o,c)=>{let l=globalThis,f=(A,U)=>{let P=0;for(let S of U)P=Math.max(P,Math.abs(S));return A.length===U.length&&A.every((S,F)=>Math.abs(S-U[F])<=c*(P+1))},d=o*u/128,p=new Uint8Array(d*34);for(let A=0;A<p.length;A++)p[A]=Math.random()*256|0;let m=new DataView(p.buffer);for(let A=0;A<d;A++)m.setUint16(A*34,ce(.01+Math.random()*.02),!0);let g=Me(p,d),h=t(i*u),b=new Float32Array(i*o);for(let A=0;A<i;A++)for(let U=0;U<o;U++){let P=0;for(let S=0;S<u;S++)P+=h[A*u+S]*g[U*u+S];b[A*o+U]=P}let v=r.uploadKq("PQ2_0",p),w=r.storage(h.byteLength);r.device.queue.writeBuffer(w,0,h);let y=[],_=r.device.createCommandEncoder(),G=r.recMM(_,y,w,v,i,u,o,!1),x=r.device.createBuffer({size:i*o*4,usage:l.GPUBufferUsage.COPY_DST|l.GPUBufferUsage.MAP_READ});_.copyBufferToBuffer(G,0,x,0,i*o*4),r.device.queue.submit([_.finish()]),await x.mapAsync(l.GPUMapMode.READ);let k=new Float32Array(x.getMappedRange().slice(0));return x.unmap(),x.destroy(),v.buf.destroy(),r.release([...y,w]),f(k,b)?null:`m=${i} k=${u} n=${o}`};if(r.pq2NativeOk){r.pq2GemmOk=!1;let i=globalThis,u=(c,l,f)=>{let d=0;for(let p of l)d=Math.max(d,Math.abs(p));return c.length===l.length&&c.every((p,m)=>Math.abs(p-l[m])<=f*(d+1))},o=null;try{for(let[c,l,f]of[[1,2560,37],[1,9728,5],[1,2048,13],[1,384,7],[3,2560,9]]){let d=f*l/128,p=new Uint8Array(d*34);for(let A=0;A<p.length;A++)p[A]=Math.random()*256|0;let m=new DataView(p.buffer);for(let A=0;A<d;A++)m.setUint16(A*34,ce(.01+Math.random()*.02),!0);let g=Me(p,d),h=t(c*l),b=new Float32Array(c*f);for(let A=0;A<c;A++)for(let U=0;U<f;U++){let P=0;for(let S=0;S<l;S++)P+=h[A*l+S]*g[U*l+S];b[A*f+U]=P}let v=r.uploadKq("PQ2_0",p),w=r.storage(h.byteLength);r.device.queue.writeBuffer(w,0,h);let y=[],_=r.device.createCommandEncoder(),G=r.recMM(_,y,w,v,c,l,f,!1),x=r.device.createBuffer({size:c*f*4,usage:i.GPUBufferUsage.COPY_DST|i.GPUBufferUsage.MAP_READ});_.copyBufferToBuffer(G,0,x,0,c*f*4),r.device.queue.submit([_.finish()]),await x.mapAsync(i.GPUMapMode.READ);let k=new Float32Array(x.getMappedRange().slice(0));if(x.unmap(),x.destroy(),v.buf.destroy(),r.release([...y,w]),!u(k,b,c===1?.002:.02)){o=`m=${c} k=${l} n=${f}`;break}}}catch(c){o=String(c)}o?(r.pq2NativeOk=!1,console.error(`[selfValidate] poids PQ2_0 natifs KO (${o}) : requantification int8.`)):console.log("[selfValidate] poids PQ2_0 natifs OK (GEMV ternaire, prefill via int8)")}r.pq2GemmOk=e&&r.pq2NativeOk;let s=r.pq2Gemm2Ok;if(r.pq2Gemm2Ok=!1,r.pq2GemmOk){let i=null;try{for(let[u,o,c]of[[2,2560,9],[3,384,67],[37,5120,70],[70,17408,33],[33,2560,129]])if(i=await a(u,o,c,.001),i)break}catch(u){i=String(u)}i?(r.pq2GemmOk=!1,console.error(`[selfValidate] GEMM PQ2_0 tuil\xE9 KO (${i}) : prefill par requantification int8.`)):console.log("[selfValidate] GEMM PQ2_0 tuil\xE9 OK (prefill sans requantification)")}if(r.pq2Gemm2Ok=s&&r.pq2GemmOk,r.pq2Gemm2Ok){let i=null;try{for(let[u,o,c]of[[64,2560,129],[70,17408,33],[65,384,67],[128,5120,130]])if(i=await a(u,o,c,.001),i)break}catch(u){i=String(u)}i?(r.pq2Gemm2Ok=!1,console.error(`[selfValidate] GEMM PQ2_0 v2 KO (${i}) : tuile 32\xD764 au prefill.`)):console.log("[selfValidate] GEMM PQ2_0 v2 OK (tuile 64\xD7128)")}return!0}var di=V(()=>{"use strict";Be();Be()});async function pi(r,n){let{rand:t}=n;if(r.rwkvWkv7Ok){let i=t(128),u=t(16),o=t(16),c=t(16),l=t(16),f=t(16),d=Float32Array.from({length:16},()=>Math.random()*.5+.5),p=i.slice(),m=new Float32Array(16);for(let x=0;x<2;x++){let k=x*8;for(let A=0;A<8;A++){let U=x*8*8+A*8,P=c[k+A],S=0;for(let q=0;q<8;q++)S+=f[k+q]*p[U+q];let F=0;for(let q=0;q<8;q++){let B=d[k+q]*p[U+q]+P*o[k+q]+l[k+q]*S;p[U+q]=B,F+=u[k+q]*B}m[k+A]=F}}let g=await r.rwkvWkv7(i.slice(),u,d,o,c,f,l,2,8),h=(x,k)=>x.length===k.length&&x.every((A,U)=>Math.abs(A-k[U])<=.001*(1+Math.abs(k[U])));!h(g.S,p)||!h(g.y,m)?(r.rwkvWkv7Ok=!1,console.error("[selfValidate] RWKV-7 WKV KO sur ce GPU : une archi RWKV (moteur v2) refuserait de charger (non bloquant pour le chat texte).")):console.log("[selfValidate] RWKV-7 WKV OK (r\xE9currence \xE0 \xE9tat fixe, moteur v2)");let b=16,v=t(b),w=t(b),y=t(b*6),_=new Float32Array(b*6);for(let x=0;x<6;x++)for(let k=0;k<b;k++){let A=x*b+k;_[A]=v[k]+(w[k]-v[k])*y[A]}let G=await r.rwkvTokenShift(v,w,y,b);if(h(G,_)?console.log("[selfValidate] RWKV-7 token-shift OK"):(r.rwkvWkv7Ok=!1,console.error("[selfValidate] RWKV-7 token-shift KO sur ce GPU (non bloquant pour le chat texte).")),r.rwkvResidentOk){let x=globalThis,k=x.GPUBufferUsage.STORAGE|x.GPUBufferUsage.COPY_DST|x.GPUBufferUsage.COPY_SRC,A=2,U=8,P=A*U,S=(q,B)=>{let M=Math.max(16,Math.ceil((q.length*4+(B?4:0))/16)*16),O=r.device.createBuffer({size:M,usage:x.GPUBufferUsage.UNIFORM|x.GPUBufferUsage.COPY_DST});return r.device.queue.writeBuffer(O,0,new Uint32Array(q)),B&&r.device.queue.writeBuffer(O,B.off,new Float32Array([B.val])),O},F=q=>r.device.createBuffer({size:q*4,usage:k});try{let q=t(P),B=t(P),M=t(P),O=Float32Array.from({length:P},()=>Math.random()),T=new Float32Array(P),D=new Float32Array(P),C=new Float32Array(P);for(let ye=0;ye<A;ye++){let ge=0;for(let Oe=0;Oe<U;Oe++){let Pe=q[ye*U+Oe]*B[ye*U+Oe];ge+=Pe*Pe}ge=Math.sqrt(ge)||1e-12;for(let Oe=0;Oe<U;Oe++){let Pe=ye*U+Oe,$t=q[Pe]*B[Pe]/ge;D[Pe]=-$t,C[Pe]=$t*O[Pe],T[Pe]=q[Pe]*(1+(O[Pe]-1)*M[Pe])}}let H=F(P),$=F(P),ne=F(P);r.dispatch("rwkv_kprep",[S([A,U]),r.buf(q,k),r.buf(O,k),r.buf(B,k),r.buf(M,k),H,$,ne],r.grid1D(A));let ae=h(await r.readBack(H,P*4),T)&&h(await r.readBack($,P*4),D)&&h(await r.readBack(ne,P*4),C);H.destroy?.(),$.destroy?.(),ne.destroy?.();let ie=t(P),ue=t(P),j=t(P),Q=t(P),R=t(P),L=t(P),z=new Float32Array(P);for(let ye=0;ye<A;ye++){let ge=ye*U,Oe=0;for(let ve=0;ve<U;ve++)Oe+=ie[ge+ve];Oe/=U;let Pe=0;for(let ve=0;ve<U;ve++){let Ln=ie[ge+ve]-Oe;Pe+=Ln*Ln}Pe/=U;let $t=1/Math.sqrt(Pe+64e-5),En=0;for(let ve=0;ve<U;ve++)En+=ue[ge+ve]*T[ge+ve]*j[ge+ve];for(let ve=0;ve<U;ve++)z[ge+ve]=(ie[ge+ve]-Oe)*$t*R[ge+ve]+L[ge+ve]+En*Q[ge+ve]}let N=new Float32Array(2*P);N.set(R,0),N.set(L,P);let K=F(P);r.dispatch("rwkv_out_gn",[S([A,U],{off:8,val:64e-5}),r.buf(ie,k),r.buf(ue,k),r.buf(T,k),r.buf(j,k),r.buf(Q,k),r.buf(N,k),K],r.grid1D(A));let E=h(await r.readBack(K,P*4),z);K.destroy?.();let W=t(P),Z=t(P),X=Float32Array.from(W,(ye,ge)=>Math.exp(-.606531/(1+Math.exp(-(ye+Z[ge]))))),te=F(P);r.dispatch("rwkv_decay",[r.buf(W,k),r.buf(Z,k),te],r.grid1D(P));let ee=h(await r.readBack(te,P*4),X);te.destroy?.();let oe=t(P),J=t(P),I=t(P),me=t(P),Y=Float32Array.from(oe,(ye,ge)=>ye+(J[ge]-ye)*(1/(1+Math.exp(-(I[ge]+me[ge]))))),pe=r.buf(oe,k);r.dispatch("rwkv_vresid",[pe,r.buf(J,k),r.buf(I,k),r.buf(me,k)],r.grid1D(P));let se=h(await r.readBack(pe,P*4),Y);pe.destroy?.();let Je=t(P),Re=t(P),On=t(P),ao=Float32Array.from(Je,(ye,ge)=>ye+(Re[ge]-ye)*On[ge]),Cr=F(P);r.dispatch("rwkv_lerp",[r.buf(Je,k),r.buf(Re,k),r.buf(On,k),Cr],r.grid1D(P));let Cn=h(await r.readBack(Cr,P*4),ao);Cr.destroy?.();let Tn=t(P),io=Float32Array.from(Tn,ye=>{let ge=Math.max(ye,0);return ge*ge}),Tr=F(P);r.dispatch("sqrelu",[r.buf(Tn,k),Tr],r.grid1D(P));let Rn=h(await r.readBack(Tr,P*4),io);Tr.destroy?.(),!ae||!E||!ee||!se||!Cn||!Rn?(r.rwkvResidentOk=!1,console.error(`[selfValidate] glu RWKV r\xE9sidente KO sur ce GPU (kprep:${ae} gn:${E} decay:${ee} vresid:${se} lerp:${Cn} sqrelu:${Rn}). Repli forwardToken JS+readback (correct, lent).`)):console.log("[selfValidate] glu RWKV r\xE9sidente OK (kprep, out_gn, decay, vresid, lerp, sqrelu)")}catch(q){r.rwkvResidentOk=!1,console.error("[selfValidate] glu RWKV r\xE9sidente : erreur d\u2019ex\xE9cution. Repli forwardToken JS+readback.",q)}}}return!0}async function mi(r,n){if(r.lfm2ShortConvOk){let t=d=>Float32Array.from({length:d},()=>Math.random()*2-1),e=(d,p)=>d.length===p.length&&d.every((m,g)=>Math.abs(m-p[g])<=.001*(1+Math.abs(p[g]))),i=t(96),u=t(64),o=t(96),c=new Float32Array(32),l=u.slice();for(let d=0;d<32;d++){let p=i[d]*i[64+d],m=o[d*3+2]*p;for(let g=0;g<2;g++)m+=o[d*3+g]*u[g*32+d];for(let g=0;g+2<3;g++)l[g*32+d]=u[(g+1)*32+d];l[32+d]=p,c[d]=m*i[32+d]}let f=await r.lfm2ShortConv(i,u.slice(),o,32,3);!e(f.out,c)||!e(f.state,l)?(r.lfm2ShortConvOk=!1,console.error("[selfValidate] LFM2 shortconv KO sur ce GPU : une archi lfm2 refuserait de charger (non bloquant pour le reste).")):console.log("[selfValidate] LFM2 shortconv OK (conv courte gat\xE9e, moteur v2)")}return!0}async function gi(r,n){let{rand:t}=n;if(r.qwen35SsmOk){let e=(u,o,c=.001)=>u.length===o.length&&u.every((l,f)=>Math.abs(l-o[f])<=c*(1+Math.abs(o[f]))),a=u=>{let o=r.storage(u.byteLength);return r.device.queue.writeBuffer(o,0,u),o},s=async(u,o)=>r.readBack(u,o*4),i=null;try{{let o=[3,2],c=t(8192*4),l=new Float32Array(3*8192),f=new Float32Array(3*8192),d=a(l),p=a(c),m=new Float32Array(3*8192),g=a(new Float32Array(3*8192));for(let h of o){let b=t(h*8192),v=new Float32Array(h*8192);for(let k=0;k<8192;k++){let A=f[k],U=f[8192+k],P=f[2*8192+k];for(let S=0;S<h;S++){let F=b[S*8192+k],q=A*c[k*4]+U*c[k*4+1]+P*c[k*4+2]+F*c[k*4+3];v[S*8192+k]=q/(1+Math.exp(-q)),A=U,U=P,P=F,h===3&&S===0&&(m[k]=A,m[8192+k]=U,m[2*8192+k]=P)}f[k]=A,f[8192+k]=U,f[2*8192+k]=P}let w=a(b),y=[],_=r.device.createCommandEncoder(),G=h===3?r.recQwen35Conv(_,y,w,p,d,h,8192,g,0):r.recQwen35Conv(_,y,w,p,d,h,8192);r.device.queue.submit([_.finish()]);let x=await s(G,h*8192);if(r.release([...y,w]),!e(x,v)){i=`conv(T=${h})`;break}}!i&&!e(await s(g,3*8192),m)&&(i="conv.instantan\xE9"),r.release([g]),!i&&!e(await s(d,3*8192),f)&&(i="conv.\xE9tat"),r.release([d,p])}if(!i){let m=t(32),g=Float32Array.from({length:32},()=>-.05-Math.random()*.3),h=new Float32Array(4096*128),b=a(new Float32Array(4096*128)),v=a(m),w=a(g),y=new Float32Array(4096*128),_=a(new Float32Array(4096*128));for(let G of[3,1]){let x=t(G*8192),k=t(G*32),A=t(G*32),U=new Float32Array(G*32*128);for(let T=0;T<G;T++)for(let D=0;D<32;D++){let C=D%16,H=T*8192,$=x.subarray(H+2048+C*128,H+2048+C*128+128),ne=x.subarray(H+C*128,H+C*128+128),ae=x.subarray(H+4096+D*128,H+4096+D*128+128),ie=0,ue=0;for(let K=0;K<128;K++)ie+=$[K]*$[K],ue+=ne[K]*ne[K];let j=1/Math.sqrt(ie+1e-6),Q=1/Math.sqrt(ue+1e-6)/Math.sqrt(128),R=k[T*32+D]+m[D],L=Math.exp((R>20?R:Math.log(1+Math.exp(R)))*g[D]),z=1/(1+Math.exp(-A[T*32+D])),N=D*128*128;for(let K=0;K<16384;K++)h[N+K]*=L;for(let K=0;K<128;K++){let E=0;for(let X=0;X<128;X++)E+=h[N+X*128+K]*$[X]*j;let W=(ae[K]-E)*z,Z=0;for(let X=0;X<128;X++)h[N+X*128+K]+=$[X]*j*W,Z+=h[N+X*128+K]*ne[X]*Q;U[(T*32+D)*128+K]=Z}G===3&&T===0&&y.set(h.subarray(N,N+16384),N)}let P=a(x),S=a(k),F=a(A),q=[],B=r.device.createCommandEncoder(),M=G===3?r.recQwen35Gdn(B,q,P,S,F,v,w,b,G,32,16,128,8192,2048,4096,1e-6,_,0):r.recQwen35Gdn(B,q,P,S,F,v,w,b,G,32,16,128,8192,2048,4096,1e-6);r.device.queue.submit([B.finish()]);let O=await s(M,G*32*128);if(r.release([...q,P,S,F]),!e(O,U,.002)){i=`gdn(T=${G})`;break}}!i&&!e(await s(b,4096*128),h,.002)&&(i="gdn.\xE9tat"),!i&&!e(await s(_,4096*128),y,.002)&&(i="gdn.instantan\xE9"),r.release([_]),r.release([b,v,w])}if(!i){let p=t(3072),m=Float32Array.from(p);for(let y=0;y<12;y++){let _=17+Math.floor(y/4);for(let G=0;G<64/2;G++){let x=_/Math.pow(1e7,2*G/64),k=Math.cos(x),A=Math.sin(x),U=p[y*256+G],P=p[y*256+G+64/2];m[y*256+G]=U*k-P*A,m[y*256+G+64/2]=P*k+U*A}}let g=a(p),h=[],b=r.device.createCommandEncoder(),v=r.recRopePartial(b,h,g,12,256,4,17,1e7,64);r.device.queue.submit([b.finish()]);let w=await s(v,12*256);r.release([...h,g]),e(w,m)||(i="rope_partial")}}catch(u){i=String(u)}i?(r.qwen35SsmOk=!1,console.error(`[selfValidate] Qwen 3.5 (lot) KO (${i}) : un mod\xE8le qwen35 refuserait de charger (non bloquant pour le reste).`)):console.log("[selfValidate] Qwen 3.5 OK (conv k=4 par lot, Gated DeltaNet par lot, instantan\xE9s, RoPE partiel)")}if(r.qwen35SsmOk){let u=new Float32Array(128).fill(.05),o=new Float32Array(128).fill(.02),c=new Float32Array(128).fill(.1),l=new Float32Array([-.05,-.02]),f=new Float32Array([.8,.9]),d=new Float32Array(8192),p=new Float32Array(192),m=new Float32Array(64).fill(.3),g=new Float32Array(256).fill(.25);try{let h=await r.qwen35Conv1d(m,p.slice(),g,64,4),b=await r.qwen35DeltaNetStep(u,o,c,l,f,d.slice(),64,64,2);!h.out||h.out.length!==64||!b.out||b.out.length!==128?(r.qwen35SsmOk=!1,console.error("[selfValidate] Qwen 3.5 SSM KO : dimension invalide")):console.log("[selfValidate] Qwen 3.5 SSM OK (conv causale 1D + Gated DeltaNet, moteur v2)")}catch(h){r.qwen35SsmOk=!1,console.error("[selfValidate] Qwen 3.5 SSM KO :",h)}}return!0}async function hi(r,n){let{rand:t}=n;if(r.gemma4Ok){let e=(s,i)=>s.length===i.length&&s.every((u,o)=>Math.abs(u-i[o])<=.001*(1+Math.abs(i[o]))),a=async()=>{let s=globalThis,i=async(l,f)=>{let d=[],p=r.device.createCommandEncoder(),m=f(p,d),g=r.device.createBuffer({size:l*4,usage:s.GPUBufferUsage.COPY_DST|s.GPUBufferUsage.MAP_READ});p.copyBufferToBuffer(m,0,g,0,l*4),r.device.queue.submit([p.finish()]),await g.mapAsync(s.GPUMapMode.READ);let h=new Float32Array(g.getMappedRange().slice(0));return g.unmap(),g.destroy(),r.release(d),h},u=l=>{let f=r.storage(l.byteLength);return r.device.queue.writeBuffer(f,0,l),f};{let f=t(5120),d=.4453125,p=u(f),m=await i(5120,(g,h)=>r.recScale(g,h,p,d,5120));if(r.release([p]),!e(m,f.map(g=>g*d)))return"scale"}{let d=t(12288),p=new Float32Array(512).fill(1),m=u(d),g=u(p),h=await i(24*512,(v,w)=>r.recRmsnorm(v,w,m,g,24,512,1e-6));r.release([m,g]);let b=new Float32Array(24*512);for(let v=0;v<24;v++){let w=0;for(let _=0;_<512;_++)w+=d[v*512+_]**2;let y=1/Math.sqrt(w/512+1e-6);for(let _=0;_<512;_++)b[v*512+_]=d[v*512+_]*y}if(!e(h,b))return"rmsnorm(hd=512, poids 1)"}let o=r.attnWideOk,c=r.attnSplitOk;r.attnWideOk=!1,r.attnSplitOk=!1;try{for(let l of[{hd:256,win:4,nT:3,past:5},{hd:512,win:0,nT:2,past:4},{hd:512,win:0,nT:1,past:9}]){let p=l.past+l.nT,m=t(l.nT*8*l.hd),g=t(p*2*l.hd),h=t(p*2*l.hd),b=u(m),v=u(g),w=u(h),y=await i(l.nT*8*l.hd,(_,G)=>r.recAttention(_,G,b,v,w,l.nT,8,2,l.hd,p,l.past,1,0,l.win));if(r.release([b,v,w]),!e(y,Ue(m,g,h,l.nT,8,2,l.hd,l.past,1,0,l.win)))return`attention(hd=${l.hd}, fen\xEAtre=${l.win}, nT=${l.nT})`}}finally{r.attnWideOk=o,r.attnSplitOk=c}return null};try{let s=await a();s?(r.gemma4Ok=!1,console.error(`[selfValidate] Gemma 4 KO (${s}) : un mod\xE8le gemma4 refuserait de charger (non bloquant pour le reste).`)):console.log("[selfValidate] Gemma 4 OK (scale, rmsnorm hd 512, attention hd 256/512 fen\xEAtr\xE9e)")}catch(s){r.gemma4Ok=!1,console.error("[selfValidate] Gemma 4 KO :",s)}}return!0}async function bi(r,n){let{rand:t}=n;if(r.moeOk){let e=globalThis,a=async(c,l,f)=>{let d=r.device.createBuffer({size:f*4,usage:e.GPUBufferUsage.COPY_DST|e.GPUBufferUsage.MAP_READ});c.copyBufferToBuffer(l,0,d,0,f*4),r.device.queue.submit([c.finish()]),await d.mapAsync(e.GPUMapMode.READ);let p=new Float32Array(d.getMappedRange().slice(0));return d.unmap(),d.destroy(),p},s=c=>{let l=r.storage(c.byteLength);return r.device.queue.writeBuffer(l,0,c),l},i=(c,l,f)=>{let d=c==="Q4_K"?144:210,p=l*f/256,m=new Uint8Array(p*d);for(let g=0;g<m.length;g++)m[g]=Math.random()*256|0;for(let g=0;g<p;g++){let h=new DataView(m.buffer,g*d);c==="Q4_K"?(h.setUint16(0,ce(.01+Math.random()*.02),!0),h.setUint16(2,ce(.005+Math.random()*.01),!0)):h.setUint16(208,ce(.002+Math.random()*.004),!0)}return m},u=(c,l,f)=>{let d=0;for(let p of l)d=Math.max(d,Math.abs(p));return c.length===l.length&&c.every((p,m)=>Math.abs(p-l[m])<=f*(d+1))},o=async()=>{{let p=t(384).map(y=>y*4),m=s(p),g=[],h=r.device.createCommandEncoder(),b=r.recMoeRoute(h,g,m,3,128,8,1.5),v=await a(h,b.w,24);h=r.device.createCommandEncoder();let w=new Uint32Array((await a(h,b.ids,24)).buffer);r.release([...g,m]);for(let y=0;y<3;y++){let _=Array.from({length:128},(A,U)=>U).sort((A,U)=>p[y*128+U]-p[y*128+A]).slice(0,8),G=p[y*128+_[0]],x=_.map(A=>Math.exp(p[y*128+A]-G)),k=x.reduce((A,U)=>A+U,0);for(let A=0;A<8;A++){if(w[y*8+A]!==_[A])return`moe_route ids (t=${y}, j=${A})`;if(Math.abs(v[y*8+A]-x[A]/k*1.5)>1e-4)return`moe_route poids (t=${y}, j=${A})`}}}for(let[c,l,f,d,p]of[["Q4_K",1,2048,512,!0],["Q4_K",3,2048,512,!0],["Q6_K",1,512,2048,!1],["Q6_K",3,512,2048,!1]]){let h=l*4,b=i(c,12*d,f),v=c==="Q4_K"?ke(b,12*d*f/256):Ce(b,12*d*f/256),w=new Uint32Array(h);for(let q=0;q<l;q++){let B=Array.from({length:12},(M,O)=>O).sort(()=>Math.random()-.5);for(let M=0;M<4;M++)w[q*4+M]=B[M]}let _=t((p?l:h)*f),G=new Float32Array(h*d);for(let q=0;q<h;q++){let B=p?Math.floor(q/4):q,M=w[q];for(let O=0;O<d;O++){let T=0;for(let D=0;D<f;D++)T+=_[B*f+D]*v[(M*d+O)*f+D];G[q*d+O]=T}}let x=r.uploadKq(c,b),k=s(_),A=s(w),U=[],P=r.device.createCommandEncoder(),S=r.recMoeGemv(P,U,k,x,A,h,p?4:1,f,d),F=await a(P,S,h*d);if(x.buf.destroy(),r.release([...U,k,A]),!u(F,G,.002))return`moe gemv ${c} T=${l} k=${f} n=${d}`}{let d=t(49152),p=t(24),m=s(d),g=s(p),h=[],b=r.device.createCommandEncoder(),v=await a(b,r.recMoeSum(b,h,m,g,3,8,2048),3*2048);r.release([...h,m,g]);let w=new Float32Array(3*2048);for(let y=0;y<3;y++)for(let _=0;_<2048;_++){let G=0;for(let x=0;x<8;x++)G+=d[(y*8+x)*2048+_]*p[y*8+x];w[y*2048+_]=G}if(!u(v,w,1e-4))return"moe_sum"}return null};try{let c=await o();c?(r.moeOk=!1,console.error(`[selfValidate] MoE KO (${c}) : un mod\xE8le \xE0 experts refuserait de charger (non bloquant pour le reste).`)):console.log("[selfValidate] MoE OK (routage top-K, GEMV d'experts Q4_K/Q6_K, somme pond\xE9r\xE9e)")}catch(c){r.moeOk=!1,console.error("[selfValidate] MoE KO :",c)}}if(r.moeOk&&r.moeGemmOk){let e=globalThis,a=o=>{let c=r.storage(o.byteLength);return r.device.queue.writeBuffer(c,0,o),c},s=(o,c,l)=>{let f=o==="Q4_K"?144:210,d=c*l/256,p=new Uint8Array(d*f);for(let m=0;m<p.length;m++)p[m]=Math.random()*256|0;for(let m=0;m<d;m++){let g=new DataView(p.buffer,m*f);o==="Q4_K"?(g.setUint16(0,ce(.01+Math.random()*.02),!0),g.setUint16(2,ce(.005+Math.random()*.01),!0)):g.setUint16(208,ce(.002+Math.random()*.004),!0)}return p},i=(o,c,l)=>{let f=0;for(let d of c)f=Math.max(f,Math.abs(d));return o.length===c.length&&o.every((d,p)=>Math.abs(d-c[p])<=l*(f+1))},u=null;try{for(let[o,c,l,f]of[["Q4_K",2048,512,!0],["Q6_K",512,2048,!1],["Q4_K",512,130,!1]]){let h=s(o,16*l,c),b=o==="Q4_K"?ke(h,16*l*c/256):Ce(h,16*l*c/256),v=new Uint32Array(160);for(let q=0;q<40;q++){let B=Array.from({length:12},(M,O)=>O+1).sort(()=>Math.random()-.5);v[q*4]=0;for(let M=1;M<4;M++)v[q*4+M]=B[M]}let w=t((f?40:160)*c),y=new Float32Array(160*l);for(let q=0;q<160;q++){let B=f?Math.floor(q/4):q,M=v[q];for(let O=0;O<l;O++){let T=0;for(let D=0;D<c;D++)T+=w[B*c+D]*b[(M*l+O)*c+D];y[q*l+O]=T}}let _=r.uploadKq(o,h),G=a(w),x=a(v),k=[],A=r.device.createCommandEncoder(),U=r.recMoeGroup(A,k,x,160,16),P=r.recMoeGemm(A,k,G,_,U,160,16,40,f?4:1,c,l),S=r.device.createBuffer({size:160*l*4,usage:e.GPUBufferUsage.COPY_DST|e.GPUBufferUsage.MAP_READ});A.copyBufferToBuffer(P,0,S,0,160*l*4),r.device.queue.submit([A.finish()]),await S.mapAsync(e.GPUMapMode.READ);let F=new Float32Array(S.getMappedRange().slice(0));if(S.unmap(),S.destroy(),_.buf.destroy(),r.release([...k,G,x]),!i(F,y,.002)){u=`${o} k=${c} n=${l}`;break}}}catch(o){u=String(o)}u?(r.moeGemmOk=!1,console.error(`[selfValidate] GEMM MoE group\xE9 KO (${u}) : prefill MoE par GEMV par case.`)):console.log("[selfValidate] GEMM MoE group\xE9 OK (Q4_K/Q6_K, expert chaud sur deux tuiles, experts absents)")}return!0}async function vi(r,n){let{rand:t}=n;if(r.k2hOk){let e=globalThis;try{for(let a of[1,3]){let c=t(a*4096),l=t(4096).map(v=>1+v),f=r.storage(c.byteLength),d=r.storage(l.byteLength);r.device.queue.writeBuffer(f,0,c),r.device.queue.writeBuffer(d,0,l);let p=[],m=r.device.createCommandEncoder(),g=r.recRmsnormGrouped(m,p,f,d,a,4096,4,1e-6),h=r.device.createBuffer({size:a*4096*4,usage:e.GPUBufferUsage.COPY_DST|e.GPUBufferUsage.MAP_READ});m.copyBufferToBuffer(g,0,h,0,a*4096*4),r.device.queue.submit([m.finish()]),await h.mapAsync(e.GPUMapMode.READ);let b=new Float32Array(h.getMappedRange().slice(0));h.unmap(),h.destroy(),r.release([...p,f,d]);for(let v=0;v<a&&r.k2hOk;v++)for(let w=0;w<4&&r.k2hOk;w++){let y=0;for(let G=0;G<1024;G++)y+=c[v*4096+w*1024+G]**2;let _=1/Math.sqrt(y/1024+1e-6);for(let G=0;G<1024;G++){let x=c[v*4096+w*1024+G]*_*l[w*1024+G];if(Math.abs(b[v*4096+w*1024+G]-x)>.001*(1+Math.abs(x))){r.k2hOk=!1;break}}}}r.k2hOk?console.log("[selfValidate] K2-Horizon OK (RMSNorm group\xE9e)"):console.error("[selfValidate] K2-Horizon KO (RMSNorm group\xE9e) : un mod\xE8le k2-horizon refuserait de charger.")}catch(a){r.k2hOk=!1,console.error("[selfValidate] K2-Horizon KO :",a)}}return!0}async function wi(r,n){let{rand:t}=n;if(r.sparkOk){let e=(o,c)=>o.length===c.length&&o.every((l,f)=>Math.abs(l-c[f])<=.001*(1+Math.abs(c[f]))),a=globalThis,s=async(o,c)=>{let l=[],f=r.device.createCommandEncoder(),d=c(f,l),p=r.device.createBuffer({size:o*4,usage:a.GPUBufferUsage.COPY_DST|a.GPUBufferUsage.MAP_READ});f.copyBufferToBuffer(d,0,p,0,o*4),r.device.queue.submit([f.finish()]),await p.mapAsync(a.GPUMapMode.READ);let m=new Float32Array(p.getMappedRange().slice(0));return p.unmap(),p.destroy(),r.release(l),m},i=o=>{let c=r.storage(o.byteLength);return r.device.queue.writeBuffer(c,0,o),c},u=async()=>{{let d=t(12288),p=t(48),m=i(d),g=i(p),h=await s(12288,(b,v)=>r.recHeadGate(b,v,m,g,12288,256));if(r.release([m,g]),!e(h,d.map((b,v)=>b/(1+Math.exp(-p[Math.floor(v/256)])))))return"head_gate"}{let g=t(2048),h=i(g),b=await s(8*256,(y,_)=>r.recRopePartial(y,_,h,8,256,4,37,5e6,64));r.release([h]);let v=g.slice(),w=64/2;for(let y=0;y<8;y++){let _=37+Math.floor(y/4),G=y*256;for(let x=0;x<w;x++){let k=_/Math.pow(5e6,2*x/64),A=Math.cos(k),U=Math.sin(k);v[G+x]=g[G+x]*A-g[G+x+w]*U,v[G+x+w]=g[G+x+w]*A+g[G+x]*U}}if(!e(b,v))return"rope_partial(hd=256, nRot=64)"}return null};try{let o=await u();o?(r.sparkOk=!1,console.error(`[selfValidate] Spark-X2.5 KO (${o}) : un mod\xE8le spark2_5 refuserait de charger (non bloquant pour le reste).`)):console.log("[selfValidate] Spark-X2.5 OK (porte par t\xEAte, RoPE partiel 64/256)")}catch(o){r.sparkOk=!1,console.error("[selfValidate] Spark-X2.5 KO :",o)}}return!0}async function yi(r,n){let{rand:t}=n;if(r.lfm3Ok||r.lfm2GraphOk){let e=(c,l)=>c.length===l.length&&c.every((f,d)=>Math.abs(f-l[d])<=.001*(1+Math.abs(l[d]))),a=globalThis,s=c=>{let l=r.storage(c.byteLength);return r.device.queue.writeBuffer(l,0,c),l},i=async(c,l)=>{let f=[],d=r.device.createCommandEncoder(),m=l(d,f).map((h,b)=>{let v=r.device.createBuffer({size:c[b]*4,usage:a.GPUBufferUsage.COPY_DST|a.GPUBufferUsage.MAP_READ});return d.copyBufferToBuffer(h,0,v,0,c[b]*4),v});r.device.queue.submit([d.finish()]);let g=[];for(let h of m)await h.mapAsync(a.GPUMapMode.READ),g.push(new Float32Array(h.getMappedRange().slice(0))),h.unmap(),h.destroy();return r.release(f),g},u=async(c,l)=>{for(let d of l){let p=t(d*3*2048),m=t((c-1)*2048),g=t(2048*c),h=m.slice(),b=new Float32Array(d*2048);for(let x=0;x<d;x++){let k=x*3*2048;for(let A=0;A<2048;A++){let U=p[k+A]*p[k+4096+A],P=g[A*c+(c-1)]*U;for(let S=0;S<c-1;S++)P+=g[A*c+S]*h[S*2048+A];for(let S=0;S+2<c;S++)h[S*2048+A]=h[(S+1)*2048+A];h[(c-2)*2048+A]=U,b[x*2048+A]=P*p[k+2048+A]}}let v=s(p),w=s(m),y=s(g),[_,G]=await i([d*2048,(c-1)*2048],(x,k)=>[r.recShortConv(x,k,v,w,y,2048,c,d),w]);if(r.release([v,w,y]),!e(_,b))return`shortconv LC=${c} T=${d} (sortie)`;if(!e(G,h))return`shortconv LC=${c} T=${d} (\xE9tat)`}return null};if(r.lfm2GraphOk)try{let c=r.lfm2ShortConvOk?await u(3,[1,2,9]):"kernel shortconv LFM2 coup\xE9";c?(r.lfm2GraphOk=!1,console.error(`[selfValidate] LFM2 GGUF KO (${c}) : un GGUF lfm2 refuserait de charger (non bloquant pour le reste).`)):console.log("[selfValidate] LFM2 GGUF OK (shortconv noyau 3 mono/batch\xE9e)")}catch(c){r.lfm2GraphOk=!1,console.error("[selfValidate] LFM2 GGUF KO :",c)}let o=async()=>{let c=await u(7,[1,3,9]);if(c)return c;{let m=t(6144),g=t(48),h=s(m),b=s(g),[v]=await i([6144],(w,y)=>[r.recHeadGate(w,y,h,b,6144,128)]);if(r.release([h,b]),!e(v,m.map((w,y)=>w/(1+Math.exp(-g[Math.floor(y/128)])))))return"head_gate 16\xD7128"}{let b=t(1024),v=Float32Array.from({length:64},(x,k)=>k<64/2?1:1+k),w=s(b),y=s(v),[_]=await i([1024],(x,k)=>[r.recRopeFactors(x,k,w,y,8,128,4,41,1e6,!1)]);r.release([w,y]);let G=b.slice();for(let x=0;x<8;x++){let k=41+Math.floor(x/4),A=x*128;for(let U=0;U<64;U++){let P=k/(Math.pow(1e6,2*U/128)*v[U]),S=Math.cos(P),F=Math.sin(P);G[A+U]=b[A+U]*S-b[A+U+64]*F,G[A+U+64]=b[A+U+64]*S+b[A+U]*F}}if(!e(_,G))return"rope_factors NEOX hd 128"}return null};if(r.lfm3Ok)try{let c=await o();c?(r.lfm3Ok=!1,console.error(`[selfValidate] LFM3 KO (${c}) : un mod\xE8le lfm3 refuserait de charger (non bloquant pour le reste).`)):console.log("[selfValidate] LFM3 OK (shortconv noyau 7 mono/d\xE9roul\xE9e/batch\xE9e, porte par t\xEAte, RoPE \xE0 facteurs)")}catch(c){r.lfm3Ok=!1,console.error("[selfValidate] LFM3 KO :",c)}}return!0}var ki=V(()=>{"use strict";Be();Be()});async function xi(r){r.validationFailure=null;let n=La(r),t=r.gemvRtOk;return r.gemvRtOk=!1,await _o(r,n,t)?Ao(r):!1}async function _o(r,n,t){return!(!await Ha(r,n)||!await Ja(r,n)||!await Za(r,n)||!await ei(r,n)||!await ni(r,n)||!await ti(r,n)||!await si(r,n)||!await ri(r,n)||!await ci(r,n)||!await oi(r,n)||!await pi(r,n)||!await mi(r,n)||!await gi(r,n)||!await hi(r,n)||!await bi(r,n)||!await vi(r,n)||!await wi(r,n)||!await yi(r,n)||!await ai(r,n)||!await li(r,n)||!await fi(r,n)||!await Na(r,n)||(r.gemvRtOk=t,!await $a(r,n))||!await Ya(r,n))}async function Ao(r){let n=await r.validateDiffusion();n?console.warn("[selfValidate] image-gen primitive KO:",n,"(non bloquant: chemin texte intact)"):console.log(`[selfValidate] image-gen primitives OK (silu, group_norm, conv2d, conv2d_direct, conv2d_direct_q8/q4, conv 3\xD73 tuil\xE9 q8/q4 ${r.convTiledQOk?"OK":"KO (repli direct)"}, relu, upsample_nearest, layernorm, quick_gelu, attention_full)`);let t=await r.validateVideoResident();return t?(r.videoResidentOk=!1,console.warn("[selfValidate] motion r\xE9sident KO:",t,", repli JS+readback (plus lent, m\xEAme r\xE9sultat).")):console.log("[selfValidate] motion r\xE9sident OK (video_motion_gather, video_motion_scatter, video_add_pe, attn_temporal)"),!0}async function _i(r){let n=o=>Float32Array.from({length:o},()=>Math.random()*2-1),t=(o,c,l=.005)=>o.length===c.length&&o.every((f,d)=>Math.abs(f-c[d])<=l*(1+Math.abs(c[d])));{let o=n(120),c=new Float32Array(120);for(let d=0;d<5;d++)for(let p=0;p<3;p++)for(let m=0;m<8;m++)c[(d*3+p)*8+m]=o[(p*8+m)*5+d];let l=r.recordingSession(),f=await l.finish(l.videoGather(o,3,8,5),120);if(!t(f,c,1e-6))return"video_motion_gather"}{let o=n(120),c=n(120),l=new Float32Array(120);for(let p=0;p<3;p++)for(let m=0;m<8;m++)for(let g=0;g<5;g++)l[(p*8+m)*5+g]=o[(g*3+p)*8+m]+c[(p*8+m)*5+g];let f=r.recordingSession(),d=await f.finish(f.videoScatter(o,c,3,8,5),120);if(!t(d,l,1e-6))return"video_motion_scatter"}{let o=n(120),c=n(24),l=new Float32Array(120);for(let p=0;p<5;p++)for(let m=0;m<3;m++)for(let g=0;g<8;g++)l[(p*3+m)*8+g]=o[(p*3+m)*8+g]+c[m*8+g];let f=r.recordingSession(),d=await f.finish(f.videoAddPe(o,c,3,8,5),120);if(!t(d,l,1e-6))return"video_add_pe"}{let o=n(120),c=n(120),l=n(120),f=1/Math.sqrt(4),d=new Float32Array(120);for(let g=0;g<5;g++)for(let h=0;h<2;h++){let b=h*4,v=g*3;for(let w=0;w<3;w++){let y=(v+w)*8+b,_=new Float32Array(3),G=-1e30;for(let k=0;k<3;k++){let A=0,U=(v+k)*8+b;for(let P=0;P<4;P++)A+=o[y+P]*c[U+P];_[k]=A*f,_[k]>G&&(G=_[k])}let x=0;for(let k=0;k<3;k++)_[k]=Math.exp(_[k]-G),x+=_[k];for(let k=0;k<3;k++){let A=_[k]/x,U=(v+k)*8+b;for(let P=0;P<4;P++)d[y+P]+=A*l[U+P]}}}let p=r.recordingSession(),m=await p.finish(p.attnTemporal(o,c,l,5,3,2,4),120);if(!t(m,d))return"attn_temporal"}return null}async function Ai(r){let n=R=>Float32Array.from({length:R},()=>Math.random()*2-1),t=(R,L,z=.005)=>R.length===L.length&&R.every((N,K)=>Math.abs(N-L[K])<=z*(1+Math.abs(L[K]))),e=n(70),a=e.map(R=>R/(1+Math.exp(-R)));if(!t(await r.silu(e),a))return"silu";let s=4,i=5,u=2,o=1e-5,c=n(s*i),l=n(s),f=n(s),d=new Float32Array(s*i),p=s/u;for(let R=0;R<u;R++){let L=R*p*i,z=p*i,N=0;for(let W=0;W<z;W++)N+=c[L+W];N/=z;let K=0;for(let W=0;W<z;W++){let Z=c[L+W]-N;K+=Z*Z}K/=z;let E=1/Math.sqrt(K+o);for(let W=0;W<z;W++){let Z=R*p+Math.floor(W/i);d[L+W]=(c[L+W]-N)*E*l[Z]+f[Z]}}if(!t(await r.groupNorm(c,l,f,s,i,u,o),d))return"group_norm";let m=2,g=4,h=4,b=3,v=3,w=1,y=1,_=4,G=4,x=n(m*g*h),k=n(b*m*v*v),A=n(b),U=new Float32Array(b*_*G);for(let R=0;R<b;R++)for(let L=0;L<_;L++)for(let z=0;z<G;z++){let N=A[R];for(let K=0;K<m;K++)for(let E=0;E<v;E++)for(let W=0;W<v;W++){let Z=L*w+E-y,X=z*w+W-y;Z>=0&&Z<g&&X>=0&&X<h&&(N+=x[K*g*h+Z*h+X]*k[((R*m+K)*v+E)*v+W])}U[(R*_+L)*G+z]=N}if(!t(await r.conv2d(x,k,A,m,g,h,b,v,v,w,y),U))return"conv2d";if(!t(await r.conv2dDirect(x,k,A,m,g,h,b,v,v,w,y),U))return"conv2d_direct";{let K=n(1200),E=n(108),W=n(4),Z=await r.conv2dDirect(K,E,W,3,20,20,4,3,3,1,1),X=r.convTiledOk;r.convTiledOk=!0;let te=r.recordingSession(),ee=await te.finish(te.conv2d(K,E,W,3,20,20,4,3,3,1,1),1600);r.convTiledOk=X,t(ee,Z)||(r.convTiledOk=!1,console.warn("[selfValidate] conv2d_3x3_tiled KO sur ce GPU : repli sur conv2d_direct (plus lent, m\xEAme r\xE9sultat)."))}let P=r.convGemmOk;r.convGemmOk=!1;{let z=n(8*g*h),N=n(32*v*v),K=n(4),E=Fe(N),W=await r.conv2dDirect(z,he(E),K,8,g,h,4,v,v,w,y),Z={codes:r.uploadGpuRaw(new Uint8Array(E.codes.buffer,E.codes.byteOffset,E.codes.byteLength)),sc:r.uploadGpuRaw(new Uint8Array(E.scales.buffer,E.scales.byteOffset,E.scales.byteLength))},X=r.convTiledQOk;r.convTiledQOk=!1;let te=r.recordingSession(),ee=await te.finish(te.conv2d(z,Z,K,8,g,h,4,v,v,w,y),4*g*h);if(r.convTiledQOk=X,r.releaseGpu([Z.codes,Z.sc]),!t(ee,W))return"conv2d_direct_q8"}{let z=n(8*g*h),N=n(32*v*v),K=n(4),E=De(N),W=await r.conv2dDirect(z,be(E),K,8,g,h,4,v,v,w,y),Z={nib:r.uploadGpuRaw(E.nibbles),sc:r.uploadGpuRaw(new Uint8Array(E.scales.buffer,E.scales.byteOffset,E.scales.byteLength)),mn:r.uploadGpuRaw(new Uint8Array(E.mins.buffer,E.mins.byteOffset,E.mins.byteLength))},X=r.convTiledQOk;r.convTiledQOk=!1;let te=r.recordingSession(),ee=await te.finish(te.conv2d(z,Z,K,8,g,h,4,v,v,w,y),4*g*h);if(r.convTiledQOk=X,r.releaseGpu([Z.nib,Z.sc,Z.mn]),!t(ee,W))return"conv2d_direct_q4"}{let K=n(16e3),E=n(480),W=n(12),Z=r.convTiledQOk;for(let X of["q8","q4"]){let te=X==="q8"?(()=>{let I=Fe(E);return{deq:he(I),gpu:{codes:r.uploadGpuRaw(new Uint8Array(I.codes.buffer,I.codes.byteOffset,I.codes.byteLength)),sc:r.uploadGpuRaw(new Uint8Array(I.scales.buffer,I.scales.byteOffset,I.scales.byteLength))}}})():(()=>{let I=De(E);return{deq:be(I),gpu:{nib:r.uploadGpuRaw(I.nibbles),sc:r.uploadGpuRaw(new Uint8Array(I.scales.buffer,I.scales.byteOffset,I.scales.byteLength)),mn:r.uploadGpuRaw(new Uint8Array(I.mins.buffer,I.mins.byteOffset,I.mins.byteLength))}}})(),ee=await r.conv2dDirect(K,te.deq,W,40,20,20,12,1,1,1,0);r.convTiledQOk=!0;let oe=r.recordingSession(),J=await oe.finish(oe.conv2d(K,te.gpu,W,40,20,20,12,1,1,1,0),4800);if(r.releaseGpu(Object.values(te.gpu)),!t(J,ee)){Z&&console.warn(`[selfValidate] conv2d_1x1_${X} KO sur ce GPU : repli sur conv2d_direct_${X}.`),r.convTiledQOk=!1;break}}r.convTiledQOk=r.convTiledQOk&&Z}{let K=n(3200),E=n(288),W=n(4),Z=r.convTiledQOk;for(let X of["q8","q4"]){let te=X==="q8"?(()=>{let I=Fe(E);return{deq:he(I),gpu:{codes:r.uploadGpuRaw(new Uint8Array(I.codes.buffer,I.codes.byteOffset,I.codes.byteLength)),sc:r.uploadGpuRaw(new Uint8Array(I.scales.buffer,I.scales.byteOffset,I.scales.byteLength))}}})():(()=>{let I=De(E);return{deq:be(I),gpu:{nib:r.uploadGpuRaw(I.nibbles),sc:r.uploadGpuRaw(new Uint8Array(I.scales.buffer,I.scales.byteOffset,I.scales.byteLength)),mn:r.uploadGpuRaw(new Uint8Array(I.mins.buffer,I.mins.byteOffset,I.mins.byteLength))}}})(),ee=await r.conv2dDirect(K,te.deq,W,8,20,20,4,3,3,1,1);r.convTiledQOk=!0;let oe=r.recordingSession(),J=await oe.finish(oe.conv2d(K,te.gpu,W,8,20,20,4,3,3,1,1),1600);if(r.releaseGpu(Object.values(te.gpu)),!t(J,ee)){Z&&console.warn(`[selfValidate] conv2d_3x3_tiled_${X} KO sur ce GPU : repli sur conv2d_direct_${X} (plus lent, m\xEAme r\xE9sultat).`),r.convTiledQOk=!1;break}}r.convTiledQOk=r.convTiledQOk&&Z}{let K=n(3200),E=n(288),W=n(4),Z=r.convS2Ok,X=Math.floor(19/2)+1,te=Math.floor(19/2)+1;for(let ee of["q8","q4"]){let oe=ee==="q8"?(()=>{let Y=Fe(E);return{deq:he(Y),gpu:{codes:r.uploadGpuRaw(new Uint8Array(Y.codes.buffer,Y.codes.byteOffset,Y.codes.byteLength)),sc:r.uploadGpuRaw(new Uint8Array(Y.scales.buffer,Y.scales.byteOffset,Y.scales.byteLength))}}})():(()=>{let Y=De(E);return{deq:be(Y),gpu:{nib:r.uploadGpuRaw(Y.nibbles),sc:r.uploadGpuRaw(new Uint8Array(Y.scales.buffer,Y.scales.byteOffset,Y.scales.byteLength)),mn:r.uploadGpuRaw(new Uint8Array(Y.mins.buffer,Y.mins.byteOffset,Y.mins.byteLength))}}})(),J=await r.conv2dDirect(K,oe.deq,W,8,20,20,4,3,3,2,1);r.convS2Ok=!0;let I=r.recordingSession(),me=await I.finish(I.conv2d(K,oe.gpu,W,8,20,20,4,3,3,2,1),4*X*te);if(r.releaseGpu(Object.values(oe.gpu)),!t(me,J)){Z&&console.warn(`[selfValidate] conv2d_3x3_s2_tiled_${ee} KO sur ce GPU : repli sur direct.`),r.convS2Ok=!1;break}}r.convS2Ok=r.convS2Ok&&Z}if(r.convGemmOk=P,r.convGemmOk){for(let[R,L,z,N,K,E,W]of[[8,20,20,12,3,1,1],[8,20,20,12,3,2,1],[40,20,20,12,1,1,0],[32,18,18,136,3,1,1],[4,12,12,8,3,1,1]]){let Z=n(R*L*z),X=n(N*R*K*K),te=n(N),ee=Fe(X),oe=Math.floor((L+2*W-K)/E)+1,J=Math.floor((z+2*W-K)/E)+1,I=await r.conv2dDirect(Z,he(ee),te,R,L,z,N,K,K,E,W),me={codes:r.uploadGpuRaw(new Uint8Array(ee.codes.buffer,ee.codes.byteOffset,ee.codes.byteLength)),sc:r.uploadGpuRaw(new Uint8Array(ee.scales.buffer,ee.scales.byteOffset,ee.scales.byteLength))},Y=r.recordingSession(),pe=await Y.finish(Y.conv2d(Z,me,te,R,L,z,N,K,K,E,W),N*oe*J);if(r.releaseGpu([me.codes,me.sc]),!t(pe,I)){console.warn(`[selfValidate] conv2d_igemm_q8 KO (${R}\u2192${N}, ${K}\xD7${K}/${E}) : repli sur les kernels tuil\xE9s.`),r.convGemmOk=!1;break}}r.convGemmOk&&console.log("[selfValidate] convolution q8 en GEMM implicite OK (3\xD73, stride 2, 1\xD71, Cin = 4)")}if(r.ltxOk){let R=null;try{let E=n(84),W=n(84),Z=n(84),X=n(147),te=new Float32Array(84);for(let J=0;J<3;J++)for(let I=0;I<7;I++){let me=new Float32Array(7),Y=-1/0;for(let se=0;se<7;se++){let Je=0;for(let Re=0;Re<4;Re++)Je+=E[I*12+J*4+Re]*W[se*12+J*4+Re];me[se]=Je+X[(J*7+I)*7+se],Y=Math.max(Y,me[se])}let pe=0;for(let se=0;se<7;se++)me[se]=Math.exp(me[se]-Y),pe+=me[se];for(let se=0;se<4;se++){let Je=0;for(let Re=0;Re<7;Re++)Je+=me[Re]*Z[Re*12+J*4+se];te[I*12+J*4+se]=Je/pe}}let ee=r.recordingSession(),oe=await ee.finish(ee.attentionBias(E,W,Z,X,7,3,4),84);t(oe,te)||(R="attention_bias")}catch(L){R=String(L)}R&&(r.ltxOk=!1,console.warn(`[selfValidate] attention T5 KO (${R}) : briques LTX coup\xE9es.`))}if(r.ltxOk){let R=null;try{let K=n(60),E=n(60),W=n(72),Z=n(30),X=n(30),te=async(J,I)=>{let me=r.recordingSession();return me.finish(J(me),I)},ee=new Float32Array(60);for(let J=0;J<30;J++)ee[2*J]=K[2*J]*Z[J]-K[2*J+1]*X[J],ee[2*J+1]=K[2*J+1]*Z[J]+K[2*J]*X[J];let oe=[["rope_ltx",te(J=>J.ropeLtx(K,Z,X,5,12),60),ee],["modulate",te(J=>J.ltxModulate(K,W,5,12,12,24),60),K.map((J,I)=>J*(1+W[24+I%12])+W[12+I%12])],["gated_add",te(J=>J.ltxGatedAdd(K,E,W,5,12,60),60),K.map((J,I)=>J+W[60+I%12]*E[I])]];for(let[J,I,me]of oe)if(!t(await I,me)){R=J;break}}catch(L){R=String(L)}R&&(r.ltxOk=!1,console.warn(`[selfValidate] transformeur LTX KO (${R}) : briques coup\xE9es.`))}if(r.ltxOk){let R=null;try{let L=async(z,N)=>{let K=r.recordingSession();return K.finish(z(K),N)};for(let[z,N,K,E,W]of[[32,3,5,6,12],[64,2,4,4,136]]){let Z=n(z*N*K*E),X=n(W*z*27),te=n(W),ee=Fe(X),oe={codes:r.uploadGpuRaw(new Uint8Array(ee.codes.buffer,ee.codes.byteOffset,ee.codes.byteLength)),sc:r.uploadGpuRaw(new Uint8Array(ee.scales.buffer,ee.scales.byteOffset,ee.scales.byteLength))},J=await L(I=>I.conv3d(Z,oe,te,z,N,K,E,W),W*N*K*E);if(r.releaseGpu([oe.codes,oe.sc]),!t(J,Sa(Z,he(ee),te,z,N,K,E,W))){R=`conv3d ${z}\u2192${W}`;break}}if(!R){let Z=n(480),X=n(32),te=n(3840),ee=n(960),oe=[["norm_act",L(J=>J.ltxNormAct(Z,X,8,60,16,24,1e-8),480),Fa(Z,X,8,60,16,24,1e-8)],["d2s+res",L(J=>J.ltxD2s(te,ee,8,3,4,5,16),640*5),zr(te,ee,8,3,4,5,16)],["d2s",L(J=>J.ltxD2s(te,null,8,3,4,5,0),640*5),zr(te,null,8,3,4,5,0)],["unpatchify",L(J=>J.ltxUnpatchify(te.subarray(0,2880),3,3,4,5),576*5),Ma(te.subarray(0,2880),3,3,4,5)]];for(let[J,I,me]of oe)if(!t(await I,me)){R=J;break}}}catch(L){R=String(L)}R?(r.ltxOk=!1,console.warn(`[selfValidate] d\xE9codeur LTX KO (${R}) : briques coup\xE9es.`)):console.log("[selfValidate] briques du d\xE9codeur LTX OK (conv3d GEMM implicite q8, norme+AdaLN+SiLU, depth-to-space \xD72 avec r\xE9sidu, d\xE9patchification)")}if(r.rifeOk){let R=null;try{let E=n(90),W=n(90),Z=n(3),X=n(384),te=n(6),ee=new Float32Array(120).map(()=>(Math.random()-.5)*8),oe=n(30),J=Y=>1/(1+Math.exp(-Y)),I=async(Y,pe)=>{let se=r.recordingSession();return se.finish(Y(se),pe)},me=[["act",I(Y=>Y.rifeAct(E,90,1.7,!0),90),E.map(Y=>{let pe=Y*1.7;return pe<0?pe*.2:pe})],["resconv",I(Y=>Y.rifeResconv(E,W,Z,3,30),90),E.map((Y,pe)=>{let se=Y*Z[Math.floor(pe/30)]+W[pe];return se<0?se*.2:se})],["convT",I(Y=>Y.convTranspose2d(E.subarray(0,24),X,te,4,2,3,6,4,2,1),144),Oa(E.subarray(0,24),X,te,4,2,3,6,4,2,1)],["pixelShuffle",I(Y=>Y.pixelShuffle2(E.subarray(0,24),2,3,1),24),Ca(E.subarray(0,24),2,3,1)],["resize\xD74",I(Y=>Y.resizeBilinear(E,3,6,5,24,20),1440),Qr(E,3,6,5,24,20)],["resize\xF72",I(Y=>Y.resizeBilinear(E,3,6,5,6/2,Math.floor(5/2)),3*(6/2)*Math.floor(5/2)),Qr(E,3,6,5,6/2,Math.floor(5/2))],["warp",I(Y=>Y.warp(E,ee,3,6,5,2),90),Ta(E,ee,3,6,5,2)],["blend",I(Y=>Y.rifeBlend(E,W,oe,3,30),90),E.map((Y,pe)=>{let se=J(oe[pe%30]);return Y*se+W[pe]*(1-se)})]];for(let[Y,pe,se]of me)if(!t(await pe,se)){R=Y;break}}catch(L){R=String(L)}R?(r.rifeOk=!1,console.warn(`[selfValidate] RIFE KO (${R}) : clips sans interpolation.`)):console.log("[selfValidate] briques RIFE OK (convT, pixel shuffle, resize bilin\xE9aire \xD74/\xF72, warp border, resconv, blend)")}if(r.hasSubgroups&&r.subgroupsOk)try{let z=n(1500),N=n(300),K=t(await r.rmsnormVec(z,N,5,300,1e-5,!1,"rmsnorm_vec_subgroup"),await r.rmsnormVec(z,N,5,300,1e-5,!1)),E=8,W=130,Z=4,X=n(E*W),te=n(E),ee=n(E),oe=t(await r.groupNorm(X,te,ee,E,W,Z,1e-5,"group_norm_subgroup"),await r.groupNorm(X,te,ee,E,W,Z));if(!K||!oe){let J=[!K&&"rmsnorm_vec_subgroup",!oe&&"group_norm_subgroup"].filter(Boolean).join(" + ");console.warn(`[selfValidate] ${J} KO sur ce GPU : repli sur la r\xE9duction en m\xE9moire partag\xE9e.`),r.subgroupsOk=!1}}catch(R){console.warn("[selfValidate] subgroups indisponibles \xE0 l'ex\xE9cution : repli sur la m\xE9moire partag\xE9e.",R),r.subgroupsOk=!1}{let L=n(66),z=new Uint16Array(66);for(let W=0;W<66;W++)z[W]=ce(L[W]);let N=new Float32Array(66);for(let W=0;W<66;W++)N[W]=Ae(z[W]);let K=r.f16ToF32Gpu(new Uint8Array(z.buffer,z.byteOffset,z.byteLength),66),E=await r.readGpu(K,66);if(K.destroy?.(),!t(E,N,1e-6))return"f16_to_f32"}let S=n(70);if(!t(await r.relu(S),S.map(R=>Math.max(R,0))))return"relu";let F=2,q=2,B=2,M=2,O=q*M,T=B*M,D=n(F*q*B),C=new Float32Array(F*O*T);for(let R=0;R<F;R++)for(let L=0;L<O;L++)for(let z=0;z<T;z++)C[R*O*T+L*T+z]=D[R*q*B+Math.floor(L/M)*B+Math.floor(z/M)];if(!t(await r.upsampleNearest(D,F,q,B,M),C))return"upsample_nearest";let H=2,$=8,ne=1e-5,ae=n(H*$),ie=n($),ue=n($),j=new Float32Array(H*$);for(let R=0;R<H;R++){let L=R*$,z=0;for(let E=0;E<$;E++)z+=ae[L+E];z/=$;let N=0;for(let E=0;E<$;E++){let W=ae[L+E]-z;N+=W*W}N/=$;let K=1/Math.sqrt(N+ne);for(let E=0;E<$;E++)j[L+E]=(ae[L+E]-z)*K*ie[E]+ue[E]}if(!t(await r.layernorm(ae,ie,ue,H,$,ne),j))return"layernorm";let Q=n(70);if(!t(await r.quickGelu(Q),Q.map(R=>R/(1+Math.exp(-1.702*R)))))return"quick_gelu";{let E=1/Math.sqrt(4),W=n(24),Z=n(40),X=n(40),te=new Float32Array(24);for(let ee=0;ee<2;ee++)for(let oe=0;oe<3;oe++){let J=new Float32Array(5),I=-1/0;for(let Y=0;Y<5;Y++){let pe=0;for(let se=0;se<4;se++)pe+=W[oe*8+ee*4+se]*Z[Y*8+ee*4+se];J[Y]=pe*E,J[Y]>I&&(I=J[Y])}let me=0;for(let Y=0;Y<5;Y++)J[Y]=Math.exp(J[Y]-I),me+=J[Y];for(let Y=0;Y<4;Y++){let pe=0;for(let se=0;se<5;se++)pe+=J[se]/me*X[se*8+ee*4+Y];te[oe*8+ee*4+Y]=pe}}if(!t(await r.attentionFull(W,Z,X,3,2,2,4,5),te))return"attention_full"}if(r.attnFlashOk&&r.attnFullWgOk){let R=null;try{for(let[L,z,N,K,E]of[[130,130,3,3,0],[70,37,4,2,0],[64,200,2,2,30]]){let Z=n(L*N*64),X=n(z*K*64),te=n(z*K*64),ee=await r.attentionFullDirect(Z,X,te,L,N,K,64,z,E,!0),oe=await r.attentionFullDirect(Z,X,te,L,N,K,64,z,E,!1);if(!t(ee,oe)){R=`nT=${L} kv=${z} nH=${N}/${K} softcap=${E}`;break}}}catch(L){R=String(L)}R?(r.attnFlashOk=!1,console.warn(`[selfValidate] attention flash KO (${R}) : repli attention_full_wg.`)):console.log("[selfValidate] attention tuil\xE9e flash OK (headDim 64, bords, crois\xE9e, GQA, softcap)")}if(r.attnFullWgOk){let R=[{nT:70,kvL:70,nH:5,hd:64},{nT:16,kvL:77,nH:5,hd:64},{nT:9,kvL:9,nH:8,hd:160}];for(let L of R){let z=L.nH*L.hd,N=n(L.nT*z),K=n(L.kvL*z),E=n(L.kvL*z),W=await r.attentionFull(N,K,E,L.nT,L.nH,L.nH,L.hd,L.kvL),Z=await r.attentionFullWg(N,K,E,L.nT,L.nH,L.nH,L.hd,L.kvL);if(!t(Z,W)){r.attnFullWgOk=!1,console.warn(`[selfValidate] attention_full_wg KO sur ce GPU (hd=${L.hd}, kv=${L.kvL}) : repli sur attention_full (plus lent, m\xEAme r\xE9sultat).`);break}}}return null}var Gi=V(()=>{"use strict";ot();ut();Be();Da();Ia();Xa();ii();ui();di();ki()});var Vr={};Ze(Vr,{add:()=>Co,addBias:()=>Io,attention:()=>Do,attentionDecode:()=>Ko,attentionFull:()=>Wo,attentionFullDirect:()=>fu,attentionFullWg:()=>Ho,attentionPrefill:()=>jo,attentionQ8Kv:()=>$o,attentionQ8KvDecode:()=>zo,attentionQ8KvPrefill:()=>Qo,binary:()=>Fo,geglu:()=>Oo,layerForward:()=>Vo,layerForwardKV:()=>Yo,lfm2ShortConv:()=>nu,matmul:()=>Po,matmulQ3:()=>eu,matmulQ4:()=>Xo,matmulQ4Shared:()=>Zo,matmulQ4Shared2:()=>lu,matmulQ4Tiled:()=>Jo,matmulQ4Vec:()=>du,matmulQ8:()=>su,matmulQ8Shared:()=>uu,matmulQ8Shared2:()=>cu,matmulQ8Tiled:()=>ou,matmulQ8Vec:()=>pu,matmulT:()=>Uo,quantizeKvReadback:()=>No,qwen35Conv1d:()=>au,qwen35DeltaNetStep:()=>iu,rmsnorm:()=>qo,rmsnormVec:()=>So,rope:()=>To,rope2d:()=>Lo,ropeFactors:()=>Ro,ropeMrope:()=>Eo,rwkvTokenShift:()=>ru,rwkvWkv7:()=>tu,swiglu:()=>Mo,topKReadback:()=>Bo});async function Po(r,n,t,e,a){let s=globalThis,i=s.GPUBufferUsage.STORAGE|s.GPUBufferUsage.COPY_DST,u=this.device.createBuffer({size:16,usage:s.GPUBufferUsage.UNIFORM|s.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(u,0,new Uint32Array([t,e,a]));let o=this.isF32(n)?this.buf(n,i):n,c=this.device.createBuffer({size:t*a*4,usage:i|s.GPUBufferUsage.COPY_SRC});return this.run("matmul",[u,this.buf(r,i),o,c],[Math.ceil(t/8),Math.ceil(a/8),1],c,t*a*4)}async function Uo(r,n,t,e,a,s=!1){let i=globalThis,u=i.GPUBufferUsage.STORAGE|i.GPUBufferUsage.COPY_DST,o=this.device.createBuffer({size:16,usage:i.GPUBufferUsage.UNIFORM|i.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(o,0,new Uint32Array([t,e,a]));let c=this.isF32(n)?this.buf(n,u):n,l=this.device.createBuffer({size:t*a*4,usage:u|i.GPUBufferUsage.COPY_SRC}),f=this.matmulTPlan(t,e,a,s);return this.run(f.shader,[o,this.buf(r,u),c,l],f.grid,l,t*a*4)}async function qo(r,n,t,e,a=1e-5,s=!1){let i=globalThis,u=i.GPUBufferUsage.STORAGE|i.GPUBufferUsage.COPY_DST,o=this.device.createBuffer({size:16,usage:i.GPUBufferUsage.UNIFORM|i.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(o,0,new Uint32Array([t,e])),this.device.queue.writeBuffer(o,8,new Float32Array([a])),this.device.queue.writeBuffer(o,12,new Uint32Array([s?1:0]));let c=this.device.createBuffer({size:r.byteLength,usage:u|i.GPUBufferUsage.COPY_SRC});return this.run("rmsnorm",[o,this.buf(r,u),this.buf(n,u),c],[Math.ceil(t/64),1,1],c,r.byteLength)}async function Bo(r,n,t){let e=globalThis,a=e.GPUBufferUsage.STORAGE|e.GPUBufferUsage.COPY_DST,s=this.device.createBuffer({size:8,usage:e.GPUBufferUsage.UNIFORM|e.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(s,0,new Uint32Array([r.length,n]));let i=this.device.createBuffer({size:n*2*4,usage:a|e.GPUBufferUsage.COPY_SRC}),u=this.device.createBuffer({size:n*2*4,usage:e.GPUBufferUsage.COPY_DST|e.GPUBufferUsage.MAP_READ}),o=this.device.createCommandEncoder(),c=this.buf(r,a);this.recordPass(o,t,[s,c,i],[1,1,1]),o.copyBufferToBuffer(i,0,u,0,n*2*4),this.device.queue.submit([o.finish()]),await u.mapAsync(e.GPUMapMode.READ);let l=new Uint32Array(u.getMappedRange().slice(0));return u.unmap(),u.destroy(),i.destroy?.(),s.destroy?.(),c.destroy?.(),l}async function So(r,n,t,e,a=1e-5,s=!1,i="rmsnorm_vec"){let u=globalThis,o=u.GPUBufferUsage.STORAGE|u.GPUBufferUsage.COPY_DST,c=this.device.createBuffer({size:16,usage:u.GPUBufferUsage.UNIFORM|u.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(c,0,new Uint32Array([t,e])),this.device.queue.writeBuffer(c,8,new Float32Array([a])),this.device.queue.writeBuffer(c,12,new Uint32Array([s?1:0]));let l=this.device.createBuffer({size:r.byteLength,usage:o|u.GPUBufferUsage.COPY_SRC});return this.run(i,[c,this.buf(r,o),this.buf(n,o),l],[t,1,1],l,r.byteLength)}async function Fo(r,n,t){let e=globalThis,a=e.GPUBufferUsage.STORAGE|e.GPUBufferUsage.COPY_DST,s=this.device.createBuffer({size:n.byteLength,usage:a|e.GPUBufferUsage.COPY_SRC});return this.run(r,[this.buf(n,a),this.buf(t,a),s],this.grid1D(n.length),s,n.byteLength)}function Mo(r,n){return this.binary("swiglu",r,n)}function Oo(r,n){return this.binary("geglu",r,n)}function Co(r,n){return this.binary("add",r,n)}async function To(r,n,t,e,a=0,s=1e4,i=!1){let u=globalThis,o=u.GPUBufferUsage.STORAGE|u.GPUBufferUsage.COPY_DST,c=this.device.createBuffer({size:32,usage:u.GPUBufferUsage.UNIFORM|u.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(c,0,new Uint32Array([n,t,e,a])),this.device.queue.writeBuffer(c,16,new Float32Array([s]));let l=this.device.createBuffer({size:r.byteLength,usage:o|u.GPUBufferUsage.COPY_SRC});return this.device.queue.writeBuffer(c,20,new Uint32Array([i?1:0])),this.run("rope",[c,this.buf(r,o),l],[Math.ceil(n/64),1,1],l,r.byteLength)}async function Ro(r,n,t,e,a,s=0,i=1e4,u=!1){let o=globalThis,c=o.GPUBufferUsage.STORAGE|o.GPUBufferUsage.COPY_DST,l=this.device.createBuffer({size:32,usage:o.GPUBufferUsage.UNIFORM|o.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(l,0,new Uint32Array([t,e,a,s])),this.device.queue.writeBuffer(l,16,new Float32Array([i]));let f=this.device.createBuffer({size:n.byteLength,usage:c});this.device.queue.writeBuffer(f,0,n);let d=this.device.createBuffer({size:r.byteLength,usage:c|o.GPUBufferUsage.COPY_SRC});return this.device.queue.writeBuffer(l,20,new Uint32Array([u?1:0])),this.run("rope_factors",[l,this.buf(r,c),f,d],[Math.ceil(t/64),1,1],d,r.byteLength)}async function Eo(r,n,t,e,a,s,i=1e4){let u=globalThis,o=u.GPUBufferUsage.STORAGE|u.GPUBufferUsage.COPY_DST,c=this.device.createBuffer({size:32,usage:u.GPUBufferUsage.UNIFORM|u.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(c,0,new Uint32Array([t,e,a,s[0],s[0]+s[1]])),this.device.queue.writeBuffer(c,20,new Float32Array([i]));let l=this.device.createBuffer({size:n.byteLength,usage:o});this.device.queue.writeBuffer(l,0,n);let f=this.device.createBuffer({size:r.byteLength,usage:o|u.GPUBufferUsage.COPY_SRC});return this.run("rope_mrope",[c,this.buf(r,o),l,f],[Math.ceil(t/64),1,1],f,r.byteLength)}async function Lo(r,n,t,e,a,s=1e4){let i=globalThis,u=i.GPUBufferUsage.STORAGE|i.GPUBufferUsage.COPY_DST,o=this.device.createBuffer({size:32,usage:i.GPUBufferUsage.UNIFORM|i.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(o,0,new Uint32Array([t,e,a,0])),this.device.queue.writeBuffer(o,16,new Float32Array([s]));let c=this.device.createBuffer({size:n.byteLength,usage:u});this.device.queue.writeBuffer(c,0,n);let l=this.device.createBuffer({size:r.byteLength,usage:u|i.GPUBufferUsage.COPY_SRC});return this.run("rope_2d",[o,this.buf(r,u),c,l],[Math.ceil(t/64),1,1],l,r.byteLength)}async function Do(r,n,t,e,a,s,i,u=0,o,c=0,l=0){let f=globalThis,d=f.GPUBufferUsage.STORAGE|f.GPUBufferUsage.COPY_DST,p=u+e,m=this.attnUniform(e,a,s,i,p,u,o??1/Math.sqrt(i),c,l),g=e*a*i*4,h=this.device.createBuffer({size:g,usage:d|f.GPUBufferUsage.COPY_SRC});return this.run("attention",[m,this.buf(r,d),this.buf(n,d),this.buf(t,d),h],[Math.ceil(e*a/64),1,1],h,g)}async function Ko(r,n,t,e,a,s,i,u=0,o,c=0,l=0){let f=globalThis,d=f.GPUBufferUsage.STORAGE|f.GPUBufferUsage.COPY_DST,p=u+e,m=this.attnUniform(e,a,s,i,p,u,o??1/Math.sqrt(i),c,l),g=e*a*i*4,h=this.device.createBuffer({size:g,usage:d|f.GPUBufferUsage.COPY_SRC});return this.run("attention_decode",[m,this.buf(r,d),this.buf(n,d),this.buf(t,d),h],[e*a,1,1],h,g)}async function jo(r,n,t,e,a,s,i,u=0,o,c=0,l=0){let f=globalThis,d=f.GPUBufferUsage.STORAGE|f.GPUBufferUsage.COPY_DST,p=u+e,m=this.attnUniform(e,a,s,i,p,u,o??1/Math.sqrt(i),c,l),g=e*a*i*4,h=this.device.createBuffer({size:g,usage:d|f.GPUBufferUsage.COPY_SRC});return this.run("attention_prefill",[m,this.buf(r,d),this.buf(n,d),this.buf(t,d),h],[Math.ceil(e/4)*a,1,1],h,g)}async function Wo(r,n,t,e,a,s,i,u,o,c=0){let l=globalThis,f=l.GPUBufferUsage.STORAGE|l.GPUBufferUsage.COPY_DST,d=this.device.createBuffer({size:32,usage:l.GPUBufferUsage.UNIFORM|l.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(d,0,new Uint32Array([e,a,s,i,u,0])),this.device.queue.writeBuffer(d,24,new Float32Array([o??1/Math.sqrt(i),c]));let p=e*a*i*4,m=this.device.createBuffer({size:p,usage:f|l.GPUBufferUsage.COPY_SRC});return this.run("attention_full",[d,this.buf(r,f),this.buf(n,f),this.buf(t,f),m],[Math.ceil(e*a/64),1,1],m,p)}async function Ho(r,n,t,e,a,s,i,u,o,c=0){let l=globalThis,f=l.GPUBufferUsage.STORAGE|l.GPUBufferUsage.COPY_DST,d=this.device.createBuffer({size:32,usage:l.GPUBufferUsage.UNIFORM|l.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(d,0,new Uint32Array([e,a,s,i,u,0])),this.device.queue.writeBuffer(d,24,new Float32Array([o??1/Math.sqrt(i),c]));let p=e*a*i*4,m=this.device.createBuffer({size:p,usage:f|l.GPUBufferUsage.COPY_SRC});return this.run("attention_full_wg",[d,this.buf(r,f),this.buf(n,f),this.buf(t,f),m],[e*a,1,1],m,p)}async function No(r,n,t,e){let a=globalThis,s=a.GPUBufferUsage.STORAGE|a.GPUBufferUsage.COPY_DST|a.GPUBufferUsage.COPY_SRC,i=t*e,u=this.device.createBuffer({size:16,usage:a.GPUBufferUsage.UNIFORM|a.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(u,0,new Uint32Array([n,t,e,0]));let o=this.device.createBuffer({size:n*i,usage:s}),c=this.device.createBuffer({size:n*t*4,usage:s});this.dispatch("quantize_kv",[u,this.buf(r,s),o,c],this.grid1D(n*t));let l=await this.readBack(o,n*i),f=new Uint32Array(l.buffer,0,n*i/4),d=await this.readBack(c,n*t*4);return o.destroy?.(),c.destroy?.(),{codes:f,scales:d}}async function $o(r,n,t,e,a,s,i,u,o,c=0,l,f=0,d=0){let p=globalThis,m=p.GPUBufferUsage.STORAGE|p.GPUBufferUsage.COPY_DST,g=c+s,h=this.attnUniform(s,i,u,o,g,c,l??1/Math.sqrt(o),f,d),b=s*i*o*4,v=this.device.createBuffer({size:b,usage:m|p.GPUBufferUsage.COPY_SRC});return this.run("attention_q8kv",[h,this.buf(r,m),this.bufU32(n,m),this.buf(t,m),this.bufU32(e,m),this.buf(a,m),v],[Math.ceil(s*i/64),1,1],v,b)}async function zo(r,n,t,e,a,s,i,u,o,c=0,l,f=0,d=0){let p=globalThis,m=p.GPUBufferUsage.STORAGE|p.GPUBufferUsage.COPY_DST,g=c+s,h=this.attnUniform(s,i,u,o,g,c,l??1/Math.sqrt(o),f,d),b=s*i*o*4,v=this.device.createBuffer({size:b,usage:m|p.GPUBufferUsage.COPY_SRC});return this.run("attention_decode_q8kv",[h,this.buf(r,m),this.bufU32(n,m),this.buf(t,m),this.bufU32(e,m),this.buf(a,m),v],[s*i,1,1],v,b)}async function Qo(r,n,t,e,a,s,i,u,o,c=0,l,f=0,d=0){let p=globalThis,m=p.GPUBufferUsage.STORAGE|p.GPUBufferUsage.COPY_DST,g=c+s,h=this.attnUniform(s,i,u,o,g,c,l??1/Math.sqrt(o),f,d),b=s*i*o*4,v=this.device.createBuffer({size:b,usage:m|p.GPUBufferUsage.COPY_SRC});return this.run("attention_prefill_q8kv",[h,this.buf(r,m),this.bufU32(n,m),this.buf(t,m),this.bufU32(e,m),this.buf(a,m),v],[Math.ceil(s/4)*i,1,1],v,b)}async function Io(r,n,t,e){let a=globalThis,s=a.GPUBufferUsage.STORAGE|a.GPUBufferUsage.COPY_DST,i=this.device.createBuffer({size:8,usage:a.GPUBufferUsage.UNIFORM|a.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(i,0,new Uint32Array([t,e]));let u=this.device.createBuffer({size:r.byteLength,usage:s|a.GPUBufferUsage.COPY_SRC});return this.run("addbias",[i,this.buf(r,s),this.buf(n,s),u],this.grid1D(r.length),u,r.byteLength)}async function Vo(r,n,t,e=!1){let{seq:a,d:s,nHeads:i,nKvHeads:u,headDim:o,ffn:c,ropeTheta:l,eps:f}=n,d=u*o,p=e?(M,O,T,D,C)=>this.matmulT(M,O,T,D,C):(M,O,T,D,C)=>this.matmul(M,O,T,D,C),m=i*o,g=n.rmsGainOnePlus===!0,h=n.attnLogitSoftcap??0,b=(M,O)=>n.act==="gelu"?this.geglu(M,O):this.swiglu(M,O),v=await this.rmsnorm(r,t.attnNorm,a,s,f,g),w=await p(v,t.wq,a,s,m),y=await p(v,t.wk,a,s,d),_=await p(v,t.wv,a,s,d);t.bq&&(w=await this.addBias(w,t.bq,a,m)),t.bk&&(y=await this.addBias(y,t.bk,a,d)),t.bv&&(_=await this.addBias(_,t.bv,a,d)),t.qNorm&&(w=await this.rmsnorm(w,t.qNorm,a*i,o,f,g)),t.kNorm&&(y=await this.rmsnorm(y,t.kNorm,a*u,o,f,g));let G=await this.rope(w,a*i,o,i,0,l),x=await this.rope(y,a*u,o,u,0,l),k=await this.attention(G,x,_,a,i,u,o,0,n.attnScale,h),A=await p(k,t.wo,a,m,s);t.postAttnNorm&&(A=await this.rmsnorm(A,t.postAttnNorm,a,s,f,g));let U=await this.add(r,A),P=await this.rmsnorm(U,t.ffnNorm,a,s,f,g),S=await p(P,t.wgate,a,s,c),F=await p(P,t.wup,a,s,c),q=await b(S,F),B=await p(q,t.wdown,a,c,s);return t.postFfnNorm&&(B=await this.rmsnorm(B,t.postFfnNorm,a,s,f,g)),this.add(U,B)}async function Yo(r,n,t,e,a,s,i=!1){let{seq:u,d:o,nHeads:c,nKvHeads:l,headDim:f,ffn:d,ropeTheta:p,eps:m}=n,g=l*f,h=i?(ne,ae,ie,ue,j)=>this.matmulT(ne,ae,ie,ue,j):(ne,ae,ie,ue,j)=>this.matmul(ne,ae,ie,ue,j),b=(ne,ae)=>{let ie=new Float32Array(ne.length+ae.length);return ie.set(ne),ie.set(ae,ne.length),ie},v=c*f,w=n.rmsGainOnePlus===!0,y=n.attnLogitSoftcap??0,_=(ne,ae)=>n.act==="gelu"?this.geglu(ne,ae):this.swiglu(ne,ae),G=await this.rmsnorm(r,t.attnNorm,u,o,m,w),x=await h(G,t.wq,u,o,v),k=await h(G,t.wk,u,o,g),A=await h(G,t.wv,u,o,g);t.bq&&(x=await this.addBias(x,t.bq,u,v)),t.bk&&(k=await this.addBias(k,t.bk,u,g)),t.bv&&(A=await this.addBias(A,t.bv,u,g)),t.qNorm&&(x=await this.rmsnorm(x,t.qNorm,u*c,f,m,w)),t.kNorm&&(k=await this.rmsnorm(k,t.kNorm,u*l,f,m,w));let U=await this.rope(x,u*c,f,c,e,p),P=await this.rope(k,u*l,f,l,e,p),S=b(a,P),F=b(s,A),q=await this.attention(U,S,F,u,c,l,f,e,n.attnScale,y),B=await h(q,t.wo,u,v,o);t.postAttnNorm&&(B=await this.rmsnorm(B,t.postAttnNorm,u,o,m,w));let M=await this.add(r,B),O=await this.rmsnorm(M,t.ffnNorm,u,o,m,w),T=await h(O,t.wgate,u,o,d),D=await h(O,t.wup,u,o,d),C=await _(T,D),H=await h(C,t.wdown,u,d,o);return t.postFfnNorm&&(H=await this.rmsnorm(H,t.postFfnNorm,u,o,m,w)),{out:await this.add(M,H),k:S,v:F}}async function Xo(r,n,t,e,a,s,i){let u=globalThis,o=u.GPUBufferUsage.STORAGE|u.GPUBufferUsage.COPY_DST,c=this.device.createBuffer({size:16,usage:u.GPUBufferUsage.UNIFORM|u.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(c,0,new Uint32Array([a,s,i]));let l=this.device.createBuffer({size:a*i*4,usage:o|u.GPUBufferUsage.COPY_SRC});return this.run("matmul_t_q4",[c,this.buf(r,o),n,t,e,l],[Math.ceil(a/8),Math.ceil(i/8),1],l,a*i*4)}async function Jo(r,n,t,e,a,s,i){let u=globalThis,o=u.GPUBufferUsage.STORAGE|u.GPUBufferUsage.COPY_DST,c=this.device.createBuffer({size:16,usage:u.GPUBufferUsage.UNIFORM|u.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(c,0,new Uint32Array([a,s,i]));let l=this.device.createBuffer({size:a*i*4,usage:o|u.GPUBufferUsage.COPY_SRC});return this.run("matmul_t_q4_tiled",[c,this.buf(r,o),n,t,e,l],[Math.ceil(Math.ceil(a/4)/8),Math.ceil(i/8),1],l,a*i*4)}async function Zo(r,n,t,e,a,s,i){let u=globalThis,o=u.GPUBufferUsage.STORAGE|u.GPUBufferUsage.COPY_DST,c=this.device.createBuffer({size:16,usage:u.GPUBufferUsage.UNIFORM|u.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(c,0,new Uint32Array([a,s,i]));let l=this.device.createBuffer({size:a*i*4,usage:o|u.GPUBufferUsage.COPY_SRC});return this.run("matmul_t_q4_shared",[c,this.buf(r,o),n,t,e,l],[Math.ceil(i/64),Math.ceil(a/32),1],l,a*i*4)}async function eu(r,n,t,e,a,s,i,u){let o=globalThis,c=o.GPUBufferUsage.STORAGE|o.GPUBufferUsage.COPY_DST,l=this.device.createBuffer({size:16,usage:o.GPUBufferUsage.UNIFORM|o.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(l,0,new Uint32Array([s,i,u]));let f=this.device.createBuffer({size:s*u*4,usage:c|o.GPUBufferUsage.COPY_SRC});return this.run("matmul_t_q3",[l,this.buf(r,c),n,t,e,a,f],[Math.ceil(s/8),Math.ceil(u/8),1],f,s*u*4)}async function tu(r,n,t,e,a,s,i,u,o){let c=globalThis,l=c.GPUBufferUsage.STORAGE|c.GPUBufferUsage.COPY_DST,f=this.device.createBuffer({size:8,usage:c.GPUBufferUsage.UNIFORM|c.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(f,0,new Uint32Array([u,o]));let d=this.device.createBuffer({size:r.byteLength,usage:l|c.GPUBufferUsage.COPY_SRC});this.device.queue.writeBuffer(d,0,r);let p=this.device.createBuffer({size:u*o*4,usage:l|c.GPUBufferUsage.COPY_SRC});this.dispatch("rwkv_wkv7",[f,this.buf(n,l),this.buf(t,l),this.buf(e,l),this.buf(a,l),this.buf(s,l),this.buf(i,l),d,p],this.grid1D(u*o));let m=await this.readBack(d,r.byteLength),g=await this.readBack(p,u*o*4);return d.destroy?.(),p.destroy?.(),{S:m,y:g}}async function ru(r,n,t,e){let a=globalThis,s=a.GPUBufferUsage.STORAGE|a.GPUBufferUsage.COPY_DST,i=this.device.createBuffer({size:16,usage:a.GPUBufferUsage.UNIFORM|a.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(i,0,new Uint32Array([e]));let u=this.device.createBuffer({size:6*e*4,usage:s|a.GPUBufferUsage.COPY_SRC});this.dispatch("rwkv_token_shift",[i,this.buf(r,s),this.buf(n,s),this.buf(t,s),u],this.grid1D(e*6));let o=await this.readBack(u,6*e*4);return u.destroy?.(),o}async function nu(r,n,t,e,a){let s=globalThis,i=s.GPUBufferUsage.STORAGE|s.GPUBufferUsage.COPY_DST,u=this.device.createBuffer({size:16,usage:s.GPUBufferUsage.UNIFORM|s.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(u,0,new Uint32Array([e,a]));let o=this.buf(n,i|s.GPUBufferUsage.COPY_SRC),c=this.device.createBuffer({size:e*4,usage:i|s.GPUBufferUsage.COPY_SRC});this.dispatch("lfm2_shortconv",[u,this.buf(r,i),this.buf(t,i),o,c],this.grid1D(e));let l=await this.readBack(c,e*4),f=await this.readBack(o,(a-1)*e*4);return c.destroy?.(),o.destroy?.(),{out:l,state:f}}async function au(r,n,t,e,a=4){let s=globalThis,i=s.GPUBufferUsage.STORAGE|s.GPUBufferUsage.COPY_DST,u=this.device.createBuffer({size:16,usage:s.GPUBufferUsage.UNIFORM|s.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(u,0,new Uint32Array([e,a]));let o=this.buf(n,i|s.GPUBufferUsage.COPY_SRC),c=this.device.createBuffer({size:e*4,usage:i|s.GPUBufferUsage.COPY_SRC});this.dispatch("qwen35_ssm_conv",[u,this.buf(r,i),this.buf(t,i),o,c],this.grid1D(e));let l=await this.readBack(c,e*4),f=await this.readBack(o,(a-1)*e*4);return c.destroy?.(),o.destroy?.(),u.destroy?.(),{out:l,state:f}}async function iu(r,n,t,e,a,s,i,u,o){let c=globalThis,l=c.GPUBufferUsage.STORAGE|c.GPUBufferUsage.COPY_DST,f=this.device.createBuffer({size:16,usage:c.GPUBufferUsage.UNIFORM|c.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(f,0,new Uint32Array([i,u,o]));let d=this.buf(s,l|c.GPUBufferUsage.COPY_SRC),p=this.device.createBuffer({size:o*u*4,usage:l|c.GPUBufferUsage.COPY_SRC});this.dispatch("qwen35_deltanet_step",[f,this.buf(r,l),this.buf(n,l),this.buf(t,l),this.buf(e,l),this.buf(a,l),d,p],[Math.ceil(u/64),o,1]);let m=await this.readBack(p,o*u*4),g=await this.readBack(d,o*i*u*4);return p.destroy?.(),d.destroy?.(),f.destroy?.(),{out:m,S:g}}async function su(r,n,t,e,a,s){let i=globalThis,u=i.GPUBufferUsage.STORAGE|i.GPUBufferUsage.COPY_DST,o=this.device.createBuffer({size:16,usage:i.GPUBufferUsage.UNIFORM|i.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(o,0,new Uint32Array([e,a,s]));let c=this.device.createBuffer({size:e*s*4,usage:u|i.GPUBufferUsage.COPY_SRC});return this.run("matmul_t_q8",[o,this.buf(r,u),n,t,c],[Math.ceil(e/8),Math.ceil(s/8),1],c,e*s*4)}async function ou(r,n,t,e,a,s){let i=globalThis,u=i.GPUBufferUsage.STORAGE|i.GPUBufferUsage.COPY_DST,o=this.device.createBuffer({size:16,usage:i.GPUBufferUsage.UNIFORM|i.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(o,0,new Uint32Array([e,a,s]));let c=this.device.createBuffer({size:e*s*4,usage:u|i.GPUBufferUsage.COPY_SRC});return this.run("matmul_t_q8_tiled",[o,this.buf(r,u),n,t,c],[Math.ceil(Math.ceil(e/4)/8),Math.ceil(s/8),1],c,e*s*4)}async function uu(r,n,t,e,a,s){let i=globalThis,u=i.GPUBufferUsage.STORAGE|i.GPUBufferUsage.COPY_DST,o=this.device.createBuffer({size:16,usage:i.GPUBufferUsage.UNIFORM|i.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(o,0,new Uint32Array([e,a,s]));let c=this.device.createBuffer({size:e*s*4,usage:u|i.GPUBufferUsage.COPY_SRC});return this.run("matmul_t_q8_shared",[o,this.buf(r,u),n,t,c],[Math.ceil(s/64),Math.ceil(e/32),1],c,e*s*4)}async function cu(r,n,t,e,a,s){let i=globalThis,u=i.GPUBufferUsage.STORAGE|i.GPUBufferUsage.COPY_DST,o=this.device.createBuffer({size:16,usage:i.GPUBufferUsage.UNIFORM|i.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(o,0,new Uint32Array([e,a,s]));let c=this.device.createBuffer({size:e*s*4,usage:u|i.GPUBufferUsage.COPY_SRC});return this.run("matmul_t_q8_shared2",[o,this.buf(r,u),n,t,c],[Math.ceil(s/128),Math.ceil(e/64),1],c,e*s*4)}async function lu(r,n,t,e,a,s,i){let u=globalThis,o=u.GPUBufferUsage.STORAGE|u.GPUBufferUsage.COPY_DST,c=this.device.createBuffer({size:16,usage:u.GPUBufferUsage.UNIFORM|u.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(c,0,new Uint32Array([a,s,i]));let l=this.device.createBuffer({size:a*i*4,usage:o|u.GPUBufferUsage.COPY_SRC});return this.run("matmul_t_q4_shared2",[c,this.buf(r,o),n,t,e,l],[Math.ceil(i/128),Math.ceil(a/64),1],l,a*i*4)}async function fu(r,n,t,e,a,s,i,u,o,c){let l=this.attnFlashOk;this.attnFlashOk=c;try{let f=this.device.createCommandEncoder(),d=[],p=this.uploadGpu(r),m=this.uploadGpu(n),g=this.uploadGpu(t),h=this.uniform([e,a,s,i,u,0],{offset:24,value:[1/Math.sqrt(i),o]}),b=this.storage(e*a*i*4),v=e*a;this.attnFlashOk&&i===64&&e>=64?this.recordPass(f,"attention_flash64",[h,p,m,g,b],[Math.ceil(e/64),a,1]):this.recordPass(f,"attention_full_wg",[h,p,m,g,b],[v,1,1]),d.push(h,b),this.device.queue.submit([f.finish()]);let w=await this.readBack(b,e*a*i*4);return this.release(d),this.releaseGpu([p,m,g]),w}finally{this.attnFlashOk=l}}async function du(r,n,t,e,a,s){let i=globalThis,u=i.GPUBufferUsage.STORAGE|i.GPUBufferUsage.COPY_DST,o=this.gemvGrid(s),c=this.device.createBuffer({size:16,usage:i.GPUBufferUsage.UNIFORM|i.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(c,0,new Uint32Array([1,a,s,o.stride]));let l=this.device.createBuffer({size:s*4,usage:u|i.GPUBufferUsage.COPY_SRC});return this.run("matmul_t_q4_vec",[c,this.buf(r,u),n,t,e,l],o.grid,l,s*4)}async function pu(r,n,t,e,a){let s=globalThis,i=s.GPUBufferUsage.STORAGE|s.GPUBufferUsage.COPY_DST,u=this.gemvGrid(a),o=this.device.createBuffer({size:16,usage:s.GPUBufferUsage.UNIFORM|s.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(o,0,new Uint32Array([1,e,a,u.stride]));let c=this.device.createBuffer({size:a*4,usage:i|s.GPUBufferUsage.COPY_SRC});return this.run("matmul_t_q8_vec",[o,this.buf(r,i),n,t,c],u.grid,c,a*4)}var Pi=V(()=>{"use strict";bt()});var Yr={};Ze(Yr,{bufU16:()=>Gu,checkPq2Matrix:()=>Su,dequantBlocked:()=>mu,dequantBlockedGpu:()=>bu,dequantizeByType:()=>hu,dequantizeIntoGpu:()=>wu,dequantizeQ4K:()=>gu,dequantizeToGpu:()=>vu,f16ToF32Gpu:()=>Uu,f32ToF16Gpu:()=>ku,f32ToQ4Gpu:()=>_u,f32ToQ8Gpu:()=>xu,matmulHandle:()=>Bu,quantizeQ8Gpu:()=>qu,uploadGpuF16:()=>yu,uploadGpuRaw:()=>Pu,uploadGpuRawF16:()=>Au,uploadKq:()=>Fu});async function mu(r,n,t,e){let a=globalThis,s=a.GPUBufferUsage.STORAGE|a.GPUBufferUsage.COPY_DST,i=t/e;if(!Number.isInteger(i))throw new Error(`${r}: nElems ${t} not a multiple of ${e}`);let u=n.byteLength%4===0?n:(()=>{let f=new Uint8Array(Math.ceil(n.byteLength/4)*4);return f.set(n),f})(),o=new Uint32Array(u.buffer,u.byteOffset,u.byteLength/4),c=this.device.createBuffer({size:16,usage:a.GPUBufferUsage.UNIFORM|a.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(c,0,new Uint32Array([i]));let l=this.device.createBuffer({size:t*4,usage:s|a.GPUBufferUsage.COPY_SRC});return this.run(r,[c,this.bufU32(o,s),l],this.grid1D(i),l,t*4)}async function gu(r,n){return this.dequantBlocked("dequant_q4k",r,n,256)}async function hu(r,n,t){if(r==="F32")return new Float32Array(n.buffer,n.byteOffset,t);if(r==="BF16")return ar(n,t);if(r==="F16"){let s=new DataView(n.buffer,n.byteOffset),i=new Float32Array(t);for(let u=0;u<t;u++)i[u]=Ae(s.getUint16(u*2,!0));return i}if(r==="Q4W")return be(Se(n,t));if(r==="Q8W")return he(Te(n,t));if(r==="Q3W")return Qe(Ee(n,t));if(r==="Q3_K"&&!this.dequantQ3kOk)return it(n,Math.floor(t/256));if(r==="Q4_1"&&!this.dequantQ41Ok)return st(n,Math.floor(t/32));if(r==="PQ2_0"&&!this.dequantPq2Ok)return Me(n,Math.floor(t/128));let e=le.DEQUANT_SHADER[r],a=le.BLOCK_ELEMS[r];if(!e||!a)throw new Error(`dequant: unsupported GGML type ${r}`);return this.dequantBlocked(e,n,t,a)}function bu(r,n,t,e,a){let s=globalThis,i=s.GPUBufferUsage.STORAGE|s.GPUBufferUsage.COPY_DST,u=t/e;if(!Number.isInteger(u))throw new Error(`${r}: nElems ${t} not a multiple of ${e}`);let o=n.byteLength%4===0?n:(()=>{let p=new Uint8Array(Math.ceil(n.byteLength/4)*4);return p.set(n),p})(),c=new Uint32Array(o.buffer,o.byteOffset,o.byteLength/4),l=this.device.createBuffer({size:16,usage:s.GPUBufferUsage.UNIFORM|s.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(l,0,new Uint32Array([u]));let f=a??this.device.createBuffer({size:t*4,usage:i}),d=this.bufU32(c,i);return this.dispatch(r,[l,d,f],this.grid1D(u)),d.destroy(),l.destroy(),f}function vu(r,n,t){let e=globalThis,a=e.GPUBufferUsage.STORAGE|e.GPUBufferUsage.COPY_DST;if(r==="F32")return this.buf(new Float32Array(n.buffer,n.byteOffset,t),a);if(r==="F16"){let u=new DataView(n.buffer,n.byteOffset),o=new Float32Array(t);for(let c=0;c<t;c++)o[c]=Ae(u.getUint16(c*2,!0));return this.buf(o,a)}if(r==="BF16")return this.buf(ar(n,t),a);if(r==="Q4W")return this.buf(be(Se(n,t)),a);if(r==="Q8W")return this.buf(he(Te(n,t)),a);if(r==="Q3W")return this.buf(Qe(Ee(n,t)),a);if(r==="Q3_K"&&!this.dequantQ3kOk)return this.buf(it(n,Math.floor(t/256)),a);if(r==="Q4_1"&&!this.dequantQ41Ok)return this.buf(st(n,Math.floor(t/32)),a);if(r==="PQ2_0"&&!this.dequantPq2Ok)return this.buf(Me(n,Math.floor(t/128)),a);let s=le.DEQUANT_SHADER[r],i=le.BLOCK_ELEMS[r];if(!s||!i)throw new Error(`dequant: unsupported GGML type ${r}`);return this.dequantBlockedGpu(s,n,t,i)}function wu(r,n,t,e){if(r==="PQ2_0"&&!this.dequantPq2Ok){this.device.queue.writeBuffer(e,0,Me(n,Math.floor(t/128)));return}let a=le.DEQUANT_SHADER[r],s=le.BLOCK_ELEMS[r];if(!a||!s)throw new Error(`dequantizeIntoGpu : type ${r} non g\xE9r\xE9`);this.dequantBlockedGpu(a,n,t,s,e)}function yu(r){let n=new Uint16Array(r.length);for(let t=0;t<r.length;t++)n[t]=ce(r[t]);return this.bufU16(n)}function ku(r,n){let t=globalThis,e=Math.ceil(n/2),a=this.device.createBuffer({size:e*4,usage:le.STORAGE_USAGE}),s=this.device.createBuffer({size:16,usage:t.GPUBufferUsage.UNIFORM|t.GPUBufferUsage.COPY_DST});return this.device.queue.writeBuffer(s,0,new Uint32Array([e])),this.dispatch("packf16",[s,r,a],this.grid1D(e)),a}function xu(r,n){let t=globalThis,e=n/32,a=this.device.createBuffer({size:n,usage:le.STORAGE_USAGE}),s=this.device.createBuffer({size:Math.ceil(e/2)*4,usage:le.STORAGE_USAGE}),i=this.device.createBuffer({size:16,usage:t.GPUBufferUsage.UNIFORM|t.GPUBufferUsage.COPY_DST});return this.device.queue.writeBuffer(i,0,new Uint32Array([e])),this.dispatch("quantize_q8",[i,r,a,s],this.grid1D(e)),i.destroy(),{codes:a,sc:s}}function _u(r,n){let t=globalThis,e=n/32,a=this.device.createBuffer({size:n/2,usage:le.STORAGE_USAGE}),s=this.device.createBuffer({size:Math.ceil(e/2)*4,usage:le.STORAGE_USAGE}),i=this.device.createBuffer({size:Math.ceil(e/2)*4,usage:le.STORAGE_USAGE}),u=this.device.createBuffer({size:16,usage:t.GPUBufferUsage.UNIFORM|t.GPUBufferUsage.COPY_DST});return this.device.queue.writeBuffer(u,0,new Uint32Array([e])),this.dispatch("quantize_q4",[u,r,a,s,i],this.grid1D(e)),u.destroy(),{nib:a,sc:s,mn:i}}function Au(r){let n=Math.ceil(r.byteLength/4)*4,t=this.device.createBuffer({size:n,usage:le.STORAGE_USAGE});if(this.device.queue.writeBuffer(t,0,r,0,r.byteLength-r.byteLength%4),r.byteLength%4){let e=new Uint8Array(4);e.set(r.subarray(r.byteLength-r.byteLength%4)),this.device.queue.writeBuffer(t,r.byteLength-r.byteLength%4,e)}return t}function Gu(r){let n=this.device.createBuffer({size:r.byteLength,usage:le.STORAGE_USAGE});return this.device.queue.writeBuffer(n,0,r),n}function Pu(r){let n=Math.ceil(r.byteLength/4)*4,t=this.device.createBuffer({size:n,usage:le.STORAGE_USAGE}),e=r.byteLength-r.byteLength%4;if(this.device.queue.writeBuffer(t,0,r,0,e),r.byteLength%4){let a=new Uint8Array(4);a.set(r.subarray(e)),this.device.queue.writeBuffer(t,e,a)}return t}function Uu(r,n){let t=this.uploadGpuRawF16(r),e=this.device.createBuffer({size:n*4,usage:le.STORAGE_USAGE}),a=this.uniformOf(16);return this.device.queue.writeBuffer(a,0,new Uint32Array([n])),this.dispatch("f16_to_f32",[a,t,e],this.grid1D(Math.ceil(n/2))),t.destroy?.(),this.release([a]),e}function qu(r){let n=r instanceof Float32Array?r.length:r.n;if(n%32!==0)return this.uploadGpu(r);let t=r instanceof Float32Array?this.buf(r,le.STORAGE_USAGE):this.f16ToF32Gpu(r.f16,n),e=this.f32ToQ8Gpu(t,n);return t.destroy?.(),e}async function Bu(r,n,t,e,a){let s=globalThis,i=this.storage(r.byteLength);this.device.queue.writeBuffer(i,0,r);let u=[],o=this.device.createCommandEncoder(),c=this.recMM(o,u,i,n,t,e,a,!1),l=this.device.createBuffer({size:t*a*4,usage:s.GPUBufferUsage.COPY_DST|s.GPUBufferUsage.MAP_READ});o.copyBufferToBuffer(c,0,l,0,t*a*4),this.device.queue.submit([o.finish()]),await l.mapAsync(s.GPUMapMode.READ);let f=new Float32Array(l.getMappedRange().slice(0));return l.unmap(),l.destroy(),this.release([...u,i]),f}async function Su(r,n,t,e){let a=Float32Array.from({length:t},()=>Math.random()*2-1),s=await this.matmulHandle(a,r,1,t,e),i=t/128*34,u=new Set([0,e-1,Math.min(e-1,65535),Math.min(e-1,65536)]);for(let l=0;l<44;l++)u.add(Math.floor(Math.random()*e));let o=new Map,c=0;for(let l of u){let f=Me(n.subarray(l*i,(l+1)*i),t/128),d=0;for(let p=0;p<t;p++)d+=a[p]*f[p];o.set(l,d),c=Math.max(c,Math.abs(d))}for(let[l,f]of o)if(!(Math.abs(s[l]-f)<=.002*(c+1)))return`ligne ${l} : ${s[l]} au lieu de ${f}`;return null}function Fu(r,n){let t=Math.ceil(n.byteLength/4)*4,e=this.device.createBuffer({size:t,usage:le.STORAGE_USAGE});if(t===n.byteLength)this.device.queue.writeBuffer(e,0,n);else{let a=new Uint8Array(t);a.set(n),this.device.queue.writeBuffer(e,0,a)}return{kq:r,buf:e}}var Ui=V(()=>{"use strict";ot();ut();wt();Be();Be();Ie()});var Xr={};Ze(Xr,{attnSplitPlan:()=>Qu,gemv4Grid:()=>Eu,gemvGrid:()=>Lu,kqScratchFor:()=>Ru,preparePositions:()=>Nu,recAddBias:()=>Ju,recAttention:()=>Vu,recAttentionQ8:()=>Xu,recAttnSplit:()=>Iu,recBinary:()=>Zu,recDsparkMarkov:()=>gc,recHadamard:()=>nc,recHeadGate:()=>dc,recLfm2ShortConv:()=>mc,recMM:()=>Ku,recMatmulKq:()=>Tu,recMatmulQ3:()=>Du,recMatmulQ4:()=>Ou,recMatmulQ8:()=>Cu,recMatmulT:()=>Mu,recMoeGemm:()=>cc,recMoeGemv:()=>oc,recMoeGroup:()=>uc,recMoeRoute:()=>sc,recMoeSum:()=>lc,recQuantizeKv:()=>Yu,recQwen35Conv:()=>tc,recQwen35Gdn:()=>rc,recRmsnorm:()=>ju,recRmsnormGrouped:()=>ic,recRope:()=>Wu,recRope2d:()=>$u,recRopeFactors:()=>zu,recRopeMrope:()=>Hu,recRopePartial:()=>ac,recScale:()=>pc,recShortConv:()=>fc,snapOrDummy:()=>ec});function Mu(r,n,t,e,a,s,i,u=!1){let o=this.uniform([a,s,i]),c=this.storage(a*i*4),l=this.matmulTPlan(a,s,i,u);return this.recordPass(r,l.shader,[o,t,e,c],l.grid),n.push(o,c),c}function Ou(r,n,t,e,a,s,i){let u=this.uniform([a,s,i]),o=this.storage(a*i*4);if(a===1&&this.gemvOk){let c=this.gemvGrid(i);this.recordPass(r,"matmul_t_q4_vec",[this.uniform([a,s,i,c.stride]),t,e.nib,e.sc,e.mn,o],c.grid)}else if(a<=8&&this.gemvMOk&&s%32===0){let c=this.gemv4Grid(i);this.recordPass(r,"matmul_t_q4_vecm",[this.uniform([a,s,i,c.stride]),t,e.nib,e.sc,e.mn,o],c.grid)}else a>=64&&this.qSharedOk&&this.qShared2Ok?this.recordPass(r,"matmul_t_q4_shared2",[u,t,e.nib,e.sc,e.mn,o],[Math.ceil(i/128),Math.ceil(a/64),1]):a>=32&&this.qSharedOk?this.recordPass(r,"matmul_t_q4_shared",[u,t,e.nib,e.sc,e.mn,o],[Math.ceil(i/64),Math.ceil(a/32),1]):a>=2?this.recordPass(r,"matmul_t_q4_tiled",[u,t,e.nib,e.sc,e.mn,o],[Math.ceil(Math.ceil(a/4)/8),Math.ceil(i/8),1]):this.recordPass(r,"matmul_t_q4",[u,t,e.nib,e.sc,e.mn,o],[Math.ceil(a/8),Math.ceil(i/8),1]);return n.push(u,o),o}function Cu(r,n,t,e,a,s,i){let u=this.uniform([a,s,i]),o=this.storage(a*i*4);if(a===1&&this.gemvOk){let c=this.gemvGrid(i);this.recordPass(r,"matmul_t_q8_vec",[this.uniform([a,s,i,c.stride]),t,e.codes,e.sc,o],c.grid)}else if(a>=2&&a<=Vt&&this.gemvRtOk&&s%32===0){let c=this.gemvGrid(Math.ceil(i/Yt(a)));this.recordPass(r,jr("q8",a),[this.uniform([a,s,i,c.stride]),t,e.codes,e.sc,o],c.grid)}else if(a===2&&this.gemvMOk&&s%32===0){let c=this.gemvGrid(i);this.recordPass(r,"matmul_t_q8_vec2",[this.uniform([a,s,i,c.stride]),t,e.codes,e.sc,o],c.grid)}else if(a<=8&&this.gemvMOk&&s%32===0){let c=this.gemv4Grid(i);this.recordPass(r,"matmul_t_q8_vecm",[this.uniform([a,s,i,c.stride]),t,e.codes,e.sc,o],c.grid)}else a>=64&&this.qSharedOk&&this.qShared2Ok?this.recordPass(r,"matmul_t_q8_shared2",[u,t,e.codes,e.sc,o],[Math.ceil(i/128),Math.ceil(a/64),1]):a>=32&&this.qSharedOk?this.recordPass(r,"matmul_t_q8_shared",[u,t,e.codes,e.sc,o],[Math.ceil(i/64),Math.ceil(a/32),1]):a>=2?this.recordPass(r,"matmul_t_q8_tiled",[u,t,e.codes,e.sc,o],[Math.ceil(Math.ceil(a/4)/8),Math.ceil(i/8),1]):this.recordPass(r,"matmul_t_q8",[u,t,e.codes,e.sc,o],[Math.ceil(a/8),Math.ceil(i/8),1]);return n.push(u,o),o}function Tu(r,n,t,e,a,s,i){if(a===1){let g=this.gemvGrid(i),h=this.storage(i*4),b=this.uniform([1,s,i,g.stride]);return this.recordPass(r,e.kq==="Q4_K"?"matmul_t_q4k_vec":e.kq==="Q6_K"?"matmul_t_q6k_vec":"matmul_t_pq2_vec",[b,t,e.buf,h],g.grid),n.push(b,h),h}if(a>=2&&a<=Vt&&e.kq==="Q4_K"&&this.gemvRtOk){let g=this.gemvGrid(Math.ceil(i/Yt(a))),h=this.storage(a*i*4),b=this.uniform([a,s,i,g.stride]);return this.recordPass(r,jr("q4k",a),[b,t,e.buf,h],g.grid),n.push(b,h),h}if(a===2&&e.kq==="Q4_K"&&this.gemvMOk){let g=this.gemvGrid(i),h=this.storage(2*i*4),b=this.uniform([2,s,i,g.stride]);return this.recordPass(r,"matmul_t_q4k_vec2",[b,t,e.buf,h],g.grid),n.push(b,h),h}if(a<=8&&e.kq==="Q4_K"&&this.gemvMOk){let g=this.gemv4Grid(i),h=this.storage(a*i*4),b=this.uniform([a,s,i,g.stride]);return this.recordPass(r,"matmul_t_q4k_vecm",[b,t,e.buf,h],g.grid),n.push(b,h),h}if(e.kq==="PQ2_0"&&this.pq2GemmOk&&s%128===0){let g=this.storage(a*i*4),h=this.uniform([a,s,i]);return a>=64&&this.pq2Gemm2Ok?this.recordPass(r,"matmul_t_pq2_shared2",[h,t,e.buf,g],[Math.ceil(i/128),Math.ceil(a/64),1]):this.recordPass(r,"matmul_t_pq2_shared",[h,t,e.buf,g],[Math.ceil(i/64),Math.ceil(a/32),1]),n.push(h,g),g}let u=s*i,o=u/le.BLOCK_ELEMS[e.kq],c=u/32,{f32:l,codes:f,sc:d}=this.kqScratchFor(u,n),p=this.uniform([o]);this.recordPass(r,le.DEQUANT_SHADER[e.kq],[p,e.buf,l],this.grid1D(o)),r.clearBuffer(d,0,Math.ceil(c/2)*4);let m=this.uniform([c]);return this.recordPass(r,"quantize_q8",[m,l,f,d],this.grid1D(c)),n.push(p,m),this.recMatmulQ8(r,n,t,{codes:f,sc:d},a,s,i)}function Ru(r,n){if(this.kqScratch&&this.kqScratch.cap>=r)return this.kqScratch;this.kqScratch&&n.push(this.kqScratch.f32,this.kqScratch.codes,this.kqScratch.sc);let t=e=>this.device.createBuffer({size:e,usage:le.STORAGE_USAGE});return this.kqScratch={f32:t(r*4),codes:t(r),sc:t(Math.ceil(r/64)*4),cap:r},this.kqScratch}function Eu(r){return this.gemvGrid(Math.ceil(r/4))}function Lu(r){return r<=32768?{grid:[r,1,1],stride:32768}:{grid:[32768,Math.ceil(r/32768),1],stride:32768}}function Du(r,n,t,e,a,s,i){let u=this.uniform([a,s,i]),o=this.storage(a*i*4);return this.recordPass(r,"matmul_t_q3",[u,t,e.lo,e.hi,e.sc,e.mn,o],[Math.ceil(a/8),Math.ceil(i/8),1]),n.push(u,o),o}function Ku(r,n,t,e,a,s,i,u){return e&&e.kq?this.recMatmulKq(r,n,t,e,a,s,i):e&&e.q3?this.recMatmulQ3(r,n,t,e,a,s,i):e&&e.nib?this.recMatmulQ4(r,n,t,e,a,s,i):e&&e.codes?this.recMatmulQ8(r,n,t,e,a,s,i):this.recMatmulT(r,n,t,e,a,s,i,u)}function ju(r,n,t,e,a,s,i,u=!1){let o=this.uniform([a,s,0,u?1:0],{offset:8,value:i}),c=this.storage(a*s*4);if(this.rmsVecOk&&a<=65535){let l=this.hasSubgroups&&this.subgroupsOk?"rmsnorm_vec_subgroup":"rmsnorm_vec";this.recordPass(r,l,[o,t,e,c],[a,1,1])}else this.recordPass(r,"rmsnorm",[o,t,e,c],[Math.ceil(a/64),1,1]);return n.push(o,c),c}function Wu(r,n,t,e,a,s,i,u,o=!1){let c=this.uniform([e,a,s,i],{offset:16,value:u});this.device.queue.writeBuffer(c,20,new Uint32Array([o?1:0]));let l=this.storage(e*a*4);return this.recordPass(r,"rope",[c,t,l],[Math.ceil(e/64),1,1]),n.push(c,l),l}function Hu(r,n,t,e,a,s,i,u,o){let c=o[0],l=o[0]+o[1],f=this.uniform([a,s,i,c,l],{offset:20,value:u}),d=this.storage(a*s*4);return this.recordPass(r,"rope_mrope",[f,t,e,d],[Math.ceil(a/64),1,1]),n.push(f,d),d}function Nu(r,n){if(r.positions&&r.mropeSections){let t=this.storage(r.positions.byteLength);this.device.queue.writeBuffer(t,0,r.positions),n.push(t),r._posGpu=t}if(r.ropeFactors){let t=this.storage(r.ropeFactors.byteLength);this.device.queue.writeBuffer(t,0,r.ropeFactors),n.push(t),r._ffGpu=t}}function $u(r,n,t,e,a,s,i,u){let o=this.uniform([a,s,i,0],{offset:16,value:u}),c=this.storage(a*s*4);return this.recordPass(r,"rope_2d",[o,t,e,c],[Math.ceil(a/64),1,1]),n.push(o,c),c}function zu(r,n,t,e,a,s,i,u,o,c=!1){let l=this.uniform([a,s,i,u],{offset:16,value:o});this.device.queue.writeBuffer(l,20,new Uint32Array([c?1:0]));let f=this.storage(a*s*4);return this.recordPass(r,"rope_factors",[l,t,e,f],[Math.ceil(a/64),1,1]),n.push(l,f),f}function Qu(r,n,t,e,a=0){if(!this.attnSplitOk||r*n>=256||t>512)return null;let s=a>0?Math.min(e,a):e,i=Math.max(1,Math.min(256,Math.floor(4096/(r*n)))),u=64*Math.ceil(s/(64*i)),o=Math.ceil(s/u);return o>=2?{chunk:u,nSplits:o}:null}function Iu(r,n,t,e,a,s,i,u,o,c){this.device.queue.writeBuffer(e,36,new Uint32Array([c.chunk,c.nSplits]));let l=this.storage(i*u*c.nSplits*(o+2)*4);this.recordPass(r,t,[e,...a,l],[i*u,c.nSplits,1]);let f=this.uniform([u,o,c.nSplits,i]);this.recordPass(r,"attention_split_combine",[f,l,s],[i*u,1,1]),n.push(l,f)}function Vu(r,n,t,e,a,s,i,u,o,c,l,f,d=0,p=0){let m=this.attnUniform(s,i,u,o,c,l,f??1/Math.sqrt(o),d,p),g=this.storage(s*i*o*4),h=this.attnSplitPlan(s,i,o,c,p);return h&&(o<=128||o%4===0)?(this.recAttnSplit(r,n,o<=128?"attention_decode_split":"attention_wide_split",m,[t,e,a],g,s,i,o,h),n.push(m,g),g):(this.attnDecodeOk&&s*i<256&&o<=128?this.recordPass(r,"attention_decode",[m,t,e,a,g],[s*i,1,1]):this.attnPrefillOk&&o<=128?this.recordPass(r,"attention_prefill",[m,t,e,a,g],[Math.ceil(s/4)*i,1,1]):this.attnWideOk&&o>128&&o<=512&&o%4===0&&s*i<=le.MAX_WG_DIM?this.recordPass(r,"attention_wide",[m,t,e,a,g],[s*i,1,1]):this.recordPass(r,"attention",[m,t,e,a,g],[Math.ceil(s*i/64),1,1]),n.push(m,g),g)}function Yu(r,n,t,e,a,s,i,u,o){let c=this.uniform([s,i,u,o]);this.recordPass(r,"quantize_kv",[c,t,e,a],this.grid1D(s*i)),n.push(c)}function Xu(r,n,t,e,a,s,i,u,o,c,l,f,d,p,m=0,g=0){let h=this.attnUniform(u,o,c,l,f,d,p??1/Math.sqrt(l),m,g),b=this.storage(u*o*l*4),v=l<=128?this.attnSplitPlan(u,o,l,f,g):null;return v?this.recAttnSplit(r,n,"attention_decode_q8kv_split",h,[t,e,a,s,i],b,u,o,l,v):this.attnDecodeOk&&u*o<256&&l<=128?this.recordPass(r,"attention_decode_q8kv",[h,t,e,a,s,i,b],[u*o,1,1]):this.attnPrefillOk&&l<=128?this.recordPass(r,"attention_prefill_q8kv",[h,t,e,a,s,i,b],[Math.ceil(u/4)*o,1,1]):this.recordPass(r,"attention_q8kv",[h,t,e,a,s,i,b],[Math.ceil(u*o/64),1,1]),n.push(h,b),b}function Ju(r,n,t,e,a,s){let i=this.uniform([a,s]),u=this.storage(a*s*4);return this.recordPass(r,"addbias",[i,t,e,u],this.grid1D(a*s)),n.push(i,u),u}function Zu(r,n,t,e,a,s){let i=this.storage(s*4);return this.recordPass(r,t,[e,a,i],this.grid1D(s)),n.push(i),i}function ec(r){return r||(this.dummySnap||(this.dummySnap=this.device.createBuffer({size:16,usage:le.STORAGE_USAGE})),this.dummySnap)}function tc(r,n,t,e,a,s,i,u,o=4294967295){let c=this.uniform([s,i,u?o:4294967295]),l=this.storage(s*i*4);return this.recordPass(r,"qwen35_conv_batch",[c,t,e,a,l,this.snapOrDummy(u)],this.grid1D(i)),n.push(c,l),l}function rc(r,n,t,e,a,s,i,u,o,c,l,f,d,p,m,g,h,b=4294967295){let v=this.uniformOf(48);this.device.queue.writeBuffer(v,0,new Uint32Array([o,c,l,f,d,p,m])),this.device.queue.writeBuffer(v,28,new Float32Array([g])),this.device.queue.writeBuffer(v,32,new Uint32Array([h?b:4294967295]));let w=this.storage(o*c*f*4);return this.recordPass(r,"qwen35_gdn_batch",[v,t,e,a,s,i,u,w,this.snapOrDummy(h)],[c,1,1]),n.push(v,w),w}function nc(r,n,t,e,a,s,i){if(a%1024!==0)throw new Error(`Hadamard : largeur ${a} non multiple de 1 024`);let u=this.uniform([e,a,i?.hd??1,i?.nk??1,i?.rep??1]),o=this.storage(e*a*4);return this.fwhtOk?this.recordPass(r,"hadamard_rows",[u,t,s,o],[a/1024,e,1]):this.recordPass(r,"hadamard_rows_naive",[u,t,s,o],this.grid1D(e*a)),n.push(u,o),o}function ac(r,n,t,e,a,s,i,u,o){let c=this.uniform([e,a,s,i],{offset:16,value:u});this.device.queue.writeBuffer(c,20,new Uint32Array([o]));let l=this.storage(e*a*4);return this.recordPass(r,"rope_partial",[c,t,l],[Math.ceil(e/64),1,1]),n.push(c,l),l}function ic(r,n,t,e,a,s,i,u){let o=this.uniform([a,s,i],{offset:12,value:u}),c=this.storage(a*s*4);return this.recordPass(r,"rmsnorm_grouped",[o,t,e,c],[a*i,1,1]),n.push(o,c),c}function sc(r,n,t,e,a,s,i=1){if(s>16)throw new Error(`MoE : K = ${s} > 16 non g\xE9r\xE9 par moe_route`);let u=this.uniform([e,a,s],{offset:12,value:i}),o=this.storage(e*s*4),c=this.storage(e*s*4);return this.recordPass(r,"moe_route",[u,t,o,c],[Math.ceil(e/64),1,1]),n.push(u,o,c),{ids:o,w:c}}function oc(r,n,t,e,a,s,i,u,o){let c=this.gemvGrid(o),l=this.storage(s*o*4),f=this.uniform([i,u,o,c.stride]);return this.recordPass(r,e.kq==="Q4_K"?"moe_q4k_vec":"moe_q6k_vec",[f,t,e.buf,l,a],[c.grid[0],c.grid[1],s]),n.push(f,l),l}function uc(r,n,t,e,a){if(a>512)throw new Error(`MoE : E = ${a} > 512 non g\xE9r\xE9 par moe_group`);let s=this.uniform([e,a]),i=this.storage(e*4),u=this.storage((a+1)*4);return this.recordPass(r,"moe_group",[s,t,i,u],[1,1,1]),n.push(s,i,u),{perm:i,off:u}}function cc(r,n,t,e,a,s,i,u,o,c,l){let f=this.storage(s*l*4),d=this.uniform([s,c,l,o]);return this.recordPass(r,e.kq==="Q4_K"?"moe_q4k_grouped":"moe_q6k_grouped",[d,t,e.buf,f,a.perm,a.off],[Math.ceil(l/64),Math.ceil(u/32),i]),n.push(d,f),f}function lc(r,n,t,e,a,s,i){let u=this.uniform([a,s,i]),o=this.storage(a*i*4);return this.recordPass(r,"moe_sum",[u,t,e,o],this.grid1D(a*i)),n.push(u,o),o}function fc(r,n,t,e,a,s,i,u){if(u>=i-1&&this.lfm2BatchOk)return this.recLfm2ShortConvBatch(r,n,t,e,a,s,i,u);if(u===1)return this.recLfm2ShortConv(r,n,t,e,a,s,i);let o=this.storage(u*s*4);n.push(o);for(let c=0;c<u;c++){let l=this.storage(3*s*4);n.push(l),r.copyBufferToBuffer(t,c*3*s*4,l,0,3*s*4);let f=this.recLfm2ShortConv(r,n,l,e,a,s,i);r.copyBufferToBuffer(f,0,o,c*s*4,s*4)}return o}function dc(r,n,t,e,a,s){let i=this.uniform([a,s]),u=this.storage(a*4);return this.recordPass(r,"head_gate",[i,t,e,u],this.grid1D(a)),n.push(i,u),u}function pc(r,n,t,e,a){let s=this.uniform([a],{offset:4,value:e}),i=this.storage(a*4);return this.recordPass(r,"scale",[s,t,i],this.grid1D(a)),n.push(s,i),i}function mc(r,n,t,e,a,s,i){let u=this.uniform([s,i]),o=this.storage(s*4);return this.recordPass(r,"lfm2_shortconv",[u,t,a,e,o],this.grid1D(s)),n.push(u,o),o}function gc(r,n,t,e,a,s,i,u,o){let c=this.uniform([o,u,e,0]),l=this.storage(o*4);return this.recordPass(r,"dspark_markov",[c,t,a,s,i,l],this.grid1D(o)),n.push(c,l),l}var qi=V(()=>{"use strict";bt();Xt();Ie()});var Jr={};Ze(Jr,{argmaxProjection:()=>Sc,clearKvCache:()=>wc,decodeLogitsQ8:()=>xc,decodeTopKBatch:()=>Bc,decodeTopKQ8:()=>_c,dropKvContexts:()=>Gc,ensureKv:()=>yc,ensureKvIn:()=>Uc,kvMapFor:()=>Pc,projectLogits:()=>Fc,recordLayerBatch:()=>qc,recordLayerKV:()=>hc,resetKvGpu:()=>vc,runDecodeGpu:()=>kc,setKvQuant:()=>bc,useKvContext:()=>Ac});function hc(r,n,t,e,a,s,i){let u=i.k,o=i.v,{seq:c,d:l,nHeads:f,nKvHeads:d,headDim:p,ffn:m,ropeTheta:g,eps:h}=e,b=d*p,v=s+c,w=a.matF16===!0,y=f*p,_=e.rmsGainOnePlus===!0,G=e.attnLogitSoftcap??0,x=e.act==="gelu"?"geglu":"swiglu",k=this.recRmsnorm(r,n,t,a.attnNorm,c,l,h,_),A=this.recMM(r,n,k,a.wq,c,l,y,w),U=this.recMM(r,n,k,a.wk,c,l,b,w),P=this.recMM(r,n,k,a.wv,c,l,b,w);a.bq&&(A=this.recAddBias(r,n,A,a.bq,c,y)),a.bk&&(U=this.recAddBias(r,n,U,a.bk,c,b)),a.bv&&(P=this.recAddBias(r,n,P,a.bv,c,b)),a.qNorm&&(A=this.recRmsnorm(r,n,A,a.qNorm,c*f,p,h,_)),a.kNorm&&(U=this.recRmsnorm(r,n,U,a.kNorm,c*d,p,h,_));let S=e._posGpu,F=e._ffGpu,q=e.ropeInterleaved===!0,B=(ue,j,Q)=>e.skipRope?ue:S?this.recRopeMrope(r,n,ue,S,j,p,Q,g,e.mropeSections):F?this.recRopeFactors(r,n,ue,F,j,p,Q,s,g,q):this.recRope(r,n,ue,j,p,Q,s,g,q),M=B(A,c*f,f),O=B(U,c*d,d),T;if(i.kScale)this.recQuantizeKv(r,n,O,u,i.kScale,c,d,p,s),this.recQuantizeKv(r,n,P,o,i.vScale,c,d,p,s),T=this.recAttentionQ8(r,n,M,u,i.kScale,o,i.vScale,c,f,d,p,v,s,e.attnScale,G,e.window??0);else{let ue=b*4;r.copyBufferToBuffer(O,0,u,s*ue,c*ue),r.copyBufferToBuffer(P,0,o,s*ue,c*ue),T=this.recAttention(r,n,M,u,o,c,f,d,p,v,s,e.attnScale,G,e.window??0)}let D=this.recMM(r,n,T,a.wo,c,y,l,w);a.postAttnNorm&&(D=this.recRmsnorm(r,n,D,a.postAttnNorm,c,l,h,_));let C=this.recBinary(r,n,"add",t,D,c*l),H=this.recRmsnorm(r,n,C,a.ffnNorm,c,l,h,_),$=this.recMM(r,n,H,a.wgate,c,l,m,w),ne=this.recMM(r,n,H,a.wup,c,l,m,w),ae=this.recBinary(r,n,x,$,ne,c*m),ie=this.recMM(r,n,ae,a.wdown,c,m,l,w);return a.postFfnNorm&&(ie=this.recRmsnorm(r,n,ie,a.postFfnNorm,c,l,h,_)),this.recBinary(r,n,"add",C,ie,c*l)}function bc(r){this.kvQuant!==r&&(this.kvQuant=r,this.resetKvGpu())}function vc(){for(let r of this.kvGpu.values())r.k.destroy?.(),r.v.destroy?.(),r.kScale?.destroy?.(),r.vScale?.destroy?.();this.kvGpu.clear(),this.kvSession="";for(let r of this.bufferPool.values())for(let n of r)n.destroy?.();this.bufferPool.clear()}function wc(){this.resetKvGpu()}function yc(r,n,t,e){let a=this.kvGpu.get(r);if(a&&a.cap>=n)return a;let s=Math.max(n,(a?.cap??0)+1024,1024),i=this.kvQuant,u=this.storage(s*t*(i?1:4)),o=this.storage(s*t*(i?1:4)),c=i?this.storage(s*e*4):void 0,l=i?this.storage(s*e*4):void 0;if(a){let d=this.device.createCommandEncoder();d.copyBufferToBuffer(a.k,0,u,0,a.cap*t*(i?1:4)),d.copyBufferToBuffer(a.v,0,o,0,a.cap*t*(i?1:4)),i&&a.kScale&&(d.copyBufferToBuffer(a.kScale,0,c,0,a.cap*e*4),d.copyBufferToBuffer(a.vScale,0,l,0,a.cap*e*4)),this.device.queue.submit([d.finish()]),a.k.destroy?.(),a.v.destroy?.(),a.kScale?.destroy?.(),a.vScale?.destroy?.()}let f={k:u,v:o,cap:s,kScale:c,vScale:l};return this.kvGpu.set(r,f),f}async function kc(r,n,t,e,a,s){let{seq:i,d:u,nKvHeads:o,headDim:c,eps:l}=n,f=o*c,d=e+i;(s!==this.kvSession||e===0)&&(e>0&&console.error(`[kv] session "${s}" inconnue avec pastLen=${e} : cache perdu, sortie invalide. Le caller doit repartir de pastLen 0.`),this.resetKvGpu(),this.kvSession=s);for(let w=0;w<t.length;w++)this.ensureKv(w,d,f,o);let p=[];this.preparePositions(n,p);let m=this.device.createCommandEncoder(),g=this.storage(r.byteLength);this.device.queue.writeBuffer(g,0,r),p.push(g);for(let w=0;w<t.length;w++){let y=this.kvGpu.get(w);g=this.recordLayerKV(m,p,g,sr(n,i,w,this.swaOk),t[w],e,y)}let h=this.recRmsnorm(m,p,g,a,i,u,l,n.rmsGainOnePlus===!0),b=this.storage(u*4);m.copyBufferToBuffer(h,(i-1)*u*4,b,0,u*4),this.device.queue.submit([m.finish()]);let v=await this.readBack(b,u*4);return p.push(b),this.release(p),v}async function xc(r,n,t,e,a,s,i,u){let o=globalThis,{seq:c,d:l,nKvHeads:f,headDim:d,eps:p}=n,m=f*d,g=e+c;(s!==this.kvSession||e===0)&&(e>0&&console.error(`[kv] session "${s}" inconnue avec pastLen=${e} : cache perdu, sortie invalide. Le caller doit repartir de pastLen 0.`),this.resetKvGpu(),this.kvSession=s);for(let k=0;k<t.length;k++)this.ensureKv(k,g,m,f);let h=[];this.preparePositions(n,h);let b=this.device.createCommandEncoder(),v=this.storage(r.byteLength);this.device.queue.writeBuffer(v,0,r),h.push(v);for(let k=0;k<t.length;k++){let A=this.kvGpu.get(k);v=this.recordLayerKV(b,h,v,sr(n,c,k,this.swaOk),t[k],e,A)}let w=this.recRmsnorm(b,h,v,a,c,l,p,n.rmsGainOnePlus===!0),y=this.storage(l*4);b.copyBufferToBuffer(w,(c-1)*l*4,y,0,l*4),h.push(y);let _=this.storage(u*4);h.push(_);for(let k of i){let A=this.recMM(b,h,y,k.w,1,l,k.rows,!1);b.copyBufferToBuffer(A,0,_,k.r0*4,k.rows*4)}let G=this.device.createBuffer({size:u*4,usage:o.GPUBufferUsage.COPY_DST|o.GPUBufferUsage.MAP_READ});b.copyBufferToBuffer(_,0,G,0,u*4),this.device.queue.submit([b.finish()]),await G.mapAsync(o.GPUMapMode.READ);let x=new Float32Array(G.getMappedRange().slice(0));return G.unmap(),G.destroy(),this.release(h),x}async function _c(r,n,t,e,a,s,i,u,o,c,l,f=64){let d=globalThis,{seq:p,d:m,nKvHeads:g,headDim:h,eps:b}=n,v=g*h,w=e+p;(s!==this.kvSession||e===0)&&(e>0&&console.error(`[kv] session "${s}" inconnue avec pastLen=${e} : cache perdu, sortie invalide. Le caller doit repartir de pastLen 0.`),this.resetKvGpu(),this.kvSession=s);for(let B=0;B<t.length;B++)this.ensureKv(B,w,v,g);let y=le.timingOn?(B,M)=>console.info(`[timing:gpu] ${B} ${(performance.now()-M).toFixed(0)} ms`):null,_=performance.now(),G=[];this.preparePositions(n,G);let x=this.device.createCommandEncoder(),k=this.storage(r.byteLength);this.device.queue.writeBuffer(k,0,r),G.push(k);for(let B=0;B<t.length;B++){let M=this.kvGpu.get(B);k=this.recordLayerKV(x,G,k,sr(n,p,B,this.swaOk),t[B],e,M)}let A=this.recRmsnorm(x,G,k,a,p,m,b,n.rmsGainOnePlus===!0),U=this.storage(m*4);x.copyBufferToBuffer(A,(p-1)*m*4,U,0,m*4),G.push(U);let P=this.storage(u*4);G.push(P);for(let B of i){let M=this.recMM(x,G,U,B.w,1,m,B.rows,!1);x.copyBufferToBuffer(M,0,P,B.r0*4,B.rows*4)}if(l&&l>0){let B=this.uniform([u],{offset:4,value:l});this.recordPass(x,"softcap_logits",[B,P],this.grid1D(u)),G.push(B)}if(c&&c!==1&&o.length){let B=Uint32Array.from(o),M=this.bufU32(B,d.GPUBufferUsage.STORAGE|d.GPUBufferUsage.COPY_DST),O=this.uniform([B.length],{offset:4,value:c});this.recordPass(x,"penalize_logits",[O,M,P],this.grid1D(B.length)),G.push(O,M)}let S=this.storage(f*2*4);G.push(S);{let B=this.uniform([u,f]);this.recordPass(x,this.topKParOk?"top_k_par":"top_k",[B,P,S],[1,1,1]),G.push(B)}let F=this.device.createBuffer({size:f*2*4,usage:d.GPUBufferUsage.COPY_DST|d.GPUBufferUsage.MAP_READ});x.copyBufferToBuffer(S,0,F,0,f*2*4),y?.("enregistrement des passes (compilation des pipelines incluse)",_),_=performance.now(),this.device.queue.submit([x.finish()]),await F.mapAsync(d.GPUMapMode.READ),y?.("execution GPU (submit + readback)",_);let q=new Uint32Array(F.getMappedRange().slice(0));return F.unmap(),F.destroy(),this.release(G),{ids:q.slice(0,f),vals:new Float32Array(q.buffer,f*4,f)}}function Ac(r){r!==this.kvCtxId&&(this.kvStore.set(this.kvCtxId,this.kvGpu),this.kvGpu=this.kvStore.get(r)??new Map,this.kvStore.delete(r),this.kvCtxId=r,this.kvSession=r)}function Gc(){this.useKvContext("");for(let r of this.kvStore.values())for(let n of r.values())n.k.destroy?.(),n.v.destroy?.(),n.kScale?.destroy?.(),n.vScale?.destroy?.();this.kvStore.clear()}function Pc(r){if(r===this.kvCtxId)return this.kvGpu;let n=this.kvStore.get(r);return n||(n=new Map,this.kvStore.set(r,n)),n}function Uc(r,n,t,e){let a=r.get(n);if(a&&a.cap>=t)return a;let s=Math.max(t,(a?.cap??0)+1024,1024),i=this.storage(s*e*4),u=this.storage(s*e*4);if(a){let c=this.device.createCommandEncoder();c.copyBufferToBuffer(a.k,0,i,0,a.cap*e*4),c.copyBufferToBuffer(a.v,0,u,0,a.cap*e*4),this.device.queue.submit([c.finish()]),a.k.destroy?.(),a.v.destroy?.()}let o={k:i,v:u,cap:s};return r.set(n,o),o}function qc(r,n,t,e,a,s,i){let u=i.length,{d:o,nHeads:c,nKvHeads:l,headDim:f,ffn:d,ropeTheta:p,eps:m}=e,g=l*f,h=c*f,b=a.matF16===!0,v=e.rmsGainOnePlus===!0,w=e.attnLogitSoftcap??0,y=e.act==="gelu"?"geglu":"swiglu",_=this.recRmsnorm(r,n,t,a.attnNorm,u,o,m,v),G=this.recMM(r,n,_,a.wq,u,o,h,b),x=this.recMM(r,n,_,a.wk,u,o,g,b),k=this.recMM(r,n,_,a.wv,u,o,g,b);a.bq&&(G=this.recAddBias(r,n,G,a.bq,u,h)),a.bk&&(x=this.recAddBias(r,n,x,a.bk,u,g)),a.bv&&(k=this.recAddBias(r,n,k,a.bv,u,g)),a.qNorm&&(G=this.recRmsnorm(r,n,G,a.qNorm,u*c,f,m,v)),a.kNorm&&(x=this.recRmsnorm(r,n,x,a.kNorm,u*l,f,m,v));let A=e._ffGpu,U=e.ropeInterleaved===!0,P=(T,D,C)=>e.skipRope?T:A?this.recRopeFactors(r,n,T,A,D,f,D,C,p,U):this.recRope(r,n,T,D,f,D,C,p,U),S=this.storage(u*h*4);n.push(S);for(let T=0;T<u;T++){let D=i[T].pastLen,C=this.ensureKvIn(i[T].kv,s,D+1,g),H=this.storage(h*4),$=this.storage(g*4);n.push(H,$),r.copyBufferToBuffer(G,T*h*4,H,0,h*4),r.copyBufferToBuffer(x,T*g*4,$,0,g*4);let ne=P(H,c,D);r.copyBufferToBuffer(P($,l,D),0,C.k,D*g*4,g*4),r.copyBufferToBuffer(k,T*g*4,C.v,D*g*4,g*4);let ae=this.recAttention(r,n,ne,C.k,C.v,1,c,l,f,D+1,D,e.attnScale,w,e.window??0);r.copyBufferToBuffer(ae,0,S,T*h*4,h*4)}let F=this.recMM(r,n,S,a.wo,u,h,o,b);a.postAttnNorm&&(F=this.recRmsnorm(r,n,F,a.postAttnNorm,u,o,m,v));let q=this.recBinary(r,n,"add",t,F,u*o),B=this.recRmsnorm(r,n,q,a.ffnNorm,u,o,m,v),M=this.recBinary(r,n,y,this.recMM(r,n,B,a.wgate,u,o,d,b),this.recMM(r,n,B,a.wup,u,o,d,b),u*d),O=this.recMM(r,n,M,a.wdown,u,d,o,b);return a.postFfnNorm&&(O=this.recRmsnorm(r,n,O,a.postFfnNorm,u,o,m,v)),this.recBinary(r,n,"add",q,O,u*o)}async function Bc(r,n,t,e,a,s,i,u,o,c,l,f=64){let d=globalThis,p=e.length,{d:m,eps:g}=n;if(n.mropeSections)throw new Error("decodeTopKBatch : M-RoPE non g\xE9r\xE9 (vision)");let h=e.map((A,U)=>({kv:this.kvMapFor(A),pastLen:a[U]})),b=[];this.preparePositions(n,b);let v=this.device.createCommandEncoder(),w=this.storage(r.byteLength);b.push(w),this.device.queue.writeBuffer(w,0,r);for(let A=0;A<t.length;A++)w=this.recordLayerBatch(v,b,w,sr(n,p,A,this.swaOk),t[A],A,h);let y=this.recRmsnorm(v,b,w,s,p,m,g,n.rmsGainOnePlus===!0),_=this.storage(p*u*4);b.push(_);for(let A of i){let U=this.recMM(v,b,y,A.w,p,m,A.rows,!1);for(let P=0;P<p;P++)v.copyBufferToBuffer(U,P*A.rows*4,_,(P*u+A.r0)*4,A.rows*4)}let G=[];for(let A=0;A<p;A++){let U=this.storage(u*4);if(b.push(U),v.copyBufferToBuffer(_,A*u*4,U,0,u*4),l&&l>0){let F=this.uniform([u],{offset:4,value:l});this.recordPass(v,"softcap_logits",[F,U],this.grid1D(u)),b.push(F)}if(c&&c!==1&&o[A]?.length){let F=Uint32Array.from(o[A]),q=this.bufU32(F,d.GPUBufferUsage.STORAGE|d.GPUBufferUsage.COPY_DST),B=this.uniform([F.length],{offset:4,value:c});this.recordPass(v,"penalize_logits",[B,q,U],this.grid1D(F.length)),b.push(B,q)}let P=this.storage(f*8);b.push(P);let S=this.uniform([u,f]);b.push(S),this.recordPass(v,this.topKParOk?"top_k_par":"top_k",[S,U,P],[1,1,1]),G.push(P)}let x=this.device.createBuffer({size:p*f*8,usage:d.GPUBufferUsage.COPY_DST|d.GPUBufferUsage.MAP_READ});G.forEach((A,U)=>v.copyBufferToBuffer(A,0,x,U*f*8,f*8)),this.device.queue.submit([v.finish()]),await x.mapAsync(d.GPUMapMode.READ);let k=new Uint32Array(x.getMappedRange().slice(0));return x.unmap(),x.destroy(),this.release(b),G.map((A,U)=>({ids:k.slice(U*2*f,U*2*f+f),vals:new Float32Array(k.buffer,(U*2*f+f)*4,f)}))}async function Sc(r,n,t,e,a=!1){let s=globalThis,i=[],u=this.device.createCommandEncoder(),o=this.storage(r.byteLength);this.device.queue.writeBuffer(o,0,r),i.push(o);let c=this.storage(e*4);i.push(c);for(let m of n){let g=this.recMatmulT(u,i,o,m.buf,1,t,m.rows,a);u.copyBufferToBuffer(g,0,c,m.r0*4,m.rows*4)}let l=this.storage(4),f=this.uniform([e]);i.push(l,f),this.recordPass(u,"argmax",[f,c,l],[1,1,1]);let d=this.device.createBuffer({size:4,usage:s.GPUBufferUsage.COPY_DST|s.GPUBufferUsage.MAP_READ});u.copyBufferToBuffer(l,0,d,0,4),this.device.queue.submit([u.finish()]),await d.mapAsync(s.GPUMapMode.READ);let p=new Uint32Array(d.getMappedRange().slice(0))[0];return d.unmap(),d.destroy(),this.release(i),p}async function Fc(r,n,t,e,a=!1){let s=globalThis,i=[],u=this.device.createCommandEncoder(),o=this.storage(r.byteLength);this.device.queue.writeBuffer(o,0,r),i.push(o);let c=this.storage(e*4);i.push(c);for(let d of n){let p=this.recMatmulT(u,i,o,d.buf,1,t,d.rows,a);u.copyBufferToBuffer(p,0,c,d.r0*4,d.rows*4)}let l=this.device.createBuffer({size:e*4,usage:s.GPUBufferUsage.COPY_DST|s.GPUBufferUsage.MAP_READ});u.copyBufferToBuffer(c,0,l,0,e*4),this.device.queue.submit([u.finish()]),await l.mapAsync(s.GPUMapMode.READ);let f=new Float32Array(l.getMappedRange().slice(0));return l.unmap(),l.destroy(),this.release(i),f}function sr(r,n,t,e=!0){let a=e?r.windowPerLayer?.[t]??r.window??0:0,s=r.ropeThetaPerLayer?.[t]??r.ropeTheta,i=r.skipRopePerLayer?.[t]??r.skipRope??!1;return{...r,seq:n,window:a,ropeTheta:s,skipRope:i}}var Bi=V(()=>{"use strict";Ie()});var Zr={};Ze(Zr,{clearLfm2State:()=>Oc,clearRwkvState:()=>Hc,ensureLfm2Conv:()=>Tc,ensureLfm2Kv:()=>Cc,ensureRwkvState:()=>Nc,lfm2LogitsGpu:()=>Kc,lfm2PrefillGpu:()=>Dc,lfm2SessionReset:()=>Lc,lfm2TopKGpu:()=>jc,recLfm2ShortConvBatch:()=>Rc,recRwkvToken:()=>zc,recordLfm2:()=>Ec,recordRwkv:()=>Qc,resetLfm2State:()=>Mc,resetRwkvState:()=>Wc,rwkvLogitsGpu:()=>Vc,rwkvPrefillGpu:()=>Ic,rwkvSessionReset:()=>$c,rwkvTopKGpu:()=>Yc});function Mc(){for(let r of this.lfm2KvGpu.values())r.k.destroy?.(),r.v.destroy?.();for(let r of this.lfm2ConvGpu.values())r.destroy?.();this.lfm2KvGpu.clear(),this.lfm2ConvGpu.clear(),this.lfm2Session="";for(let r of this.bufferPool.values())for(let n of r)n.destroy?.();this.bufferPool.clear()}function Oc(){this.resetLfm2State()}function Cc(r,n,t){let e=this.lfm2KvGpu.get(r);if(e&&e.cap>=n)return e;let a=Math.max(n,(e?.cap??0)+1024,1024),s=this.storage(a*t*4),i=this.storage(a*t*4);if(e){let o=this.device.createCommandEncoder();o.copyBufferToBuffer(e.k,0,s,0,e.cap*t*4),o.copyBufferToBuffer(e.v,0,i,0,e.cap*t*4),this.device.queue.submit([o.finish()]),e.k.destroy?.(),e.v.destroy?.()}let u={k:s,v:i,cap:a};return this.lfm2KvGpu.set(r,u),u}function Tc(r,n){let t=this.lfm2ConvGpu.get(r);return t||(t=this.storage(n*4),this.device.queue.writeBuffer(t,0,new Float32Array(n)),this.lfm2ConvGpu.set(r,t)),t}function Rc(r,n,t,e,a,s,i,u){let o=this.uniform([s,i,u]),c=this.storage(u*s*4);this.recordPass(r,"lfm2_shortconv_batch",[o,t,a,e,c],this.grid1D(u*s));let l=this.uniform([s,i,u]);return this.recordPass(r,"lfm2_shortconv_state",[l,t,e],this.grid1D((i-1)*s)),n.push(o,l,c),c}function Ec(r,n,t,e,a,s,i,u){let{D:o,nHeads:c,nKvHeads:l,headDim:f,ffn:d,eps:p,theta:m,lc:g}=a,h=l*f,b=c*f,v=h*4;for(let y=0;y<s.length;y++)s[y].conv?this.ensureLfm2Conv(y,(g-1)*o):this.ensureLfm2Kv(y,u+e,h);if(e>=g-1&&this.lfm2BatchOk){let y=this.storage(e*o*4);this.device.queue.writeBuffer(y,0,t),n.push(y);for(let G=0;G<s.length;G++){let x=s[G],k=this.recRmsnorm(r,n,y,x.attnNorm,e,o,p),A;if(x.conv){let B=this.recMM(r,n,k,x.inProj,e,o,3*o,!1),M=this.recLfm2ShortConvBatch(r,n,B,this.lfm2ConvGpu.get(G),x.convW,o,g,e);A=this.recMM(r,n,M,x.outProj,e,o,o,!1)}else{let B=this.recMM(r,n,k,x.wq,e,o,b,!1),M=this.recMM(r,n,k,x.wk,e,o,h,!1),O=this.recMM(r,n,k,x.wv,e,o,h,!1);B=this.recRmsnorm(r,n,B,x.qNorm,e*c,f,p),M=this.recRmsnorm(r,n,M,x.kNorm,e*l,f,p),B=this.recRope(r,n,B,e*c,f,c,u,m),M=this.recRope(r,n,M,e*l,f,l,u,m);let T=this.lfm2KvGpu.get(G);r.copyBufferToBuffer(M,0,T.k,u*v,e*v),r.copyBufferToBuffer(O,0,T.v,u*v,e*v);let D=this.recAttention(r,n,B,T.k,T.v,e,c,l,f,u+e,u);A=this.recMM(r,n,D,x.wo,e,b,o,!1)}y=this.recBinary(r,n,"add",y,A,e*o);let U=this.recRmsnorm(r,n,y,x.ffnNorm,e,o,p),P=this.recMM(r,n,U,x.wgate,e,o,d,!1),S=this.recMM(r,n,U,x.wup,e,o,d,!1),F=this.recBinary(r,n,"swiglu",P,S,e*d),q=this.recMM(r,n,F,x.wdown,e,d,o,!1);y=this.recBinary(r,n,"add",y,q,e*o)}let _=this.storage(o*4);return n.push(_),r.copyBufferToBuffer(y,(e-1)*o*4,_,0,o*4),this.recRmsnorm(r,n,_,i,1,o,p)}let w=null;for(let y=0;y<e;y++){let _=u+y,G=this.storage(o*4);this.device.queue.writeBuffer(G,0,t.subarray(y*o,(y+1)*o)),n.push(G);for(let x=0;x<s.length;x++){let k=s[x],A=this.recRmsnorm(r,n,G,k.attnNorm,1,o,p),U;if(k.conv){let M=this.recMM(r,n,A,k.inProj,1,o,3*o,!1),O=this.recLfm2ShortConv(r,n,M,this.lfm2ConvGpu.get(x),k.convW,o,g);U=this.recMM(r,n,O,k.outProj,1,o,o,!1)}else{let M=this.recMM(r,n,A,k.wq,1,o,b,!1),O=this.recMM(r,n,A,k.wk,1,o,h,!1),T=this.recMM(r,n,A,k.wv,1,o,h,!1);M=this.recRmsnorm(r,n,M,k.qNorm,c,f,p),O=this.recRmsnorm(r,n,O,k.kNorm,l,f,p),M=this.recRope(r,n,M,c,f,c,_,m),O=this.recRope(r,n,O,l,f,l,_,m);let D=this.lfm2KvGpu.get(x);r.copyBufferToBuffer(O,0,D.k,_*v,v),r.copyBufferToBuffer(T,0,D.v,_*v,v);let C=this.recAttention(r,n,M,D.k,D.v,1,c,l,f,_+1,_);U=this.recMM(r,n,C,k.wo,1,b,o,!1)}G=this.recBinary(r,n,"add",G,U,o);let P=this.recRmsnorm(r,n,G,k.ffnNorm,1,o,p),S=this.recMM(r,n,P,k.wgate,1,o,d,!1),F=this.recMM(r,n,P,k.wup,1,o,d,!1),q=this.recBinary(r,n,"swiglu",S,F,d),B=this.recMM(r,n,q,k.wdown,1,d,o,!1);G=this.recBinary(r,n,"add",G,B,o)}y===e-1&&(w=this.recRmsnorm(r,n,G,i,1,o,p))}return w}function Lc(r,n){(r!==this.lfm2Session||n===0)&&(n>0&&console.error(`[lfm2] session "${r}" inconnue avec pastLen=${n} : \xE9tat perdu, sortie invalide. Repartir de pastLen 0.`),this.resetLfm2State(),this.lfm2Session=r)}async function Dc(r,n,t,e,a,s,i){this.lfm2SessionReset(i,s);let u=[],o=this.device.createCommandEncoder();this.recordLfm2(o,u,r,n,t,e,a,s),this.device.queue.submit([o.finish()]),await this.device.queue.onSubmittedWorkDone(),this.release(u)}async function Kc(r,n,t,e,a,s,i,u){let o=globalThis;this.lfm2SessionReset(u,i);let c=[],l=this.device.createCommandEncoder(),f=this.recordLfm2(l,c,r,n,t,e,s,i),d=this.recMM(l,c,f,a,1,t.D,t.vocab,!1),p=this.device.createBuffer({size:t.vocab*4,usage:o.GPUBufferUsage.COPY_DST|o.GPUBufferUsage.MAP_READ});l.copyBufferToBuffer(d,0,p,0,t.vocab*4),this.device.queue.submit([l.finish()]),await p.mapAsync(o.GPUMapMode.READ);let m=new Float32Array(p.getMappedRange().slice(0));return p.unmap(),p.destroy(),this.release(c),m}async function jc(r,n,t,e,a,s,i,u,o,c,l=64){let f=globalThis;this.lfm2SessionReset(u,i);let d=[],p=this.device.createCommandEncoder(),m=this.recordLfm2(p,d,r,n,t,e,s,i),g=this.recMM(p,d,m,a,1,t.D,t.vocab,!1);if(c&&c!==1&&o.length){let w=Uint32Array.from(o),y=this.bufU32(w,f.GPUBufferUsage.STORAGE|f.GPUBufferUsage.COPY_DST),_=this.uniform([w.length],{offset:4,value:c});this.recordPass(p,"penalize_logits",[_,y,g],this.grid1D(w.length)),d.push(_,y)}let h=this.storage(l*2*4);d.push(h);{let w=this.uniform([t.vocab,l]);this.recordPass(p,this.topKParOk?"top_k_par":"top_k",[w,g,h],[1,1,1]),d.push(w)}let b=this.device.createBuffer({size:l*2*4,usage:f.GPUBufferUsage.COPY_DST|f.GPUBufferUsage.MAP_READ});p.copyBufferToBuffer(h,0,b,0,l*2*4),this.device.queue.submit([p.finish()]),await b.mapAsync(f.GPUMapMode.READ);let v=new Uint32Array(b.getMappedRange().slice(0));return b.unmap(),b.destroy(),this.release(d),{ids:v.slice(0,l),vals:new Float32Array(v.buffer,l*4,l)}}function Wc(){for(let r of this.rwkvStateGpu.values())r.S.destroy?.(),r.tm.destroy?.(),r.cm.destroy?.();this.rwkvStateGpu.clear(),this.rwkvVFirst?.destroy?.(),this.rwkvVFirst=null,this.rwkvSession="";for(let r of this.bufferPool.values())for(let n of r)n.destroy?.();this.bufferPool.clear()}function Hc(){this.resetRwkvState()}function Nc(r,n,t,e){let a=this.rwkvStateGpu.get(r);if(!a){let s=this.storage(t*e*e*4),i=this.storage(n*4),u=this.storage(n*4);this.device.queue.writeBuffer(s,0,new Float32Array(t*e*e)),this.device.queue.writeBuffer(i,0,new Float32Array(n)),this.device.queue.writeBuffer(u,0,new Float32Array(n)),a={S:s,tm:i,cm:u},this.rwkvStateGpu.set(r,a)}return a}function $c(r,n){(r!==this.rwkvSession||n===0)&&(n>0&&console.error(`[rwkv] session "${r}" inconnue avec pastLen=${n} : \xE9tat perdu, sortie invalide. Repartir de pastLen 0.`),this.resetRwkvState(),this.rwkvSession=r)}function zc(r,n,t,e,a,s){let{D:i,H:u,NH:o}=e,c=1e-5,l=64e-5;for(let f=0;f<a.length;f++){let d=a[f],p=this.rwkvStateGpu.get(f),m=this.recLayernorm(r,n,t,d.attnNormW,d.attnNormB,1,i,c),g=this.storage(6*i*4);{let Q=this.uniform([i]);this.recordPass(r,"rwkv_token_shift",[Q,m,p.tm,d.lerpFused,g],this.grid1D(6*i)),n.push(Q,g)}r.copyBufferToBuffer(m,0,p.tm,0,i*4);let h=Q=>{let R=this.storage(i*4);return r.copyBufferToBuffer(g,Q*i*4,R,0,i*4),n.push(R),R},b=h(0),v=h(1),w=h(2),y=h(3),_=h(4),G=h(5),x=this.recMM(r,n,b,d.R,1,i,i,!1),k=this.recMM(r,n,w,d.K,1,i,i,!1),A=this.recMM(r,n,y,d.V,1,i,i,!1),U=this.recUnary(r,n,"tanh_act",this.recMM(r,n,v,d.w1,1,i,d.rw,!1),d.rw),P=this.recMM(r,n,U,d.w2,1,d.rw,i,!1),S=this.storage(i*4);this.recordPass(r,"rwkv_decay",[d.w0,P,S],this.grid1D(i)),n.push(S);let F=this.recMM(r,n,this.recMM(r,n,_,d.a1,1,i,d.ra,!1),d.a2,1,d.ra,i,!1),q=this.storage(i*4);this.recordPass(r,"rwkv_bias_sigmoid",[d.a0,F,q],this.grid1D(i)),n.push(q);let B=this.recUnary(r,n,"sigmoid",this.recMM(r,n,G,d.g1,1,i,d.rg,!1),d.rg),M=this.recMM(r,n,B,d.g2,1,d.rg,i,!1);if(f===0)r.copyBufferToBuffer(A,0,s,0,i*4);else{let Q=this.recMM(r,n,this.recMM(r,n,y,d.v1,1,i,d.rv,!1),d.v2,1,d.rv,i,!1);this.recordPass(r,"rwkv_vresid",[A,s,d.v0,Q],this.grid1D(i))}let O=this.storage(i*4),T=this.storage(i*4),D=this.storage(i*4);{let Q=this.uniform([o,u]);this.recordPass(r,"rwkv_kprep",[Q,k,q,d.kk,d.ka,O,T,D],this.grid1D(o)),n.push(Q,O,T,D)}let C=this.storage(i*4);{let Q=this.uniform([o,u]);this.recordPass(r,"rwkv_wkv7",[Q,x,S,O,A,T,D,p.S,C],this.grid1D(o*u)),n.push(Q,C)}let H=this.storage(i*4);{let Q=this.uniform([o,u],{offset:8,value:l});this.recordPass(r,"rwkv_out_gn",[Q,C,x,O,d.rk,A,d.lnWB,H],this.grid1D(o)),n.push(Q,H)}let $=this.recBinary(r,n,"mul",H,M,i),ne=this.recMM(r,n,$,d.O,1,i,i,!1);t=this.recBinary(r,n,"add",t,ne,i);let ae=this.recLayernorm(r,n,t,d.attnNorm2W,d.attnNorm2B,1,i,c),ie=this.storage(i*4);this.recordPass(r,"rwkv_lerp",[ae,p.cm,d.lerpK,ie],this.grid1D(i)),n.push(ie),r.copyBufferToBuffer(ae,0,p.cm,0,i*4);let ue=this.recUnary(r,n,"sqrelu",this.recMM(r,n,ie,d.cmK,1,i,d.ffn,!1),d.ffn),j=this.recMM(r,n,ue,d.cmV,1,d.ffn,i,!1);t=this.recBinary(r,n,"add",t,j,i)}return t}function Qc(r,n,t,e,a,s,i){let{D:u,H:o,NH:c}=a;for(let f=0;f<s.length;f++)this.ensureRwkvState(f,u,c,o);this.rwkvVFirst||(this.rwkvVFirst=this.storage(u*4));let l=null;for(let f=0;f<e;f++){let d=this.storage(u*4);this.device.queue.writeBuffer(d,0,t.subarray(f*u,(f+1)*u)),n.push(d);let p=this.recLayernorm(r,n,d,i.tokW,i.tokB,1,u,1e-5),m=this.recRwkvToken(r,n,p,a,s,this.rwkvVFirst);f===e-1&&(l=this.recLayernorm(r,n,m,i.outW,i.outB,1,u,1e-5))}return l}async function Ic(r,n,t,e,a,s,i){this.rwkvSessionReset(i,s);let u=[],o=this.device.createCommandEncoder();this.recordRwkv(o,u,r,n,t,e,a),this.device.queue.submit([o.finish()]),await this.device.queue.onSubmittedWorkDone(),this.release(u)}async function Vc(r,n,t,e,a,s,i,u){let o=globalThis;this.rwkvSessionReset(u,i);let c=[],l=this.device.createCommandEncoder(),f=this.recordRwkv(l,c,r,n,t,e,s),d=this.recMM(l,c,f,a,1,t.D,t.vocab,!1),p=this.device.createBuffer({size:t.vocab*4,usage:o.GPUBufferUsage.COPY_DST|o.GPUBufferUsage.MAP_READ});l.copyBufferToBuffer(d,0,p,0,t.vocab*4),this.device.queue.submit([l.finish()]),await p.mapAsync(o.GPUMapMode.READ);let m=new Float32Array(p.getMappedRange().slice(0));return p.unmap(),p.destroy(),this.release(c),m}async function Yc(r,n,t,e,a,s,i,u,o,c,l=64){let f=globalThis;this.rwkvSessionReset(u,i);let d=[],p=this.device.createCommandEncoder(),m=this.recordRwkv(p,d,r,n,t,e,s),g=this.recMM(p,d,m,a,1,t.D,t.vocab,!1);if(c&&c!==1&&o.length){let w=Uint32Array.from(o),y=this.bufU32(w,f.GPUBufferUsage.STORAGE|f.GPUBufferUsage.COPY_DST),_=this.uniform([w.length],{offset:4,value:c});this.recordPass(p,"penalize_logits",[_,y,g],this.grid1D(w.length)),d.push(_,y)}let h=this.storage(l*2*4);d.push(h);{let w=this.uniform([t.vocab,l]);this.recordPass(p,this.topKParOk?"top_k_par":"top_k",[w,g,h],[1,1,1]),d.push(w)}let b=this.device.createBuffer({size:l*2*4,usage:f.GPUBufferUsage.COPY_DST|f.GPUBufferUsage.MAP_READ});p.copyBufferToBuffer(h,0,b,0,l*2*4),this.device.queue.submit([p.finish()]),await b.mapAsync(f.GPUMapMode.READ);let v=new Uint32Array(b.getMappedRange().slice(0));return b.unmap(),b.destroy(),this.release(d),{ids:v.slice(0,l),vals:new Float32Array(v.buffer,l*4,l)}}var Si=V(()=>{"use strict"});var en={};Ze(en,{conv2d:()=>Zc,conv2dDirect:()=>el,gelu:()=>nl,groupNorm:()=>Jc,layernorm:()=>tl,quickGelu:()=>rl,recAddChannelBias:()=>Fl,recAttentionBias:()=>ml,recAttentionFull:()=>pl,recAttnTemporal:()=>Ll,recConcat:()=>Sl,recConv2dDirect:()=>ol,recConv2dDirectQ4:()=>cl,recConv2dDirectQ8:()=>ul,recConv3dQ8:()=>vl,recConvTranspose2d:()=>Al,recGegluSplit:()=>Ol,recGroupNorm:()=>ll,recLayernorm:()=>dl,recLtxD2s:()=>yl,recLtxGatedAdd:()=>bl,recLtxModulate:()=>hl,recLtxNormAct:()=>wl,recLtxUnpatchify:()=>kl,recPixelShuffle2:()=>Gl,recResizeBilinear:()=>Pl,recRifeAct:()=>xl,recRifeBlend:()=>ql,recRifeResconv:()=>_l,recRopeLtx:()=>gl,recTranspose:()=>Ml,recUnary:()=>fl,recUpsample:()=>Bl,recUpscale2x:()=>Cl,recVideoAddPe:()=>El,recVideoGather:()=>Tl,recVideoScatter:()=>Rl,recWarp:()=>Ul,recordingSession:()=>Dl,relu:()=>al,silu:()=>Xc,upsampleNearest:()=>il,upscale2x:()=>sl});async function Xc(r){let n=globalThis,t=n.GPUBufferUsage.STORAGE|n.GPUBufferUsage.COPY_DST,e=this.device.createBuffer({size:r.byteLength,usage:t|n.GPUBufferUsage.COPY_SRC});return this.run("silu",[this.buf(r,t),e],this.grid1D(r.length),e,r.byteLength)}async function Jc(r,n,t,e,a,s,i=1e-5,u="group_norm"){let o=globalThis,c=o.GPUBufferUsage.STORAGE|o.GPUBufferUsage.COPY_DST,l=this.device.createBuffer({size:16,usage:o.GPUBufferUsage.UNIFORM|o.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(l,0,new Uint32Array([e,a,s])),this.device.queue.writeBuffer(l,12,new Float32Array([i]));let f=this.device.createBuffer({size:r.byteLength,usage:c|o.GPUBufferUsage.COPY_SRC});return this.run(u,[l,this.buf(r,c),this.buf(n,c),this.buf(t,c),f],[s,1,1],f,r.byteLength)}async function Zc(r,n,t,e,a,s,i,u,o,c=1,l=0){let f=globalThis,d=f.GPUBufferUsage.STORAGE|f.GPUBufferUsage.COPY_DST,p=Math.floor((a+2*l-u)/c)+1,m=Math.floor((s+2*l-o)/c)+1,g=e*u*o,h=p*m;if(g*h*4>this.maxStorageBufferBindingSize*.9)return this.conv2dDirect(r,n,t,e,a,s,i,u,o,c,l);let b=this.device.createBuffer({size:48,usage:f.GPUBufferUsage.UNIFORM|f.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(b,0,new Uint32Array([e,a,s,u,o,c,l,p,m]));let v=this.device.createBuffer({size:g*h*4,usage:d|f.GPUBufferUsage.COPY_SRC});this.dispatch("im2col",[b,this.buf(r,d),v],this.grid1D(g*h));let w=await this.matmul(n,v,i,g,h);if(v.destroy?.(),b.destroy?.(),t)for(let y=0;y<i;y++){let _=t[y];for(let G=0;G<h;G++)w[y*h+G]+=_}return w}async function el(r,n,t,e,a,s,i,u,o,c=1,l=0){let f=globalThis,d=f.GPUBufferUsage.STORAGE|f.GPUBufferUsage.COPY_DST,p=Math.floor((a+2*l-u)/c)+1,m=Math.floor((s+2*l-o)/c)+1,g=i*p*m,h=this.device.createBuffer({size:48,usage:f.GPUBufferUsage.UNIFORM|f.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(h,0,new Uint32Array([e,a,s,i,u,o,c,l,p,m]));let b=t??new Float32Array(i),v=this.device.createBuffer({size:g*4,usage:d|f.GPUBufferUsage.COPY_SRC});return this.run("conv2d_direct",[h,this.buf(r,d),this.buf(n,d),this.buf(b,d),v],this.grid1D(g),v,g*4)}async function tl(r,n,t,e,a,s=1e-5){let i=globalThis,u=i.GPUBufferUsage.STORAGE|i.GPUBufferUsage.COPY_DST,o=this.device.createBuffer({size:16,usage:i.GPUBufferUsage.UNIFORM|i.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(o,0,new Uint32Array([e,a])),this.device.queue.writeBuffer(o,8,new Float32Array([s]));let c=this.device.createBuffer({size:r.byteLength,usage:u|i.GPUBufferUsage.COPY_SRC});return this.run("layernorm",[o,this.buf(r,u),this.buf(n,u),this.buf(t,u),c],[Math.ceil(e/64),1,1],c,r.byteLength)}async function rl(r){let n=globalThis,t=n.GPUBufferUsage.STORAGE|n.GPUBufferUsage.COPY_DST,e=this.device.createBuffer({size:r.byteLength,usage:t|n.GPUBufferUsage.COPY_SRC});return this.run("quick_gelu",[this.buf(r,t),e],this.grid1D(r.length),e,r.byteLength)}async function nl(r){let n=globalThis,t=n.GPUBufferUsage.STORAGE|n.GPUBufferUsage.COPY_DST,e=this.device.createBuffer({size:r.byteLength,usage:t|n.GPUBufferUsage.COPY_SRC});return this.run("gelu",[this.buf(r,t),e],this.grid1D(r.length),e,r.byteLength)}async function al(r){let n=globalThis,t=n.GPUBufferUsage.STORAGE|n.GPUBufferUsage.COPY_DST,e=this.device.createBuffer({size:r.byteLength,usage:t|n.GPUBufferUsage.COPY_SRC});return this.run("relu",[this.buf(r,t),e],this.grid1D(r.length),e,r.byteLength)}async function il(r,n,t,e,a=2){let s=globalThis,i=s.GPUBufferUsage.STORAGE|s.GPUBufferUsage.COPY_DST,u=t*a,o=e*a,c=n*u*o,l=this.device.createBuffer({size:16,usage:s.GPUBufferUsage.UNIFORM|s.GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(l,0,new Uint32Array([n,t,e,a]));let f=this.device.createBuffer({size:c*4,usage:i|s.GPUBufferUsage.COPY_SRC});return this.run("upsample_nearest",[l,this.buf(r,i),f],this.grid1D(c),f,c*4)}async function sl(r,n,t,e,a=.5){let s=t*2,i=e*2,u=this.recordingSession(),o=this.uploadGpu(r),c=u.upscale2x(o,n,t,e,a),l=await u.finish(c,n*s*i);return this.releaseGpu([o]),l}function ol(r,n,t,e,a,s,i,u,o,c,l,f,d){let p=Math.floor((i+2*d-c)/f)+1,m=Math.floor((u+2*d-l)/f)+1,g=o*p*m,h=this.uniformOf(48);if(this.device.queue.writeBuffer(h,0,new Uint32Array([s,i,u,o,c,l,f,d,p,m])),c===3&&l===3&&f===1&&d===1&&this.convTiledOk){let v=this.storage(g*4);return this.recordPass(r,"conv2d_3x3_tiled",[h,t,e,a,v],[Math.ceil(m/16),Math.ceil(p/16),o]),n.push(h,v),v}let b=this.storage(g*4);return this.recordPass(r,"conv2d_direct",[h,t,e,a,b],this.grid1D(g)),n.push(h,b),b}function ul(r,n,t,e,a,s,i,u,o,c,l,f,d){let p=Math.floor((i+2*d-c)/f)+1,m=Math.floor((u+2*d-l)/f)+1,g=o*p*m,h=this.uniformOf(48);if(this.device.queue.writeBuffer(h,0,new Uint32Array([s,i,u,o,c,l,f,d,p,m])),this.convGemmOk&&s*c*l%4===0){let v=this.storage(g*4);return this.recordPass(r,"conv2d_igemm_q8",[h,t,e.codes,e.sc,a,v],[Math.ceil(o/128),Math.ceil(p*m/64),1]),n.push(h,v),v}if(c===3&&l===3&&f===1&&d===1&&this.convTiledQOk){let v=this.storage(g*4);return this.recordPass(r,"conv2d_3x3_tiled_q8",[h,t,e.codes,e.sc,a,v],[Math.ceil(m/16),Math.ceil(p/16),Math.ceil(o/8)]),n.push(h,v),v}if(c===1&&l===1&&f===1&&d===0&&this.convTiledQOk){let v=this.storage(g*4);return this.recordPass(r,"conv2d_1x1_q8",[h,t,e.codes,e.sc,a,v],[Math.ceil(m/16),Math.ceil(p/16),Math.ceil(o/8)]),n.push(h,v),v}if(c===3&&l===3&&f===2&&d===1&&this.convTiledQOk&&this.convS2Ok){let v=this.storage(g*4);return this.recordPass(r,"conv2d_3x3_s2_tiled_q8",[h,t,e.codes,e.sc,a,v],[Math.ceil(m/16),Math.ceil(p/8),Math.ceil(o/8)]),n.push(h,v),v}let b=this.storage(g*4);return this.recordPass(r,"conv2d_direct_q8",[h,t,e.codes,e.sc,a,b],this.grid1D(g)),n.push(h,b),b}function cl(r,n,t,e,a,s,i,u,o,c,l,f,d){let p=Math.floor((i+2*d-c)/f)+1,m=Math.floor((u+2*d-l)/f)+1,g=o*p*m,h=this.uniformOf(48);if(this.device.queue.writeBuffer(h,0,new Uint32Array([s,i,u,o,c,l,f,d,p,m])),c===3&&l===3&&f===1&&d===1&&this.convTiledQOk){let v=this.storage(g*4);return this.recordPass(r,"conv2d_3x3_tiled_q4",[h,t,e.nib,e.sc,e.mn,a,v],[Math.ceil(m/16),Math.ceil(p/16),Math.ceil(o/8)]),n.push(h,v),v}if(c===1&&l===1&&f===1&&d===0&&this.convTiledQOk){let v=this.storage(g*4);return this.recordPass(r,"conv2d_1x1_q4",[h,t,e.nib,e.sc,e.mn,a,v],[Math.ceil(m/16),Math.ceil(p/16),Math.ceil(o/8)]),n.push(h,v),v}if(c===3&&l===3&&f===2&&d===1&&this.convTiledQOk&&this.convS2Ok){let v=this.storage(g*4);return this.recordPass(r,"conv2d_3x3_s2_tiled_q4",[h,t,e.nib,e.sc,e.mn,a,v],[Math.ceil(m/16),Math.ceil(p/8),Math.ceil(o/8)]),n.push(h,v),v}let b=this.storage(g*4);return this.recordPass(r,"conv2d_direct_q4",[h,t,e.nib,e.sc,e.mn,a,b],this.grid1D(g)),n.push(h,b),b}function ll(r,n,t,e,a,s,i,u,o){let c=this.uniform([s,i,u],{offset:12,value:o}),l=this.storage(s*i*4),f=this.hasSubgroups&&this.subgroupsOk?"group_norm_subgroup":"group_norm";return this.recordPass(r,f,[c,t,e,a,l],[u,1,1]),n.push(c,l),l}function fl(r,n,t,e,a){let s=this.storage(a*4);return this.recordPass(r,t,[e,s],this.grid1D(a)),n.push(s),s}function dl(r,n,t,e,a,s,i,u){let o=this.uniform([s,i],{offset:8,value:u}),c=this.storage(s*i*4);return this.recordPass(r,"layernorm",[o,t,e,a,c],[Math.ceil(s/64),1,1]),n.push(o,c),c}function pl(r,n,t,e,a,s,i,u,o,c,l){let f=this.uniform([s,i,u,o,c,0],{offset:24,value:[l??1/Math.sqrt(o),0]}),d=this.storage(s*i*o*4),p=s*i;return this.attnFlashOk&&o===64&&s>=64&&i<=65535?this.recordPass(r,"attention_flash64",[f,t,e,a,d],[Math.ceil(s/64),i,1]):this.attnFullWgOk&&o<=192&&p<=65535?this.recordPass(r,"attention_full_wg",[f,t,e,a,d],[p,1,1]):this.recordPass(r,"attention_full",[f,t,e,a,d],[Math.ceil(p/64),1,1]),n.push(f,d),d}function ml(r,n,t,e,a,s,i,u,o){if(i>256)throw new Error(`attention_bias : L = ${i} > 256`);let c=this.uniform([i,u,o]),l=this.storage(i*u*o*4);return this.recordPass(r,"attention_bias",[c,t,e,a,s,l],this.grid1D(i*u)),n.push(c,l),l}function gl(r,n,t,e,a,s,i){let u=i/2,o=this.uniform([s,u]),c=this.storage(s*i*4);return this.recordPass(r,"rope_ltx",[o,t,e,a,c],this.grid1D(s*u)),n.push(o,c),c}function hl(r,n,t,e,a,s,i,u){let o=this.uniform([a,s,i,u]),c=this.storage(a*s*4);return this.recordPass(r,"ltx_modulate",[o,t,e,c],this.grid1D(a*s)),n.push(o,c),c}function bl(r,n,t,e,a,s,i,u){let o=this.uniform([s,i,u]),c=this.storage(s*i*4);return this.recordPass(r,"ltx_gated_add",[o,t,e,a,c],this.grid1D(s*i)),n.push(o,c),c}function vl(r,n,t,e,a,s,i,u,o,c){let l=i*u*o,f=this.uniform([s,i,u,o,c]),d=this.storage(c*l*4);return this.recordPass(r,"conv3d_igemm_q8",[f,t,e.codes,e.sc,a,d],[Math.ceil(c/128),Math.ceil(l/64),1]),n.push(f,d),d}function wl(r,n,t,e,a,s,i,u,o){let c=this.uniform([a,s,i,u],{offset:16,value:o}),l=this.storage(a*s*4);return this.recordPass(r,"ltx_norm_act",[c,t,e,l],this.grid1D(s)),n.push(c,l),l}function yl(r,n,t,e,a,s,i,u,o){let c=a*(2*s-1)*4*i*u,l=this.uniform([a,s,i,u,o,e?1:0]),f=this.storage(c*4);return this.recordPass(r,"ltx_d2s",[l,t,e??t,f],this.grid1D(c)),n.push(l,f),f}function kl(r,n,t,e,a,s,i){let u=e*a*16*s*i,o=this.uniform([e,a,s,i]),c=this.storage(u*4);return this.recordPass(r,"ltx_unpatchify",[o,t,c],this.grid1D(u)),n.push(o,c),c}function xl(r,n,t,e,a,s){let i=this.uniform([e,s?1:0],{offset:8,value:[a,.2]}),u=this.storage(e*4);return this.recordPass(r,"rife_act",[i,t,u],this.grid1D(e)),n.push(i,u),u}function _l(r,n,t,e,a,s,i){let u=this.uniform([s,i]),o=this.storage(s*i*4);return this.recordPass(r,"rife_resconv",[u,t,e,a,o],this.grid1D(s*i)),n.push(u,o),o}function Al(r,n,t,e,a,s,i,u,o,c,l,f){let d=(i-1)*l-2*f+c,p=(u-1)*l-2*f+c,m=this.uniformOf(48);this.device.queue.writeBuffer(m,0,new Uint32Array([s,i,u,o,c,l,f,d,p]));let g=this.storage(o*d*p*4);return this.recordPass(r,"conv_transpose2d",[m,t,e,a,g],this.grid1D(o*d*p)),n.push(m,g),g}function Gl(r,n,t,e,a,s){let i=this.uniform([e,a,s]),u=this.storage(e*4*a*s*4);return this.recordPass(r,"pixel_shuffle2",[i,t,u],this.grid1D(e*4*a*s)),n.push(i,u),u}function Pl(r,n,t,e,a,s,i,u){let o=this.uniform([e,a,s,i,u],{offset:20,value:[a/i,s/u]}),c=this.storage(e*i*u*4);return this.recordPass(r,"resize_bilinear",[o,t,c],this.grid1D(e*i*u)),n.push(o,c),c}function Ul(r,n,t,e,a,s,i,u){let o=this.uniform([a,s,i,u]),c=this.storage(a*s*i*4);return this.recordPass(r,"warp_bilinear",[o,t,e,c],this.grid1D(a*s*i)),n.push(o,c),c}function ql(r,n,t,e,a,s,i){let u=this.uniform([s,i]),o=this.storage(s*i*4);return this.recordPass(r,"rife_blend",[u,t,e,a,o],this.grid1D(s*i)),n.push(u,o),o}function Bl(r,n,t,e,a,s,i){let u=this.uniform([e,a,s,i]),o=e*(a*i)*(s*i),c=this.storage(o*4);return this.recordPass(r,"upsample_nearest",[u,t,c],this.grid1D(o)),n.push(u,c),c}function Sl(r,n,t,e,a,s,i){let u=this.storage((a+s)*i*4);return r.copyBufferToBuffer(t,0,u,0,a*i*4),r.copyBufferToBuffer(e,0,u,a*i*4,s*i*4),n.push(u),u}function Fl(r,n,t,e,a,s){let i=this.uniform([a,s]),u=this.storage(a*s*4);return this.recordPass(r,"add_channel_bias",[i,t,e,u],this.grid1D(a*s)),n.push(i,u),u}function Ml(r,n,t,e,a){let s=this.uniform([e,a]),i=this.storage(e*a*4);return this.recordPass(r,"transpose2d",[s,t,i],this.grid1D(e*a)),n.push(s,i),i}function Ol(r,n,t,e,a){let s=this.uniform([e,a]),i=this.storage(e*a*4);return this.recordPass(r,"geglu_split",[s,t,i],this.grid1D(e*a)),n.push(s,i),i}function Cl(r,n,t,e,a,s,i=.5){let u=this.uniform([e,a,s],{offset:12,value:i}),o=s*2,c=a*2,l=this.storage(e*c*o*4);return this.recordPass(r,"upscale2x_enhanced",[u,t,l],[Math.ceil(o/16),Math.ceil(c/16),e]),n.push(u,l),l}function Tl(r,n,t,e,a,s){let i=this.uniform([e,a,s]),u=this.storage(s*e*a*4);return this.recordPass(r,"video_motion_gather",[i,t,u],this.grid1D(s*e*a)),n.push(i,u),u}function Rl(r,n,t,e,a,s,i){let u=this.uniform([a,s,i]),o=this.storage(a*s*i*4);return this.recordPass(r,"video_motion_scatter",[u,t,e,o],this.grid1D(a*s*i)),n.push(u,o),o}function El(r,n,t,e,a,s,i){let u=this.uniform([a,s,i]),o=this.storage(i*a*s*4);return this.recordPass(r,"video_add_pe",[u,t,e,o],this.grid1D(i*a*s)),n.push(u,o),o}function Ll(r,n,t,e,a,s,i,u,o){let c=this.uniform([s,i,u,o],{offset:16,value:1/Math.sqrt(o)}),l=this.storage(s*i*u*o*4);return this.recordPass(r,"attn_temporal",[c,t,e,a,l],this.grid1D(s*i*u)),n.push(c,l),l}function Dl(){let r=this.device.createCommandEncoder(),n=[],t=e=>{if(e instanceof Float32Array){let a=this.uploadGpu(e);return n.push(a),a}return e};return{conv2d:(e,a,s,i,u,o,c,l,f,d,p)=>a&&a.nib?this.recConv2dDirectQ4(r,n,t(e),a,t(s),i,u,o,c,l,f,d,p):a&&a.codes?this.recConv2dDirectQ8(r,n,t(e),a,t(s),i,u,o,c,l,f,d,p):this.recConv2dDirect(r,n,t(e),t(a),t(s),i,u,o,c,l,f,d,p),groupNorm:(e,a,s,i,u,o,c)=>this.recGroupNorm(r,n,t(e),t(a),t(s),i,u,o,c),silu:(e,a)=>this.recUnary(r,n,"silu",t(e),a),quickGelu:(e,a)=>this.recUnary(r,n,"quick_gelu",t(e),a),gelu:(e,a)=>this.recUnary(r,n,"gelu",t(e),a),relu:(e,a)=>this.recUnary(r,n,"relu",t(e),a),add:(e,a,s)=>this.recBinary(r,n,"add",t(e),t(a),s),geglu:(e,a,s)=>this.recBinary(r,n,"geglu",t(e),t(a),s),matmulT:(e,a,s,i,u)=>this.recMM(r,n,t(e),a instanceof Float32Array?t(a):a,s,i,u,!1),addBias:(e,a,s,i)=>this.recAddBias(r,n,t(e),t(a),s,i),addChannelBias:(e,a,s,i)=>this.recAddChannelBias(r,n,t(e),t(a),s,i),attentionFull:(e,a,s,i,u,o,c,l)=>this.recAttentionFull(r,n,t(e),t(a),t(s),i,u,o,c,l),rope2d:(e,a,s,i,u,o)=>{let c=a instanceof Uint32Array?(()=>{let l=this.uploadGpuRaw(new Uint8Array(a.buffer,a.byteOffset,a.byteLength));return n.push(l),l})():a;return this.recRope2d(r,n,t(e),c,s,i,u,o)},attention:(e,a,s,i,u,o,c,l,f)=>this.recAttention(r,n,t(e),t(a),t(s),i,u,o,c,l,f),upsample:(e,a,s,i,u)=>this.recUpsample(r,n,t(e),a,s,i,u),attentionBias:(e,a,s,i,u,o,c)=>this.recAttentionBias(r,n,t(e),t(a),t(s),t(i),u,o,c),ropeLtx:(e,a,s,i,u)=>this.recRopeLtx(r,n,t(e),t(a),t(s),i,u),ltxModulate:(e,a,s,i,u,o)=>this.recLtxModulate(r,n,t(e),t(a),s,i,u,o),ltxGatedAdd:(e,a,s,i,u,o)=>this.recLtxGatedAdd(r,n,t(e),t(a),t(s),i,u,o),rmsnorm:(e,a,s,i,u)=>this.recRmsnorm(r,n,t(e),t(a),s,i,u),conv3d:(e,a,s,i,u,o,c,l)=>this.recConv3dQ8(r,n,t(e),a,t(s),i,u,o,c,l),ltxNormAct:(e,a,s,i,u,o,c=1e-8)=>this.recLtxNormAct(r,n,t(e),t(a),s,i,u,o,c),ltxD2s:(e,a,s,i,u,o,c)=>this.recLtxD2s(r,n,t(e),a?t(a):null,s,i,u,o,c),ltxUnpatchify:(e,a,s,i,u)=>this.recLtxUnpatchify(r,n,t(e),a,s,i,u),rifeAct:(e,a,s,i)=>this.recRifeAct(r,n,t(e),a,s,i),rifeResconv:(e,a,s,i,u)=>this.recRifeResconv(r,n,t(e),t(a),t(s),i,u),convTranspose2d:(e,a,s,i,u,o,c,l,f,d)=>this.recConvTranspose2d(r,n,t(e),t(a),t(s),i,u,o,c,l,f,d),pixelShuffle2:(e,a,s,i)=>this.recPixelShuffle2(r,n,t(e),a,s,i),resizeBilinear:(e,a,s,i,u,o)=>this.recResizeBilinear(r,n,t(e),a,s,i,u,o),warp:(e,a,s,i,u,o)=>this.recWarp(r,n,t(e),t(a),s,i,u,o),rifeBlend:(e,a,s,i,u)=>this.recRifeBlend(r,n,t(e),t(a),t(s),i,u),upscale2x:(e,a,s,i,u=.5)=>this.recUpscale2x(r,n,t(e),a,s,i,u),layernorm:(e,a,s,i,u,o)=>this.recLayernorm(r,n,t(e),t(a),t(s),i,u,o),concat:(e,a,s,i,u)=>this.recConcat(r,n,t(e),t(a),s,i,u),transpose:(e,a,s)=>this.recTranspose(r,n,t(e),a,s),gegluSplit:(e,a,s)=>this.recGegluSplit(r,n,t(e),a,s),videoGather:(e,a,s,i)=>this.recVideoGather(r,n,t(e),a,s,i),videoScatter:(e,a,s,i,u)=>this.recVideoScatter(r,n,t(e),t(a),s,i,u),videoAddPe:(e,a,s,i,u)=>this.recVideoAddPe(r,n,t(e),t(a),s,i,u),attnTemporal:(e,a,s,i,u,o,c)=>this.recAttnTemporal(r,n,t(e),t(a),t(s),i,u,o,c),alloc:e=>{let a=this.storage(e);return n.push(a),a},copy:(e,a,s,i,u)=>{r.copyBufferToBuffer(s,i,e,a,u)},finish:async(e,a)=>{this.device.queue.submit([r.finish()]);let s=await this.readBack(e,a*4);return this.release(n),s},finishKeep:e=>{this.device.queue.submit([r.finish()]);let a=n.indexOf(e);return a>=0&&n.splice(a,1),this.release(n),e},finishKeepMany:e=>{this.device.queue.submit([r.finish()]);for(let a of e){let s=n.indexOf(a);s>=0&&n.splice(s,1)}return this.release(n),e}}}var Fi=V(()=>{"use strict";bt()});var Ge,le,Ie=V(()=>{"use strict";Aa();Xt();Ga();Ua();qa();Bt();Be();bt();Gi();Pi();Ui();qi();Bi();Si();Fi();Ge=class Ge{constructor(){this.device=null;this.modules={};this.pipelines={};this.maxStorageBufferBindingSize=0;this.hasF16=!1;this.adapterInfo=null;this.busy=null;this.validationFailure=null;this.lost=!1;this.onLost=null;this.attnDecodeOk=!0;this.attnPrefillOk=!0;this.attnFullWgOk=!0;this.attnFlashOk=!0;this.mropeOk=!0;this.rwkvWkv7Ok=!0;this.lfm2ShortConvOk=!0;this.qwen35SsmOk=!0;this.fwhtOk=!0;this.hadamardOk=!0;this.gemma4Ok=!0;this.sparkOk=!0;this.lfm3Ok=!0;this.lfm2GraphOk=!0;this.dsparkOk=!0;this.moeOk=!0;this.moeGemmOk=!0;this.k2hOk=!0;this.attnWideOk=!0;this.attnSplitOk=!0;this.kqOk=!0;this.pq2NativeOk=!0;this.pq2HeadOk=!0;this.pq2GemmOk=!0;this.pq2Gemm2Ok=!0;this.rifeOk=!0;this.ltxOk=!0;this.gemvMOk=!0;this.gemvRtOk=!0;this.lfm2ResidentOk=!0;this.lfm2BatchOk=!0;this.swaOk=!0;this.rwkvResidentOk=!0;this.videoOk=!0;this.videoResidentOk=!0;this.f16SharedOk=!0;this.qSharedOk=!0;this.qShared2Ok=!0;this.gemvOk=!0;this.rmsVecOk=!0;this.convS2Ok=!0;this.hasSubgroups=!1;this.subgroupsOk=!0;this.topKParOk=!0;this.dequantQ3kOk=!0;this.dequantQ41Ok=!0;this.dequantPq2Ok=!0;this.profiler=null;this.bufferPool=new Map;this.poolSize=new WeakMap;this.pooled=new WeakSet;this.uniformPool=new Map;this.uniformSize=new WeakMap;this.convTiledOk=!0;this.convTiledQOk=!0;this.convGemmOk=!0;this.gpuMem={live:0,peak:0,buffers:0,instrumented:!1};this.kqScratch=null;this.dummySnap=null;this.kvGpu=new Map;this.topKOk=!0;this.kvSession="";this.kvQuant=!1;this.kvStore=new Map;this.kvCtxId="";this.lfm2KvGpu=new Map;this.lfm2ConvGpu=new Map;this.lfm2Session="";this.rwkvStateGpu=new Map;this.rwkvVFirst=null;this.rwkvSession=""}busyMeter(){if(!this.busy&&this.device&&!this.lost){try{if(re("gpumeter")==="0")return null}catch{}this.busy=new Zt(this.device.queue)}return this.busy}async init(){let n=navigator.gpu;if(!n)return!1;let t=await n.requestAdapter();if(!t)return!1;let e=t.limits,a={maxStorageBufferBindingSize:e.maxStorageBufferBindingSize,maxBufferSize:e.maxBufferSize},s=[];try{t.features?.has("shader-f16")&&s.push("shader-f16")}catch{}try{t.features?.has("subgroups")&&s.push("subgroups")}catch{}try{Ge.profileOn&&t.features?.has("timestamp-query")&&s.push("timestamp-query")}catch{}try{this.device=await t.requestDevice({requiredLimits:a,requiredFeatures:s})}catch{try{this.device=await t.requestDevice({requiredLimits:a})}catch{this.device=await t.requestDevice()}}this.instrumentMemory();try{let i=t.info;i&&(this.adapterInfo={vendor:i.vendor||"",architecture:i.architecture||"",description:i.description||"",subgroupMinSize:i.subgroupMinSize,subgroupMaxSize:i.subgroupMaxSize})}catch{}Ge.encStatOn&&Pa(this.device),this.maxStorageBufferBindingSize=this.device.limits?.maxStorageBufferBindingSize??134217728,this.hasF16=!!this.device.features?.has?.("shader-f16"),this.hasSubgroups=!!this.device.features?.has?.("subgroups"),Ge.profileOn&&(this.device.features?.has?.("timestamp-query")?(this.profiler=new Jt(this.device),console.info("[webgpu] profilage par passe ACTIF (?gpuprofile=1) : __gpuProfile() pour le rapport")):console.warn("[webgpu] ?gpuprofile=1 demand\xE9 mais la feature timestamp-query est ABSENTE de cet adapter : aucune mesure ne sera prise."));try{re("attndecode")==="0"&&(this.attnDecodeOk=!1,console.warn("[webgpu] attention d\xE9codage COUP\xC9E par ?attndecode=0 : kernels classiques")),re("attnfullwg")==="0"&&(this.attnFullWgOk=!1,console.warn("[webgpu] attention_full workgroup COUP\xC9E par ?attnfullwg=0 : kernel classique")),re("attnprefill")==="0"&&(this.attnPrefillOk=!1,console.warn("[webgpu] attention prefill tuil\xE9e COUP\xC9E par ?attnprefill=0 : kernel classique")),re("rmsvec")==="0"&&(this.rmsVecOk=!1,console.warn("[webgpu] RMSNorm parall\xE8le COUP\xC9E par ?rmsvec=0 : kernel une-ligne-par-thread")),re("topkpar")==="0"&&(this.topKParOk=!1,console.warn("[webgpu] top-K parall\xE8le COUP\xC9E par ?topkpar=0 : s\xE9lection finale sur un seul thread")),re("rwkv")==="0"&&(this.rwkvWkv7Ok=!1,console.warn("[webgpu] kernel RWKV-7 WKV COUP\xC9 par ?rwkv=0")),re("lfm2")==="0"&&(this.lfm2ShortConvOk=!1,console.warn("[webgpu] kernel shortconv LFM2 COUP\xC9 par ?lfm2=0")),re("lfm3")==="0"&&(this.lfm3Ok=!1,console.warn("[webgpu] chemin LFM3 COUP\xC9 par ?lfm3=0 : un mod\xE8le lfm3 refusera de charger")),re("gemvrt")==="0"&&(this.gemvRtOk=!1,console.warn("[webgpu] GEMV tuil\xE9 (m = 2 \xE0 16) COUP\xC9 par ?gemvrt=0 : GEMV 4 colonnes / prefill")),re("dspark")==="0"&&(this.dsparkOk=!1,console.warn("[webgpu] drafter DSpark COUP\xC9 par ?dspark=0 : d\xE9codage jeton par jeton")),re("lfm2gguf")==="0"&&(this.lfm2GraphOk=!1,console.warn("[webgpu] chemin LFM2 GGUF COUP\xC9 par ?lfm2gguf=0 : un GGUF lfm2 refusera de charger")),re("lfm2resident")==="0"&&(this.lfm2ResidentOk=!1,console.warn("[webgpu] LFM2 r\xE9sident COUP\xC9 par ?lfm2resident=0 : forwardToken JS+readback")),re("lfm2batch")==="0"&&(this.lfm2BatchOk=!1,console.warn("[webgpu] prefill LFM2 batch\xE9 COUP\xC9 par ?lfm2batch=0 : token par token")),re("convs2")==="0"&&(this.convS2Ok=!1,console.warn("[webgpu] conv2d 3\xD73 stride-2 tuil\xE9 COUP\xC9 par ?convs2=0 : repli sur direct")),re("subgroups")==="0"&&(this.subgroupsOk=!1,console.warn("[webgpu] subgroups COUP\xC9 par ?subgroups=0 : repli sur shared memory")),re("swa")==="0"&&(this.swaOk=!1,console.warn("[webgpu] fen\xEAtre glissante COUP\xC9E par ?swa=0 : attention causale pleine sur toutes les couches")),re("rwkvresident")==="0"&&(this.rwkvResidentOk=!1,console.warn("[webgpu] RWKV r\xE9sident COUP\xC9 par ?rwkvresident=0 : forwardToken JS+readback")),re("video")==="0"&&(this.videoOk=!1,console.warn("[webgpu] chemin vid\xE9o (module motion) COUP\xC9 par ?video=0")),re("qwen35ssm")==="0"&&(this.qwen35SsmOk=!1,console.warn("[webgpu] kernel Qwen 3.5 SSM COUP\xC9 par ?qwen35ssm=0")),re("attnflash")==="0"&&(this.attnFlashOk=!1,console.warn("[webgpu] attention tuil\xE9e flash COUP\xC9E par ?attnflash=0 : attention_full_wg (K/V relus par jeton)")),re("attnsplit")==="0"&&(this.attnSplitOk=!1,console.warn("[webgpu] attention de d\xE9codage d\xE9coup\xE9e (split-K) COUP\xC9E par ?attnsplit=0 : un workgroup par t\xEAte")),re("attnwide")==="0"&&(this.attnWideOk=!1,console.warn("[webgpu] attention large COUP\xC9E par ?attnwide=0 : t\xEAtes > 128 sur le kernel un-thread-par-t\xEAte")),re("gemvm")==="0"&&(this.gemvMOk=!1,console.warn("[webgpu] GEMV multi-lignes COUP\xC9 par ?gemvm=0 : kernels de prefill d\xE8s m \u2265 2")),re("kq")==="0"&&(this.kqOk=!1,console.warn("[webgpu] poids K-quant natifs COUP\xC9S par ?kq=0 : requantification int8")),re("ltx")==="0"&&(this.ltxOk=!1,console.warn("[webgpu] briques du d\xE9codeur LTX COUP\xC9ES par ?ltx=0")),re("rife")==="0"&&(this.rifeOk=!1,console.warn("[webgpu] interpolation RIFE COUP\xC9E par ?rife=0 : clips sans images interm\xE9diaires")),re("pq2native")==="0"&&(this.pq2NativeOk=!1,console.warn("[webgpu] poids PQ2_0 natifs COUP\xC9S par ?pq2native=0 : requantification int8")),re("fwht")==="0"&&(this.fwhtOk=!1,console.warn("[webgpu] FWHT COUP\xC9E par ?fwht=0 : rotation de Hadamard par le kernel na\xEFf")),re("pq2gemm")==="0"&&(this.pq2GemmOk=!1,console.warn("[webgpu] GEMM PQ2_0 tuil\xE9 COUP\xC9 par ?pq2gemm=0 : prefill par requantification int8")),re("pq2gemm2")==="0"&&(this.pq2Gemm2Ok=!1,console.warn("[webgpu] GEMM PQ2_0 v2 COUP\xC9 par ?pq2gemm2=0 : tuile 32\xD764 au prefill")),re("pq2head")==="0"&&(this.pq2HeadOk=!1,console.warn("[webgpu] t\xEAte PQ2_0 native COUP\xC9E par ?pq2head=0 : t\xEAte requantifi\xE9e en int8")),re("gemma4")==="0"&&(this.gemma4Ok=!1,console.warn("[webgpu] chemin Gemma 4 COUP\xC9 par ?gemma4=0 : un mod\xE8le gemma4 refusera de charger")),re("moe")==="0"&&(this.moeOk=!1,console.warn("[webgpu] chemin MoE COUP\xC9 par ?moe=0 : un mod\xE8le \xE0 experts refusera de charger")),re("moegemm")==="0"&&(this.moeGemmOk=!1,console.warn("[webgpu] GEMM MoE group\xE9 COUP\xC9 par ?moegemm=0 : prefill MoE par GEMV par case")),re("k2h")==="0"&&(this.k2hOk=!1,console.warn("[webgpu] chemin K2-Horizon COUP\xC9 par ?k2h=0 : un mod\xE8le k2-horizon refusera de charger")),re("spark")==="0"&&(this.sparkOk=!1,console.warn("[webgpu] chemin Spark-X2.5 COUP\xC9 par ?spark=0 : un mod\xE8le spark2_5 refusera de charger")),re("f16shared")==="0"&&(this.f16SharedOk=!1,console.warn("[webgpu] GEMM f16 tuil\xE9 COUP\xC9 par ?f16shared=0 : matmul_t_f16w pour tous les m")),re("gemv")==="0"&&(this.gemvOk=!1,console.warn("[webgpu] GEMV de d\xE9codage COUP\xC9 par ?gemv=0 : kernels par lignes")),re("qshared")==="0"&&(this.qSharedOk=!1,console.warn("[webgpu] GEMM q8/q4 tuil\xE9s COUP\xC9S par ?qshared=0 : kernels 4 lignes/invocation")),re("qshared2")==="0"&&(this.qShared2Ok=!1,console.warn("[webgpu] GEMM q8/q4 v2 (bloc 4\xD78 vec4) COUP\xC9S par ?qshared2=0 : tuile 32\xD764 v1")),re("convtq")==="0"&&(this.convTiledQOk=!1,console.warn("[webgpu] conv 3\xD73 tuil\xE9 q8/q4 COUP\xC9 par ?convtq=0 : conv2d_direct_q8/q4 (plus lent, m\xEAme r\xE9sultat)")),re("videoresident")==="0"&&(this.videoResidentOk=!1,console.warn("[webgpu] motion r\xE9sident COUP\xC9 par ?videoresident=0 : chemin JS+readback")),re("dequantq3k")==="0"&&(this.dequantQ3kOk=!1,console.warn("[webgpu] d\xE9quantification GPU Q3_K COUP\xC9E par ?dequantq3k=0 : repli CPU")),re("dequantq41")==="0"&&(this.dequantQ41Ok=!1,console.warn("[webgpu] d\xE9quantification GPU Q4_1 COUP\xC9E par ?dequantq41=0 : repli CPU")),re("convgemm")==="0"&&(this.convGemmOk=!1,console.warn("[webgpu] convolution q8 en GEMM implicite COUP\xC9E par ?convgemm=0 : kernels tuil\xE9s par forme")),re("dequantpq2")==="0"&&(this.dequantPq2Ok=!1,console.warn("[webgpu] d\xE9quantification GPU PQ2_0 COUP\xC9E par ?dequantpq2=0 : repli CPU"))}catch{}this.device.lost?.then?.(i=>{this.lost=!0,console.warn("[webgpu] device GPU perdu :",i?.reason||"unknown",i?.message||""),this.onLost?.(i)});for(let[i,u]of Object.entries(je))this.modules[i]=this.device.createShaderModule({code:u});return this.hasF16&&(this.modules.matmul_t_f16w=this.device.createShaderModule({code:Kr})),!0}buf(n,t){let e=this.device.createBuffer({size:n.byteLength,usage:t});return this.device.queue.writeBuffer(e,0,n),e}bufU32(n,t){let e=this.device.createBuffer({size:n.byteLength,usage:t});return this.device.queue.writeBuffer(e,0,n),e}async readBack(n,t){let e=globalThis,a=this.device.createBuffer({size:t,usage:e.GPUBufferUsage.COPY_DST|e.GPUBufferUsage.MAP_READ}),s=this.device.createCommandEncoder();s.copyBufferToBuffer(n,0,a,0,t),this.device.queue.submit([s.finish()]),await a.mapAsync(e.GPUMapMode.READ);let i=new Float32Array(a.getMappedRange().slice(0));return a.unmap(),a.destroy(),i}async readBackBytes(n,t){let e=globalThis,a=Math.ceil(t/4)*4,s=this.device.createBuffer({size:a,usage:e.GPUBufferUsage.COPY_DST|e.GPUBufferUsage.MAP_READ}),i=this.device.createCommandEncoder();i.copyBufferToBuffer(n,0,s,0,a),this.device.queue.submit([i.finish()]),await s.mapAsync(e.GPUMapMode.READ);let u=new Uint8Array(s.getMappedRange().slice(0,t));return s.unmap(),s.destroy(),u}async quantizeToBytes(n,t,e,a,s){let i=e/32,u=a==="q8"?new Uint8Array(e+i*2):new Uint8Array(e/2+i*4),o=Ge.BLOCK_ELEMS[n]??1,c=e/o,l=t.byteLength/c,f=(g,h)=>h===0?g:f(h,g%h),d=o*32/f(o,32),p=Math.floor(this.maxStorageBufferBindingSize*.9/4),m=s??p;m=Math.max(d,Math.floor(m/d)*d);for(let g=0;g<e;g+=m){let h=Math.min(m,e-g),b=t.slice(g/o*l,(g+h)/o*l),v=this.dequantizeToGpu(n,b,h);try{if(a==="q8"){let{codes:w,sc:y}=this.f32ToQ8Gpu(v,h),_=await this.readBackBytes(w,h),G=await this.readBackBytes(y,h/32*2);w.destroy?.(),y.destroy?.(),u.set(_,g),u.set(G,e+g/32*2)}else{let{nib:w,sc:y,mn:_}=this.f32ToQ4Gpu(v,h),G=await this.readBackBytes(w,h/2),x=await this.readBackBytes(y,h/32*2),k=await this.readBackBytes(_,h/32*2);w.destroy?.(),y.destroy?.(),_.destroy?.(),u.set(G,g/2),u.set(x,e/2+g/32*2),u.set(k,e/2+i*2+g/32*2)}}finally{v.destroy?.()}}return u}pipeline(n){let t=this.pipelines[n];if(!t){if(!this.modules[n]){let e=Xn(n);e&&(this.modules[n]=this.device.createShaderModule({code:e}))}t=this.device.createComputePipeline({layout:"auto",compute:{module:this.modules[n],entryPoint:"main"}}),this.pipelines[n]=t}return t}grid1D(n){let t=Math.ceil(n/64);if(t<=Ge.MAX_WG_DIM)return[t,1,1];let e=Ge.MAX_WG_DIM;return[e,Math.ceil(t/e),1]}recordPass(n,t,e,a){let s=this.pipeline(t),i=this.device.createBindGroup({layout:s.getBindGroupLayout(0),entries:e.map((c,l)=>({binding:l,resource:{buffer:c}}))}),u=this.profiler?.slot(t),o=n.beginComputePass(u?{timestampWrites:u}:void 0);o.setPipeline(s),o.setBindGroup(0,i),o.dispatchWorkgroups(...a),o.end()}dispatch(n,t,e){let a=this.device.createCommandEncoder();this.recordPass(a,n,t,e),this.device.queue.submit([a.finish()])}async run(n,t,e,a,s){return this.dispatch(n,t,e),this.readBack(a,s)}isF32(n){return n instanceof Float32Array}matmulTPlan(n,t,e,a){return a&&this.hasF16?this.f16SharedOk&&n>=32&&t%4===0?{shader:"matmul_t_f16w_shared",grid:[Math.ceil(e/64),Math.ceil(n/32),1]}:{shader:"matmul_t_f16w",grid:[Math.ceil(n/8),Math.ceil(e/8),1]}:{shader:t%4===0?"matmul_t_vec4":"matmul_t",grid:[Math.ceil(n/8),Math.ceil(e/8),1]}}storage(n){let t=this.bufferPool.get(n);if(t&&t.length){let a=t.pop();return this.pooled.delete(a),a}let e=this.device.createBuffer({size:n,usage:Ge.STORAGE_USAGE});return this.poolSize.set(e,n),e}release(n){for(let t of n){if(!t)continue;let e=this.poolSize.get(t);if(e!==void 0){if(this.pooled.has(t))continue;this.pooled.add(t);let s=this.bufferPool.get(e);s||(s=[],this.bufferPool.set(e,s)),s.push(t);continue}let a=this.uniformSize.get(t);if(a!==void 0){if(this.pooled.has(t))continue;this.pooled.add(t);let s=this.uniformPool.get(a);s||(s=[],this.uniformPool.set(a,s)),s.push(t);continue}t.destroy?.()}}recycleStorage(n){this.release(n.filter(t=>t&&this.poolSize.has(t)))}uploadGpu(n){return n instanceof Float32Array?this.buf(n,Ge.STORAGE_USAGE):this.f16ToF32Gpu(n.f16,n.n)}uniformOf(n){let t=globalThis,e=this.uniformPool.get(n);if(e&&e.length){let s=e.pop();return this.pooled.delete(s),s}let a=this.device.createBuffer({size:n,usage:t.GPUBufferUsage.UNIFORM|t.GPUBufferUsage.COPY_DST});return this.uniformSize.set(a,n),a}uniform(n,t){let e=this.uniformOf(32);if(this.device.queue.writeBuffer(e,0,new Uint32Array(n)),t){let a=Array.isArray(t.value)?t.value:[t.value];this.device.queue.writeBuffer(e,t.offset,new Float32Array(a))}return e}attnUniform(n,t,e,a,s,i,u,o,c){let l=this.uniformOf(48);return this.device.queue.writeBuffer(l,0,new Uint32Array([n,t,e,a,s,i])),this.device.queue.writeBuffer(l,24,new Float32Array([u,o])),this.device.queue.writeBuffer(l,32,new Uint32Array([c])),l}readGpu(n,t){return this.readBack(n,t*4)}trimPool(n=64<<20){let t=[...this.bufferPool.keys()].sort((a,s)=>s-a),e=0;for(let a of this.bufferPool.values())for(let s of a)e+=this.poolSize.get(s)??0;for(let a of t){let s=this.bufferPool.get(a);for(;s.length&&e>n;){let i=s.pop();this.pooled.delete(i),this.poolSize.delete(i),i.destroy?.(),e-=a}}}releaseGpu(n){this.release(n)}waitGpu(){return this.device.queue.onSubmittedWorkDone()}async settleGpu(){this.device.queue.submit([]),await this.device.queue.onSubmittedWorkDone(),await new Promise(n=>setTimeout(n,0))}async benchMatmul(n,t,e,a,s,i={}){let{iters:u=10,shared:o=!0,shared2:c=!0,wF16:l=!1}=i,f=this.f16SharedOk,d=this.qSharedOk,p=this.qShared2Ok;this.f16SharedOk=o,this.qSharedOk=o,this.qShared2Ok=o&&c;let m=this.uploadGpu(n),g=[],h=this.device.createCommandEncoder();this.recMM(h,g,m,t,e,a,s,l),this.device.queue.submit([h.finish()]),await this.device.queue.onSubmittedWorkDone();let b=this.device.createCommandEncoder();for(let y=0;y<u;y++)this.recMM(b,g,m,t,e,a,s,l);let v=performance.now();this.device.queue.submit([b.finish()]),await this.device.queue.onSubmittedWorkDone();let w=(performance.now()-v)/u;return this.release(g),m.destroy?.(),this.f16SharedOk=f,this.qSharedOk=d,this.qShared2Ok=p,w}destroy(){try{this.profiler?.destroy()}catch{}this.profiler=null;try{this.device?.destroy?.()}catch{}this.bufferPool.clear(),this.uniformPool.clear()}async validateResidentOps(){let n=globalThis,t=P=>Float32Array.from({length:P},()=>(Math.random()*2-1)*.5),e=(P,S,F=.005)=>P.length===S.length&&P.every((q,B)=>Math.abs(q-S[B])<=F*(1+Math.abs(S[B]))),a=4,s=4,i=4,u=4,o=2,c=1e-5,l=u*s*i,f=t(a*s*i),d=t(u*a*9),p=t(u),m=t(u),g=t(u),h=await this.silu(await this.groupNorm(await this.conv2dDirect(f,d,p,a,s,i,u,3,3,1,1),m,g,u,s*i,o,c)),b=[],v=this.device.createCommandEncoder(),w=this.uploadGpu(f),y=this.uploadGpu(d),_=this.uploadGpu(p),G=this.uploadGpu(m),x=this.uploadGpu(g);b.push(w,y,_,G,x);let k=this.recConv2dDirect(v,b,w,y,_,a,s,i,u,3,3,1,1);k=this.recGroupNorm(v,b,k,G,x,u,s*i,o,c),k=this.recUnary(v,b,"silu",k,l);let A=this.device.createBuffer({size:l*4,usage:n.GPUBufferUsage.COPY_DST|n.GPUBufferUsage.MAP_READ});v.copyBufferToBuffer(k,0,A,0,l*4),this.device.queue.submit([v.finish()]),await A.mapAsync(n.GPUMapMode.READ);let U=new Float32Array(A.getMappedRange().slice(0));return A.unmap(),A.destroy(),this.release(b),e(U,h)?null:"resident_ops"}instrumentMemory(){let n=this.device,t=this.gpuMem;try{let e=n.createBuffer.bind(n);n.createBuffer=a=>{let s=e(a),i=Number(a?.size)||0;t.live+=i,t.buffers++,t.live>t.peak&&(t.peak=t.live);try{let u=s.destroy.bind(s),o=!1;s.destroy=()=>(o||(o=!0,t.live-=i,t.buffers--),u())}catch{}return s},t.instrumented=!0}catch{}}resetGpuMemPeak(){this.gpuMem.peak=this.gpuMem.live}async selfValidate(){return xi(this)}async validateVideoResident(){return _i(this)}async validateDiffusion(){return Ai(this)}};Ge.timingOn=(()=>{try{return re("timing")==="1"}catch{return!1}})(),Ge.profileOn=(()=>{try{return re("gpuprofile")==="1"}catch{return!1}})(),Ge.encStatOn=(()=>{try{return re("encstat")==="1"}catch{return!1}})(),Ge.MAX_WG_DIM=65535,Ge.BLOCK_ELEMS={Q4_K:256,Q5_K:256,Q6_K:256,Q8_0:32,Q5_0:32,Q4_0:32,Q3_K:256,Q4_1:32,PQ2_0:128,F32:1,F16:1},Ge.DEQUANT_SHADER={Q4_K:"dequant_q4k",Q8_0:"dequant_q8_0",Q5_0:"dequant_q5_0",Q6_K:"dequant_q6k",Q4_0:"dequant_q4_0",Q5_K:"dequant_q5k",Q3_K:"dequant_q3k",Q4_1:"dequant_q4_1",PQ2_0:"dequant_pq2_0"},Ge.STORAGE_USAGE=140;le=Ge;for(let r of[Vr,Yr,Xr,Jr,Zr,en])for(let[n,t]of Object.entries(r))Object.defineProperty(le.prototype,n,{value:t,writable:!0,configurable:!0})});var we,Ve=V(()=>{"use strict";we=class extends Error{constructor(n,t){super(n),this.name="GateError",this.fr=t}}});function Mi(r,n){let t=new DataView(r.buffer,r.byteOffset,r.byteLength),e=new Float32Array(n);for(let a=0;a<n;a++)e[a]=xe(t.getUint16(a*2,!0));return e}function Oi(r,n){let t=new DataView(r.buffer,r.byteOffset,r.byteLength),e=new Float32Array(n);for(let a=0;a<n;a++)e[a]=t.getFloat32(a*4,!0);return e}function Ct(r,n,t,e){let a=0;for(let u=0;u<t;u++)a+=r[u]*r[u];let s=1/Math.sqrt(a/t+e),i=new Float32Array(t);for(let u=0;u<t;u++)i[u]=r[u]*s*n[u];return i}var Kl,ct,or,Ci=V(()=>{"use strict";ot();wt();ut();vt();Ve();Kl=r=>r/(1+Math.exp(-r)),ct=class ct{constructor(n,t,e){this.engine=n;this.manifest=t;this.raw=e;this.w=new Map;this.g=new Map;this.pos=0;this.rLayers=[];this.tokNormGpu=null;this.normBufs=[];this.ffn=0;this.residentLock=Promise.resolve()}isBigProj(n){return/\.(shortconv\.(in_proj|out_proj)|attn_(q|k|v|output)|ffn_(gate|up|down))\.weight$/.test(n)}async load(n){if(!this.engine.lfm2ShortConvOk)throw new we("The LFM2 shortconv kernel failed its self-check on this GPU: lfm2 architecture refused.","kernel shortconv LFM2 invalid\xE9 sur ce GPU (selfValidate) : archi lfm2 refus\xE9e.");let t=this.manifest.arch;if(this.D=t.d,this.NH=t.nHeads,this.NKV=t.nKvHeads,this.HD=t.headDim,this.NL=t.blockCount,this.vocab=t.vocab,this.EPS=t.rmsEps,this.THETA=t.ropeTheta,!t.lfm2)throw new Error("manifest sans profil lfm2");this.LC=t.lfm2.lCache,this.convLayer=t.lfm2.kvHeadsPerLayer.map(e=>e===0),this.tok=n,this.stops=new Set(this.manifest.chat?.stopTokenIds?.length?this.manifest.chat.stopTokenIds:[7]);for(let[e,a]of Object.entries(this.manifest.tensors)){if(e==="token_embd.weight"){if(this.embedBytes=await this.raw(e),this.embedDtype=a.dtype,a.dtype==="q4"){let i=Se(this.embedBytes,a.nElems);this.g.set("head",{kind:"q4",nib:this.engine.uploadGpuRaw(i.nibbles),sc:this.up(i.scales),mn:this.up(i.mins),IN:this.D,OUT:this.vocab})}else if(a.dtype==="q8"){let i=Te(this.embedBytes,a.nElems);this.g.set("head",{kind:"q8",codes:this.upI8(i.codes),sc:this.up(i.scales),IN:this.D,OUT:this.vocab})}else if(a.dtype==="q3")throw new Error("LFM2 : t\xEAte li\xE9e en q3 non support\xE9e (le convertisseur garde un plancher q4)");continue}let s=await this.raw(e);if(this.isBigProj(e)&&(a.dtype==="q3"||a.dtype==="q4"||a.dtype==="q8")){let i=a.shape[0],u=a.nElems/i;if(a.dtype==="q8"){let o=Te(s,a.nElems);this.g.set(e,{kind:"q8",codes:this.upI8(o.codes),sc:this.up(o.scales),IN:i,OUT:u})}else if(a.dtype==="q3"){let o=Ee(s,a.nElems);this.g.set(e,{kind:"q3",q3:!0,lo:this.up32(o.lo),hi:this.up32(o.hi),sc:this.up(o.scales),mn:this.up(o.mins),IN:i,OUT:u})}else{let o=Se(s,a.nElems);this.g.set(e,{kind:"q4",nib:this.engine.uploadGpuRaw(o.nibbles),sc:this.up(o.scales),mn:this.up(o.mins),IN:i,OUT:u})}}else this.w.set(e,this.decodePetit(e,s,a))}this.buildResidentLayers(),this.reset()}buildResidentLayers(){let n=t=>{let e=this.engine.uploadGpu(this.w.get(t));return this.normBufs.push(e),e};this.tokNormGpu=n("token_embd_norm.weight"),this.ffn=this.g.get("blk.0.ffn_gate.weight")?.OUT??0,this.rLayers=[];for(let t=0;t<this.NL;t++){let e=`blk.${t}.`,a={attnNorm:n(e+"attn_norm.weight"),ffnNorm:n(e+"ffn_norm.weight"),wgate:this.g.get(e+"ffn_gate.weight"),wup:this.g.get(e+"ffn_up.weight"),wdown:this.g.get(e+"ffn_down.weight")};this.convLayer[t]?this.rLayers.push({conv:!0,...a,convW:n(e+"shortconv.conv.weight"),inProj:this.g.get(e+"shortconv.in_proj.weight"),outProj:this.g.get(e+"shortconv.out_proj.weight")}):this.rLayers.push({conv:!1,...a,qNorm:n(e+"attn_q_norm.weight"),kNorm:n(e+"attn_k_norm.weight"),wq:this.g.get(e+"attn_q.weight"),wk:this.g.get(e+"attn_k.weight"),wv:this.g.get(e+"attn_v.weight"),wo:this.g.get(e+"attn_output.weight")})}}residentAvailable(){return this.engine.lfm2ResidentOk!==!1&&!!this.g.get("head")&&this.rLayers.length===this.NL&&this.ffn>0}cfg(){return{D:this.D,nHeads:this.NH,nKvHeads:this.NKV,headDim:this.HD,ffn:this.ffn,eps:this.EPS,theta:this.THETA,lc:this.LC,vocab:this.vocab}}embedsFor(n){let t=this.D,e=new Float32Array(n.length*t);for(let a=0;a<n.length;a++)e.set(this.embedRow(n[a]),a*t);return e}async logitsGpu(n,t,e){return this.pos=t+n.length,this.engine.lfm2LogitsGpu(this.embedsFor(n),n.length,this.cfg(),this.rLayers,this.g.get("head"),this.tokNormGpu,t,e)}async topKGpu(n,t,e,a,s,i=40){return this.pos=t+n.length,this.engine.lfm2TopKGpu(this.embedsFor(n),n.length,this.cfg(),this.rLayers,this.g.get("head"),this.tokNormGpu,t,e,a,s,i)}async prefillGpu(n,t,e){this.pos=t+n.length,await this.engine.lfm2PrefillGpu(this.embedsFor(n),n.length,this.cfg(),this.rLayers,this.tokNormGpu,t,e)}decodePetit(n,t,e){switch(e.dtype){case"f32":return Oi(t,e.nElems);case"f16":return Mi(t,e.nElems);case"q8":return he(Te(t,e.nElems));case"q4":return be(Se(t,e.nElems));case"q3":return Qe(Ee(t,e.nElems));default:throw new Error(`LFM2 : dtype \xAB ${e.dtype} \xBB non support\xE9 pour ${n}`)}}up(n){return this.engine.uploadGpuRaw(new Uint8Array(n.buffer,n.byteOffset,n.byteLength))}up32(n){return this.engine.uploadGpuRaw(new Uint8Array(n.buffer,n.byteOffset,n.byteLength))}upI8(n){return this.engine.uploadGpuRaw(new Uint8Array(n.buffer,n.byteOffset,n.byteLength))}unload(){for(let n of this.g.values())for(let t of["nib","sc","mn","codes"])n[t]?.destroy?.();for(let n of this.normBufs)n?.destroy?.();this.normBufs=[],this.rLayers=[],this.tokNormGpu=null,this.engine.clearLfm2State?.(),this.g.clear(),this.w.clear()}reset(){this.pos=0,this.state=Array.from({length:this.NL},(n,t)=>this.convLayer[t]?{conv:new Float32Array((this.LC-1)*this.D)}:{K:[],V:[]})}async gemm(n,t){let e=this.g.get(n);if(!e){let a=this.w.get(n==="head"?"token_embd.weight":n),s=a.length/t.length,i=new Float32Array(s);for(let u=0;u<s;u++){let o=0,c=u*t.length;for(let l=0;l<t.length;l++)o+=a[c+l]*t[l];i[u]=o}return i}return e.kind==="q8"?this.engine.matmulQ8(t,e.codes,e.sc,1,e.IN,e.OUT):e.kind==="q3"?this.engine.matmulQ3(t,e.lo,e.hi,e.sc,e.mn,1,e.IN,e.OUT):this.engine.matmulQ4(t,e.nib,e.sc,e.mn,1,e.IN,e.OUT)}embedRow(n){let t=this.D;if(this.embedDtype==="f16")return Mi(this.embedBytes.subarray(n*t*2,n*t*2+t*2),t);if(this.embedDtype==="f32")return Oi(this.embedBytes.subarray(n*t*4,n*t*4+t*4),t);if(this.embedDtype==="q8"){let o=this.vocab*t,c=t/32,l=new Int8Array(this.embedBytes.buffer,this.embedBytes.byteOffset+n*t,t),f=this.embedBytes.subarray(o+n*c*2,o+n*c*2+c*2),d=new DataView(f.buffer,f.byteOffset,f.byteLength),p=new Float32Array(t);for(let m=0;m<c;m++){let g=xe(d.getUint16(m*2,!0));for(let h=0;h<32;h++)p[m*32+h]=l[m*32+h]*g}return p}let e=this.vocab*t,a=t/32,s=e/2,i=e/2+e/32*2,u=new Uint8Array(t/2+a*2*2);return u.set(this.embedBytes.subarray(n*t/2,n*t/2+t/2),0),u.set(this.embedBytes.subarray(s+n*a*2,s+n*a*2+a*2),t/2),u.set(this.embedBytes.subarray(i+n*a*2,i+n*a*2+a*2),t/2+a*2),be(Se(u,t))}rope(n,t,e){let a=this.HD,s=n.slice();for(let i=0;i<t;i++){let u=i*a;for(let o=0;o<a/2;o++){let c=Math.pow(this.THETA,-2*o/a),l=Math.cos(e*c),f=Math.sin(e*c),d=n[u+o],p=n[u+o+a/2];s[u+o]=d*l-p*f,s[u+o+a/2]=d*f+p*l}}return s}async forwardToken(n){let t=this.D,e=this.pos++,a=this.embedRow(n);for(let s=0;s<this.NL;s++){let i=`blk.${s}.`,u=this.state[s],o=Ct(a,this.w.get(i+"attn_norm.weight"),t,this.EPS),c;if(this.convLayer[s]){let m=await this.gemm(i+"shortconv.in_proj.weight",o),g=await this.engine.lfm2ShortConv(m,u.conv,this.w.get(i+"shortconv.conv.weight"),t,this.LC);u.conv=g.state,c=await this.gemm(i+"shortconv.out_proj.weight",g.out)}else{let m=await this.gemm(i+"attn_q.weight",o),g=await this.gemm(i+"attn_k.weight",o),h=await this.gemm(i+"attn_v.weight",o),b=this.w.get(i+"attn_q_norm.weight"),v=this.w.get(i+"attn_k_norm.weight");for(let x=0;x<this.NH;x++)m.set(Ct(m.slice(x*this.HD,(x+1)*this.HD),b,this.HD,this.EPS),x*this.HD);for(let x=0;x<this.NKV;x++)g.set(Ct(g.slice(x*this.HD,(x+1)*this.HD),v,this.HD,this.EPS),x*this.HD);m=this.rope(m,this.NH,e),g=this.rope(g,this.NKV,e),u.K.push(g),u.V.push(h);let w=new Float32Array(this.NH*this.HD),y=u.K.length,_=1/Math.sqrt(this.HD),G=this.NH/this.NKV;for(let x=0;x<this.NH;x++){let k=Math.floor(x/G),A=x*this.HD,U=k*this.HD,P=new Float32Array(y),S=-1e30;for(let q=0;q<y;q++){let B=0;for(let M=0;M<this.HD;M++)B+=m[A+M]*u.K[q][U+M];P[q]=B*_,P[q]>S&&(S=P[q])}let F=0;for(let q=0;q<y;q++)P[q]=Math.exp(P[q]-S),F+=P[q];for(let q=0;q<y;q++){let B=P[q]/F;for(let M=0;M<this.HD;M++)w[A+M]+=B*u.V[q][U+M]}}c=await this.gemm(i+"attn_output.weight",w)}for(let m=0;m<t;m++)a[m]+=c[m];let l=Ct(a,this.w.get(i+"ffn_norm.weight"),t,this.EPS),f=await this.gemm(i+"ffn_gate.weight",l),d=await this.gemm(i+"ffn_up.weight",l);for(let m=0;m<f.length;m++)f[m]=Kl(f[m])*d[m];let p=await this.gemm(i+"ffn_down.weight",f);for(let m=0;m<t;m++)a[m]+=p[m]}return a=Ct(a,this.w.get("token_embd_norm.weight"),t,this.EPS),this.gemm("head",a)}async classify(n,t){let e=this.tok.encode(n),a;if(this.residentAvailable())a=await this.locked(()=>this.feedThen(e,0,"cls",(i,u)=>this.logitsGpu(i,u,"cls")));else{this.reset();for(let i of e)a=await this.forwardToken(i)}let s=t.map(i=>{let u=this.tok.encode(i);return{label:i,logit:a[u[1]??u[0]]}}).sort((i,u)=>u.logit-i.logit);return{label:s[0].label,scores:s}}banTools(n){for(let t of ct.TOOL_BAN)t<n.length&&(n[t]=-1e30);return n}sampleTok(n,t,e){let{temperature:a=.8,topK:s=40,repeatPenalty:i=1.3}=e,u=new Set(t),o=[];for(let d=0;d<n.length;d++){let p=n[d];u.has(d)&&(p=p>0?p/i:p*i),o.push({i:d,v:p})}o.sort((d,p)=>p.v-d.v),o.length=s;let c=o[0].v,l=0;for(let d of o)d.p=Math.exp((d.v-c)/a),l+=d.p;let f=Math.random()*l;for(let d of o)if(f-=d.p,f<=0)return d.i;return o[0].i}async generate(n,t,e,a,s){this.reset();let i=this.tok.encode(n),u;for(let c of i)u=await this.forwardToken(c);let o=[];for(let c=0;c<t&&!a?.();c++){this.banTools(u);let l;if(s?.sample)l=this.sampleTok(u,o.slice(-64),s);else{l=0;for(let f=1;f<u.length;f++)u[f]>u[l]&&(l=f)}if(this.stops.has(l))break;o.push(l),e&&e(this.tok.decode(o)),u=await this.forwardToken(l)}return o.length?this.tok.decode(o):""}locked(n){let t=this.residentLock.then(n,n);return this.residentLock=t.catch(()=>{}),t}async feedThen(n,t,e,a,s){let i=0;for(;;){if(s?.())return null;let u=Math.min(i+ct.PREFILL_CHUNK,n.length),o=n.slice(i,u);if(u<n.length)await this.prefillGpu(o,t+i,e);else return a(o,t+i);i=u}}pickFromTopK(n,t){let e=[],a=[];for(let d=0;d<n.ids.length;d++)if(!ct.TOOL_BAN.includes(n.ids[d])){if(n.vals[d]<=-3e38)break;e.push(n.ids[d]),a.push(n.vals[d])}if(!e.length)return n.ids[0];if(!t?.sample)return e[0];let{temperature:s=.8,topK:i=40}=t,u=Math.min(i,e.length),o=a[0],c=0,l=new Array(u);for(let d=0;d<u;d++)l[d]=Math.exp((a[d]-o)/s),c+=l[d];let f=Math.random()*c;for(let d=0;d<u;d++)if(f-=l[d],f<=0)return e[d];return e[0]}async generateResident(n,t,e,a,s){return this.residentAvailable()?this.locked(async()=>{let u=s?.repeatPenalty??(s?.sample?1.3:1),o=this.tok.encode(n),c=await this.feedThen(o,0,"gen",(d,p)=>this.topKGpu(d,p,"gen",[],1,48),a);if(!c)return"";let l=o.length,f=[];for(let d=0;d<t&&!a?.();d++){let p=this.pickFromTopK(c,s);if(this.stops.has(p))break;f.push(p),e&&e(this.tok.decode(f)),c=await this.topKGpu([p],l,"gen",u!==1?[...new Set(f.slice(-64))]:[],u,48),l++}return f.length?this.tok.decode(f):""}):this.generate(n,t,e,a,s)}};ct.TOOL_BAN=[8,10,12],ct.PREFILL_CHUNK=128;or=ct});function jl(r){let n=[];for(let t=0;t<r.length;t++){let e=r[t];if(e==="\\"&&t+1<r.length){let s=r[t+1];if(s==="x"){n.push(parseInt(r.substr(t+2,2),16)&255),t+=3;continue}if(s==="t"){n.push(9),t++;continue}if(s==="n"){n.push(10),t++;continue}if(s==="r"){n.push(13),t++;continue}if(s==="0"){n.push(0),t++;continue}if(s==="\\"){n.push(92),t++;continue}if(s==="'"){n.push(39),t++;continue}if(s==='"'){n.push(34),t++;continue}n.push(92);continue}let a=e.codePointAt(0);if(a<128)n.push(a);else for(let s of new TextEncoder().encode(e))n.push(s)}return new Uint8Array(n)}var ur,Ti=V(()=>{"use strict";ur=class{constructor(n,t=0){this.root={next:new Map};this.idToBytes=[];this.vocabSize=n.length,this.eosId=t;for(let e=0;e<n.length;e++){let a=jl(n[e]);if(this.idToBytes[e]=a,e===0||a.length===0)continue;let s=this.root;for(let i of a){let u=s.next.get(i);u||(u={next:new Map},s.next.set(i,u)),s=u}s.id=e}}encode(n){let t=new TextEncoder().encode(n),e=[],a=0;for(;a<t.length;){let s=this.root,i=-1,u=0,o=0;for(let c=a;c<t.length;c++){let l=s.next.get(t[c]);if(!l)break;s=l,o++,l.id!==void 0&&(i=l.id,u=o)}i<0&&(i=t[a]+1,u=1),e.push(i),a+=u}return e}decode(n){let t=[];for(let e of n){if(e===this.eosId)continue;let a=this.idToBytes[e];if(a)for(let s of a)t.push(s)}return new TextDecoder("utf-8",{fatal:!1}).decode(new Uint8Array(t))}}});function tn(r,n){let t=new DataView(r.buffer,r.byteOffset,r.byteLength),e=new Float32Array(n);for(let a=0;a<n;a++)e[a]=xe(t.getUint16(a*2,!0));return e}function rn(r,n){let t=new DataView(r.buffer,r.byteOffset,r.byteLength),e=new Float32Array(n);for(let a=0;a<n;a++)e[a]=t.getFloat32(a*4,!0);return e}function Ye(r,n,t,e){let a=new Float32Array(e);for(let s=0;s<e;s++){let i=0,u=s*t;for(let o=0;o<t;o++)i+=r[u+o]*n[o];a[s]=i}return a}function lr(r,n,t,e,a=1e-5){let s=0;for(let c=0;c<e;c++)s+=r[c];s/=e;let i=0;for(let c=0;c<e;c++){let l=r[c]-s;i+=l*l}i/=e;let u=1/Math.sqrt(i+a),o=new Float32Array(e);for(let c=0;c<e;c++)o[c]=(r[c]-s)*u*n[c]+t[c];return o}var cr,lt,Tt,Ri=V(()=>{"use strict";wt();ot();ut();vt();Ti();cr=r=>1/(1+Math.exp(-r));lt=class lt{constructor(n,t,e){this.engine=n;this.manifest=t;this.raw=e;this.w=new Map;this.g=new Map;this.rLayers=[];this.rNorms=null;this.normBufs=[];this.residentLock=Promise.resolve()}isBigProj(n){return/\.(time_mix_(receptance|key|value|output)|channel_mix_(key|value))\.weight$/.test(n)}async load(n){let t=this.manifest.arch;this.D=t.d,this.H=t.rwkv.headSize,this.NH=this.D/this.H,this.NL=t.blockCount,this.vocab=t.vocab,this.tok=new ur(n,0);for(let[e,a]of Object.entries(this.manifest.tensors)){if(e==="token_embd.weight"){this.embedBytes=await this.raw(e),this.embedDtype=a.dtype;continue}let s=await this.raw(e);if(e==="output.weight"){if(a.dtype==="q4"){let i=Se(s,a.nElems);this.g.set(e,{kind:"q4",nib:this.engine.uploadGpuRaw(i.nibbles),sc:this.up(i.scales),mn:this.up(i.mins),IN:this.D,OUT:this.vocab})}else if(a.dtype==="q3"){let i=Ee(s,a.nElems);this.g.set(e,{kind:"q3",q3:!0,lo:this.up32(i.lo),hi:this.up32(i.hi),sc:this.up(i.scales),mn:this.up(i.mins),IN:this.D,OUT:this.vocab})}else if(a.dtype==="q8"){let i=Te(s,a.nElems);this.g.set(e,{kind:"q8",codes:this.upI8(i.codes),sc:this.up(i.scales),IN:this.D,OUT:this.vocab})}else this.w.set(e,a.dtype==="f32"?rn(s,a.nElems):tn(s,a.nElems));continue}if(this.isBigProj(e)&&(a.dtype==="q3"||a.dtype==="q4"||a.dtype==="q8")){let i=a.shape[0],u=a.nElems/i;if(a.dtype==="q3"){let o=Ee(s,a.nElems);this.g.set(e,{kind:"q3",q3:!0,lo:this.up32(o.lo),hi:this.up32(o.hi),sc:this.up(o.scales),mn:this.up(o.mins),IN:i,OUT:u})}else if(a.dtype==="q8"){let o=Te(s,a.nElems);this.g.set(e,{kind:"q8",codes:this.upI8(o.codes),sc:this.up(o.scales),IN:i,OUT:u})}else{let o=Se(s,a.nElems);this.g.set(e,{kind:"q4",nib:this.engine.uploadGpuRaw(o.nibbles),sc:this.up(o.scales),mn:this.up(o.mins),IN:i,OUT:u})}}else this.w.set(e,a.dtype==="f32"?rn(s,a.nElems):a.dtype==="f16"?tn(s,a.nElems):a.dtype==="q3"?Qe(Ee(s,a.nElems)):a.dtype==="q8"?he(Te(s,a.nElems)):be(Se(s,a.nElems)))}this.buildResidentLayers(),this.reset()}buildResidentLayers(){try{let n=e=>{let a=this.w.get(e);if(!a)throw new Error(`r\xE9sident : tenseur manquant ${e}`);let s=this.engine.uploadGpu(a);return this.normBufs.push(s),s};this.rNorms={tokW:n("token_embd_norm.weight"),tokB:n("token_embd_norm.bias"),outW:n("output_norm.weight"),outB:n("output_norm.bias")};let t=[];for(let e=0;e<this.NL;e++){let a=`blk.${e}.`,s=(g,h)=>{let b=this.w.get(a+g);if(!b)throw new Error(`r\xE9sident : ${a}${g} manquant`);return b.length/h},i=this.w.get(a+"time_mix_ln.weight"),u=this.w.get(a+"time_mix_ln.bias");if(!i||!u)throw new Error(`r\xE9sident : ${a}time_mix_ln manquant`);let o=new Float32Array(2*this.D);o.set(i,0),o.set(u,this.D);let c=this.engine.uploadGpu(o);this.normBufs.push(c);let l=g=>{let h=this.g.get(a+g);if(!h)throw new Error(`r\xE9sident : ${a}${g} non quantifi\xE9e GPU`);return h},f=s("time_mix_w1.weight",this.D),d=s("time_mix_a1.weight",this.D),p=s("time_mix_g1.weight",this.D),m={attnNormW:n(a+"attn_norm.weight"),attnNormB:n(a+"attn_norm.bias"),attnNorm2W:n(a+"attn_norm_2.weight"),attnNorm2B:n(a+"attn_norm_2.bias"),lerpFused:n(a+"time_mix_lerp_fused.weight"),lerpK:n(a+"channel_mix_lerp_k.weight"),w0:n(a+"time_mix_w0.weight"),w1:n(a+"time_mix_w1.weight"),w2:n(a+"time_mix_w2.weight"),rw:f,a0:n(a+"time_mix_a0.weight"),a1:n(a+"time_mix_a1.weight"),a2:n(a+"time_mix_a2.weight"),ra:d,g1:n(a+"time_mix_g1.weight"),g2:n(a+"time_mix_g2.weight"),rg:p,kk:n(a+"time_mix_k_k.weight"),ka:n(a+"time_mix_k_a.weight"),rk:n(a+"time_mix_r_k.weight"),lnWB:c,R:l("time_mix_receptance.weight"),K:l("time_mix_key.weight"),V:l("time_mix_value.weight"),O:l("time_mix_output.weight"),cmK:l("channel_mix_key.weight"),cmV:l("channel_mix_value.weight"),ffn:this.g.get(a+"channel_mix_key.weight").OUT};e>0&&(m.rv=s("time_mix_v1.weight",this.D),m.v0=n(a+"time_mix_v0.weight"),m.v1=n(a+"time_mix_v1.weight"),m.v2=n(a+"time_mix_v2.weight")),t.push(m)}this.rLayers=t}catch(n){console.warn("[rwkv] chemin r\xE9sident indisponible (montage) : repli forwardToken JS+readback.",n),this.rLayers=[],this.rNorms=null}}residentAvailable(){let n=this.engine;return n.rwkvResidentOk!==!1&&n.rwkvWkv7Ok!==!1&&!!this.g.get("output.weight")&&this.rLayers.length===this.NL&&!!this.rNorms}cfg(){return{D:this.D,H:this.H,NH:this.NH,vocab:this.vocab}}embedsFor(n){let t=this.D,e=new Float32Array(n.length*t);for(let a=0;a<n.length;a++)e.set(this.embedRow(n[a]),a*t);return e}async prefillGpu(n,t,e){for(let a=0;a<n.length;a+=lt.PREFILL_CHUNK){let s=n.slice(a,a+lt.PREFILL_CHUNK);await this.engine.rwkvPrefillGpu(this.embedsFor(s),s.length,this.cfg(),this.rLayers,this.rNorms,t+a,e)}}locked(n){let t=this.residentLock.then(n,n);return this.residentLock=t.catch(()=>{}),t}async feedThen(n,t,e,a){let s=n.length>lt.PREFILL_CHUNK?n.slice(0,n.length-lt.PREFILL_CHUNK):[];return s.length&&await this.prefillGpu(s,t,e),a(n.slice(s.length),t+s.length)}async logitsGpu(n,t,e){return this.feedThen(n,t,e,(a,s)=>this.engine.rwkvLogitsGpu(this.embedsFor(a),a.length,this.cfg(),this.rLayers,this.g.get("output.weight"),this.rNorms,s,e))}async topKGpu(n,t,e,a,s,i=40){return this.feedThen(n,t,e,(u,o)=>this.engine.rwkvTopKGpu(this.embedsFor(u),u.length,this.cfg(),this.rLayers,this.g.get("output.weight"),this.rNorms,o,e,a,s,i))}up(n){return this.engine.uploadGpuRaw(new Uint8Array(n.buffer,n.byteOffset,n.byteLength))}up32(n){return this.engine.uploadGpuRaw(new Uint8Array(n.buffer,n.byteOffset,n.byteLength))}upI8(n){return this.engine.uploadGpuRaw(new Uint8Array(n.buffer,n.byteOffset,n.byteLength))}reset(){this.state=Array.from({length:this.NL},()=>({S:Array.from({length:this.NH},()=>new Float32Array(this.H*this.H)),tm:new Float32Array(this.D),cm:new Float32Array(this.D)}))}unload(){for(let n of this.g.values())for(let t of["nib","sc","mn","codes","lo","hi"])n[t]?.destroy?.();for(let n of this.normBufs)n?.destroy?.();this.normBufs=[],this.rLayers=[],this.rNorms=null,this.engine.clearRwkvState?.(),this.g.clear(),this.w.clear()}async gemm(n,t){let e=this.g.get(n);if(!e){let a=this.w.get(n);return Ye(a,t,t.length,a.length/t.length)}return e.kind==="q3"?this.engine.matmulQ3(t,e.lo,e.hi,e.sc,e.mn,1,e.IN,e.OUT):e.kind==="q8"?this.engine.matmulQ8(t,e.codes,e.sc,1,e.IN,e.OUT):this.engine.matmulQ4(t,e.nib,e.sc,e.mn,1,e.IN,e.OUT)}embedRow(n){let t=this.D;if(this.embedDtype==="f16")return tn(this.embedBytes.subarray(n*t*2,n*t*2+t*2),t);if(this.embedDtype==="f32")return rn(this.embedBytes.subarray(n*t*4,n*t*4+t*4),t);if(this.embedDtype==="q8"){let c=this.vocab*t,l=t/32,f=new Int8Array(this.embedBytes.buffer,this.embedBytes.byteOffset+n*t,t),d=this.embedBytes.subarray(c+n*l*2,c+n*l*2+l*2),p=new DataView(d.buffer,d.byteOffset,d.byteLength),m=new Float32Array(t);for(let g=0;g<l;g++){let h=xe(p.getUint16(g*2,!0));for(let b=0;b<32;b++)m[g*32+b]=f[g*32+b]*h}return m}let e=this.vocab*t,a=t/32,s=0,i=e/2,u=e/2+e/32*2,o=new Uint8Array(t/2+a*2*2);return o.set(this.embedBytes.subarray(s+n*t/2,s+n*t/2+t/2),0),o.set(this.embedBytes.subarray(i+n*a*2,i+n*a*2+a*2),t/2),o.set(this.embedBytes.subarray(u+n*a*2,u+n*a*2+a*2),t/2+a*2),be(Se(o,t))}async timeMix(n,t,e,a){let s=this.D,i=this.H,u=this.NH,o=`blk.${n}.`,c=j=>this.w.get(o+j),l=new Float32Array(s);for(let j=0;j<s;j++)l[j]=e.tm[j]-t[j];e.tm=t.slice();let f=c("time_mix_lerp_fused.weight"),d=j=>{let Q=new Float32Array(s);for(let R=0;R<s;R++)Q[R]=t[R]+l[R]*f[j*s+R];return Q},[p,m,g,h,b,v]=[d(0),d(1),d(2),d(3),d(4),d(5)],w=await this.gemm(o+"time_mix_receptance.weight",p),y=await this.gemm(o+"time_mix_key.weight",g),_=await this.gemm(o+"time_mix_value.weight",h),G=Ye(c("time_mix_w1.weight"),m,s,c("time_mix_w1.weight").length/s);for(let j=0;j<G.length;j++)G[j]=Math.tanh(G[j]);let x=Ye(c("time_mix_w2.weight"),G,G.length,s),k=c("time_mix_w0.weight"),A=new Float32Array(s);for(let j=0;j<s;j++)A[j]=Math.exp(-.606531*cr(k[j]+x[j]));let U=c("time_mix_a1.weight"),P=Ye(c("time_mix_a2.weight"),Ye(U,b,s,U.length/s),U.length/s,s),S=c("time_mix_a0.weight"),F=new Float32Array(s);for(let j=0;j<s;j++)F[j]=cr(S[j]+P[j]);let q=c("time_mix_g1.weight"),B=Ye(q,v,s,q.length/s);for(let j=0;j<B.length;j++)B[j]=cr(B[j]);let M=Ye(c("time_mix_g2.weight"),B,B.length,s);if(n===0)a.vFirst=_.slice();else{let j=c("time_mix_v1.weight"),Q=Ye(c("time_mix_v2.weight"),Ye(j,h,s,j.length/s),j.length/s,s),R=c("time_mix_v0.weight");for(let L=0;L<s;L++)_[L]=_[L]+(a.vFirst[L]-_[L])*cr(R[L]+Q[L])}let O=c("time_mix_k_k.weight"),T=c("time_mix_k_a.weight"),D=new Float32Array(s);for(let j=0;j<s;j++)D[j]=y[j]*O[j];for(let j=0;j<u;j++){let Q=0;for(let R=0;R<i;R++){let L=D[j*i+R];Q+=L*L}Q=Math.sqrt(Q)||1e-12;for(let R=0;R<i;R++)D[j*i+R]/=Q}let C=new Float32Array(s);for(let j=0;j<s;j++)C[j]=y[j]*(1+(F[j]-1)*T[j]);let H=new Float32Array(s);for(let j=0;j<u;j++){let Q=j*i,R=e.S[j];for(let L=0;L<i;L++){let z=0;for(let E=0;E<i;E++)z+=-D[Q+E]*R[L*i+E];let N=0,K=_[Q+L];for(let E=0;E<i;E++){let W=A[Q+E]*R[L*i+E]+K*C[Q+E]+D[Q+E]*F[Q+E]*z;R[L*i+E]=W,N+=w[Q+E]*W}H[Q+L]=N}}let $=c("time_mix_ln.weight"),ne=c("time_mix_ln.bias"),ae=c("time_mix_r_k.weight"),ie=new Float32Array(s);for(let j=0;j<u;j++){let Q=j*i,R=0;for(let N=0;N<i;N++)R+=H[Q+N];R/=i;let L=0;for(let N=0;N<i;N++){let K=H[Q+N]-R;L+=K*K}L/=i;let z=1/Math.sqrt(L+64e-5);for(let N=0;N<i;N++)ie[Q+N]=(H[Q+N]-R)*z*$[Q+N]+ne[Q+N]}for(let j=0;j<u;j++){let Q=j*i,R=0;for(let L=0;L<i;L++)R+=w[Q+L]*C[Q+L]*ae[Q+L];for(let L=0;L<i;L++)ie[Q+L]+=R*_[Q+L]}let ue=new Float32Array(s);for(let j=0;j<s;j++)ue[j]=ie[j]*M[j];return this.gemm(o+"time_mix_output.weight",ue)}async channelMix(n,t,e){let a=this.D,s=`blk.${n}.`,i=this.w.get(s+"channel_mix_lerp_k.weight"),u=new Float32Array(a);for(let l=0;l<a;l++)u[l]=e.cm[l]-t[l];e.cm=t.slice();let o=new Float32Array(a);for(let l=0;l<a;l++)o[l]=t[l]+u[l]*i[l];let c=await this.gemm(s+"channel_mix_key.weight",o);for(let l=0;l<c.length;l++)c[l]=c[l]>0?c[l]*c[l]:0;return this.gemm(s+"channel_mix_value.weight",c)}async forwardToken(n){let t=this.D,e={vFirst:null},a=this.embedRow(n);a=lr(a,this.w.get("token_embd_norm.weight"),this.w.get("token_embd_norm.bias"),t);for(let s=0;s<this.NL;s++){let i=this.state[s],u=`blk.${s}.`,o=await this.timeMix(s,lr(a,this.w.get(u+"attn_norm.weight"),this.w.get(u+"attn_norm.bias"),t),i,e);for(let l=0;l<t;l++)a[l]+=o[l];let c=await this.channelMix(s,lr(a,this.w.get(u+"attn_norm_2.weight"),this.w.get(u+"attn_norm_2.bias"),t),i);for(let l=0;l<t;l++)a[l]+=c[l]}return a=lr(a,this.w.get("output_norm.weight"),this.w.get("output_norm.bias"),t),this.gemm("output.weight",a)}async classify(n,t){let e=this.tok.encode(n),a;if(this.residentAvailable())a=await this.locked(()=>this.logitsGpu(e,0,"cls"));else{this.reset();for(let i of e)a=await this.forwardToken(i)}let s=t.map(i=>({label:i,logit:a[this.tok.encode(" "+i)[0]]})).sort((i,u)=>u.logit-i.logit);return{label:s[0].label,scores:s}}sampleTok(n,t,e){let{temperature:a=.8,topK:s=40,repeatPenalty:i=1.3}=e,u=new Set(t),o=[];for(let d=0;d<n.length;d++){let p=n[d];u.has(d)&&(p=p>0?p/i:p*i),o.push({i:d,v:p})}o.sort((d,p)=>p.v-d.v),o.length=s;let c=o[0].v,l=0;for(let d of o)d.p=Math.exp((d.v-c)/a),l+=d.p;let f=Math.random()*l;for(let d of o)if(f-=d.p,f<=0)return d.i;return o[0].i}async generate(n,t,e,a,s){this.reset();let i=this.tok.encode(n),u;for(let c of i)u=await this.forwardToken(c);let o=[];for(let c=0;c<t&&!a?.();c++){let l;if(s?.sample)l=this.sampleTok(u,o.slice(-64),s);else{l=0;for(let f=1;f<u.length;f++)u[f]>u[l]&&(l=f)}if(l===0)break;o.push(l),e&&e(this.tok.decode(o)),u=await this.forwardToken(l)}return this.tok.decode(o)}pickFromTopK(n,t){if(!t?.sample)return n.ids[0];let{temperature:e=.8,topK:a=40}=t,s=Math.min(a,n.ids.length);for(;s>1&&n.vals[s-1]<=-3e38;)s--;let i=n.vals[0],u=0,o=new Array(s);for(let l=0;l<s;l++)o[l]=Math.exp((n.vals[l]-i)/e),u+=o[l];let c=Math.random()*u;for(let l=0;l<s;l++)if(c-=o[l],c<=0)return n.ids[l];return n.ids[0]}async generateResident(n,t,e,a,s){return this.residentAvailable()?this.locked(async()=>{let u=s?.repeatPenalty??(s?.sample?1.3:1),o=this.tok.encode(n),c=await this.topKGpu(o,0,"gen",[],1,48),l=o.length,f=[];for(let d=0;d<t&&!a?.();d++){let p=this.pickFromTopK(c,s);if(p===0)break;f.push(p),e&&e(this.tok.decode(f)),c=await this.topKGpu([p],l,"gen",u!==1?[...new Set(f.slice(-64))]:[],u,48),l++}return this.tok.decode(f)}):this.generate(n,t,e,a,s)}};lt.PREFILL_CHUNK=32;Tt=lt});function yt(r){if(!r.length)return null;let n=1/0,t=0,e=0;for(let a of r)n=Math.min(n,a.offset),t=Math.max(t,a.offset+a.bytes),e+=a.bytes;return t-n>64<<20||t-n>e*1.5?null:{start:n,end:t}}function Li(r){let n=[];for(let t=0;t<r.bytes;t+=Ke)n.push({off:r.offset+t,len:Math.min(Ke,r.bytes-t)});return n}function nn(r,n){let t=new Map;for(let s of Object.keys(r)){let i=s.match(/^blk\.(\d+)\./);if(!i)continue;let u=t.get(i[1]);u||t.set(i[1],u=[]),u.push(s)}let e=new Map,a=new Map;return async s=>{let i=r[s];if(!i)throw new Error(`tenseur absent : ${s}`);let u=s.match(/^blk\.(\d+)\./),o=u?t.get(u[1]):void 0,c=o?yt(o.map(h=>r[h])):null;if(!u||!o||!c)return n.bytes(i.offset,i.bytes);let l=u[1],f=e.get(l);f||(f=n.bytes(c.start,c.end-c.start).then(h=>({start:c.start,bytes:h})),e.set(l,f),a.set(l,o.length));let{start:d,bytes:p}=await f,m=p.subarray(i.offset-d,i.offset-d+i.bytes),g=(a.get(l)??1)-1;return g<=0?(e.delete(l),a.delete(l),new Uint8Array(m)):(a.set(l,g),m)}}var Ei,Ke,kt=V(()=>{"use strict";Ei=new Set(["per_layer_token_embd.weight"]),Ke=4<<20});function an(r){return r==="llama"||r==="mistral3"||r==="smollm3"}var Di=V(()=>{"use strict"});function Wl(r){return r instanceof Blob?{bytes:async(n,t)=>new Uint8Array(await r.slice(n,n+t).arrayBuffer())}:r}var fe,_e,tt=V(()=>{"use strict";Ie();kt();Di();ot();ut();wt();Bt();Ve();Be();kt();fe=class fe{constructor(n,t,e){this.rawCache=new Map;this.layerSpan=new Map;this.weightPrecision="f32";this.precOverrides=null;this.layerCache=new Map;this.layerGpuCache=new Map;this.finalNormGpu=null;this.projQ8=null;this.projVocab=0;this.visionSegments=[];this.engine=n,this.source=Wl(t),this.manifest=e,this.weightPrecision=this.nativePrecision}get nativePrecision(){let n=this.manifest.tensors["blk.0.attn_q.weight"];return n?.type==="Q4W"?"q4":n?.type==="Q8W"?"q8":n?.type==="Q3W"?"q3":this.supportsQ8?"q8":this.engine?.hasF16?"f16":"f32"}get isMixedNative(){let n=this.manifest.tensors["blk.0.attn_q.weight"]?.type,t=this.manifest.tensors["blk.0.ffn_gate.weight"]?.type;return(n==="Q4W"||n==="Q8W")&&(t==="Q4W"||t==="Q8W")&&n!==t}get loaded(){return this.manifest!==null}async loadManifest(){return this.manifest}async rawTensor(n){let t=this.rawCache.get(n);if(t)return t;let e=this.manifest.tensors[n];if(!e)throw new Error("tensor absent du manifeste: "+n);let a=await this.source.bytes(e.offset,e.bytes);return this.cacheRaw(n,a)}cacheRaw(n,t){let e=this.maybeUnpermuteLlamaQk(n,t);return this.rawCache.set(n,e),e}maybeUnpermuteLlamaQk(n,t){if(!fe.unpermOn||fe.ropeNormOn&&an(this.manifest.arch)||!["llama","mistral3","smollm3"].includes(this.manifest.arch))return t;let e=n.endsWith(".attn_q.weight"),a=n.endsWith(".attn_k.weight");if(!e&&!a)return t;let{nHeads:s,nKvHeads:i,headDim:u}=this.manifest.config,o=this.manifest.tensors[n];if(o.type==="Q8W"||o.type==="Q4W"||o.type==="Q3W")throw new Error("BRIK d\u2019un mod\xE8le llama non support\xE9 (lignes Q/K permut\xE9es) : charger le GGUF directement.");let c=e?s:i,l=c*u,f=o.bytes/l;if(!Number.isInteger(f))throw new Error(`${n} : lignes non uniformes (${o.bytes} o / ${l} lignes). D\xE9-permutation impossible.`);let d=u/2,p=new Uint8Array(t.byteLength);for(let m=0;m<c;m++){let g=m*u;for(let h=0;h<d;h++)p.set(t.subarray((g+2*h)*f,(g+2*h+1)*f),(g+h)*f),p.set(t.subarray((g+2*h+1)*f,(g+2*h+2)*f),(g+d+h)*f)}return p}ensureLayerSpan(n){let t=this.layerSpan.get(n);return t||(t=this.fetchLayerSpan(n).catch(()=>{this.layerSpan.delete(n)}),this.layerSpan.set(n,t)),t}async fetchLayerSpan(n){let t=`blk.${n}.`,e=Object.entries(this.manifest.tensors).filter(([i])=>i.startsWith(t)),a=yt(e.map(([,i])=>i));if(!a)return;let s=await this.source.bytes(a.start,a.end-a.start);for(let[i,u]of e)this.rawCache.has(i)||this.cacheRaw(i,s.subarray(u.offset-a.start,u.offset-a.start+u.bytes))}async debugTensorF32(n,t=!1){if(!t)return this.dequant(n);let e=fe.unpermOn,a=this.rawCache.has(n),s=this.rawCache.get(n);try{return fe.unpermOn=!1,this.rawCache.delete(n),await this.dequant(n)}finally{fe.unpermOn=e,this.rawCache.delete(n),a&&s&&this.rawCache.set(n,s)}}async dequant(n){let t=this.manifest.tensors[n],e=await this.rawTensor(n);return this.engine.dequantizeByType(t.type,e,t.nElems)}async dequantGpu(n){let t=this.manifest.tensors[n],e=await this.rawTensor(n);return this.engine.dequantizeToGpu(t.type,e,t.nElems)}async dequantGpuF16(n){let t=this.manifest.tensors[n],e=await this.rawTensor(n);if(t.type==="F16")return this.engine.uploadGpuRawF16(e);let a=this.engine.dequantizeToGpu(t.type,e,t.nElems),s=this.engine.f32ToF16Gpu(a,t.nElems);return a.destroy?.(),s}async dequantGpuQ4(n){let t=this.manifest.tensors[n],e=await this.rawTensor(n);if(t.type!=="Q4W"){let s=this.engine.dequantizeToGpu(t.type,e,t.nElems),i=this.engine.f32ToQ4Gpu(s,t.nElems);return s.destroy?.(),i}let a=Se(e,t.nElems);return{nib:this.engine.uploadGpuRaw(a.nibbles),sc:this.engine.uploadGpuRaw(new Uint8Array(a.scales.buffer,a.scales.byteOffset,a.scales.byteLength)),mn:this.engine.uploadGpuRaw(new Uint8Array(a.mins.buffer,a.mins.byteOffset,a.mins.byteLength))}}async dequantGpuQ3(n){let t=this.manifest.tensors[n],e=await this.rawTensor(n);if(t.type!=="Q3W")return this.engine.dequantizeToGpu(t.type,e,t.nElems);let a=Ee(e,t.nElems);return{q3:!0,lo:this.engine.uploadGpuRaw(new Uint8Array(a.lo.buffer,a.lo.byteOffset,a.lo.byteLength)),hi:this.engine.uploadGpuRaw(new Uint8Array(a.hi.buffer,a.hi.byteOffset,a.hi.byteLength)),sc:this.engine.uploadGpuRaw(new Uint8Array(a.scales.buffer,a.scales.byteOffset,a.scales.byteLength)),mn:this.engine.uploadGpuRaw(new Uint8Array(a.mins.buffer,a.mins.byteOffset,a.mins.byteLength))}}async dequantGpuQ8(n){let t=this.manifest.tensors[n],e=await this.rawTensor(n);if(t.type==="Q4_K"&&this.engine.kqOk&&t.shape[0]%256===0)return this.engine.uploadKq("Q4_K",e);if(t.type==="PQ2_0"&&this.engine.pq2NativeOk&&t.shape[0]%128===0)return this.engine.uploadKq("PQ2_0",e);if(t.type!=="Q8W"){let s=this.engine.dequantizeToGpu(t.type,e,t.nElems),i=this.engine.f32ToQ8Gpu(s,t.nElems);return s.destroy?.(),i}let a=Te(e,t.nElems);return{codes:this.engine.uploadGpuRaw(new Uint8Array(a.codes.buffer,a.codes.byteOffset,a.codes.byteLength)),sc:this.engine.uploadGpuRaw(new Uint8Array(a.scales.buffer,a.scales.byteOffset,a.scales.byteLength))}}static destroyWeight(n){if(n){if(n.kq){n.buf?.destroy?.();return}n.q3?(n.lo?.destroy?.(),n.hi?.destroy?.(),n.sc?.destroy?.(),n.mn?.destroy?.()):n.nib?(n.nib?.destroy?.(),n.sc?.destroy?.(),n.mn?.destroy?.()):n.codes?(n.codes?.destroy?.(),n.sc?.destroy?.()):n.destroy?.()}}get precision(){return this.weightPrecision}get supportsQ4(){let{d:n,ffn:t}=this.manifest.config;return n%32===0&&t%32===0}get supportsQ8(){return this.supportsQ4}get supportsQ3(){return this.supportsQ4}matPrecision(n){let t=this.weightPrecision;if((t==="q4"||t==="q8")&&this.precOverrides){for(let[e,a]of this.precOverrides)if(n.includes(e))return a}if(t===this.nativePrecision){let e=this.manifest.tensors[n]?.type;if(e==="Q4W")return"q4";if(e==="Q8W")return"q8";if(e==="Q3W")return"q3"}return t}setWeightPrecision(n){if(n!==this.weightPrecision){if((n==="q4"||n==="q8")&&!this.supportsQ4)throw new Error(`${n} indisponible : d ou ffn non multiple de 32`);for(let t of this.layerGpuCache.values())for(let e of Object.values(t))fe.destroyWeight(e);this.layerGpuCache.clear(),this.weightPrecision=n}}async layerWeights(n){let t=this.layerCache.get(n);if(t)return t;let e=`blk.${n}`,[a,s,i,u,o,c,l,f,d,p,m,g]=await Promise.all([this.dequant(`${e}.attn_norm.weight`),this.dequantGpu(`${e}.attn_q.weight`),this.dequantGpu(`${e}.attn_k.weight`),this.dequantGpu(`${e}.attn_v.weight`),this.dequantGpu(`${e}.attn_output.weight`),this.dequant(`${e}.ffn_norm.weight`),this.dequantGpu(`${e}.ffn_gate.weight`),this.dequantGpu(`${e}.ffn_up.weight`),this.dequantGpu(`${e}.ffn_down.weight`),this.dequant(`${e}.attn_q.bias`).catch(()=>{}),this.dequant(`${e}.attn_k.bias`).catch(()=>{}),this.dequant(`${e}.attn_v.bias`).catch(()=>{})]),[h,b,v,w]=await Promise.all([this.dequant(`${e}.post_attention_norm.weight`).catch(()=>{}),this.dequant(`${e}.post_ffw_norm.weight`).catch(()=>{}),this.dequant(`${e}.attn_q_norm.weight`).catch(()=>{}),this.dequant(`${e}.attn_k_norm.weight`).catch(()=>{})]),y={attnNorm:a,wq:s,wk:i,wv:u,wo:o,ffnNorm:c,wgate:l,wup:f,wdown:d,bq:p,bk:m,bv:g,postAttnNorm:h,postFfnNorm:b,qNorm:v,kNorm:w};return this.layerCache.set(n,y),y}async warmup(n){let{blockCount:t,d:e}=this.manifest.config,a=t+1;for(let s=0;s<t;s++)await this.layerWeightsGpu(s),n?.(s+1,a);await this.getFinalNormGpu(),await this.getRopeFactors(),await this.getProjectionQ8(e);try{await this.topKKV([0],0,"brimkern-warmup",[],1),this.reset()}catch(s){console.warn("[warmup] passe \xE0 blanc impossible. Le premier message paiera le transfert :",s)}n?.(a,a)}async layerWeightsGpu(n){let t=this.layerGpuCache.get(n);if(t)return t;await this.ensureLayerSpan(n);let e=`blk.${n}`,a=U=>this.engine.uploadGpu(U),i=this.weightPrecision==="f16",u=U=>{let P=this.matPrecision(U);return P==="q3"?this.dequantGpuQ3(U):P==="q4"?this.dequantGpuQ4(U):P==="q8"?this.dequantGpuQ8(U):P==="f16"?this.dequantGpuF16(U):this.dequantGpu(U)},[o,c,l,f,d,p,m,g,h,b,v,w]=await Promise.all([this.dequant(`${e}.attn_norm.weight`).then(a),u(`${e}.attn_q.weight`),u(`${e}.attn_k.weight`),u(`${e}.attn_v.weight`),u(`${e}.attn_output.weight`),this.dequant(`${e}.ffn_norm.weight`).then(a),u(`${e}.ffn_gate.weight`),u(`${e}.ffn_up.weight`),u(`${e}.ffn_down.weight`),this.dequant(`${e}.attn_q.bias`).then(a).catch(()=>{}),this.dequant(`${e}.attn_k.bias`).then(a).catch(()=>{}),this.dequant(`${e}.attn_v.bias`).then(a).catch(()=>{})]),[y,_,G,x]=await Promise.all([this.dequant(`${e}.post_attention_norm.weight`).then(a).catch(()=>{}),this.dequant(`${e}.post_ffw_norm.weight`).then(a).catch(()=>{}),this.dequant(`${e}.attn_q_norm.weight`).then(a).catch(()=>{}),this.dequant(`${e}.attn_k_norm.weight`).then(a).catch(()=>{})]),k={attnNorm:o,wq:c,wk:l,wv:f,wo:d,ffnNorm:p,wgate:m,wup:g,wdown:h,bq:b,bk:v,bv:w,postAttnNorm:y,postFfnNorm:_,qNorm:G,kNorm:x,matF16:i};this.layerGpuCache.set(n,k);let A=`blk.${n}.`;for(let U of this.rawCache.keys())U.startsWith(A)&&this.rawCache.delete(U);return this.layerSpan.delete(n),k}async getFinalNormGpu(){return this.finalNormGpu||(this.finalNormGpu=this.engine.uploadGpu(await this.dequant("output_norm.weight"))),this.finalNormGpu}async prewarmGpu(n){let{blockCount:t,d:e}=this.manifest.config,a=new Array(t).fill(0);for(let[o,c]of Object.entries(this.manifest.tensors)){let l=o.match(/^blk\.(\d+)\./);l&&(a[Number(l[1])]+=c.bytes)}let s=a.reduce((o,c)=>o+c,0),i=0,u=4;for(let o=0;o<t;o+=u){let c=Math.min(u,t-o);await Promise.all(Array.from({length:c},(l,f)=>this.layerWeightsGpu(o+f))),await this.engine.settleGpu();for(let l=0;l<c;l++)i+=a[o+l];n?.(i,s)}await this.getFinalNormGpu(),await this.getProjectionQ8(e)}static q8RowsBlob(n,t,e,a,s){let i=s/32,u=e*s,o=a*s,c=t+e*i*2,l=a*i*2,f=new Uint8Array(o+l);return f.set(n.subarray(u,u+o),0),f.set(n.subarray(c,c+l),o),f}static q4RowsBlob(n,t,e,a,s){let i=s/32,u=0,o=t/2,c=t/2+t/32*2,l=a*s/2,f=a*i*2,d=new Uint8Array(l+f*2);return d.set(n.subarray(u+e*s/2,u+e*s/2+l),0),d.set(n.subarray(o+e*i*2,o+e*i*2+f),l),d.set(n.subarray(c+e*i*2,c+e*i*2+f),l+f),d}async embed(n,t){let e=this.manifest.tensors["token_embd.weight"],a=e.nElems/t,s=e.type==="Q8W",i=e.type==="Q4W",u=e.bytes/a;if(!s&&!i&&!Number.isInteger(u))throw new Error("token_embd: lignes non uniformes");let o=await this.rawTensor("token_embd.weight"),c=this.manifest.config.embedScale??1,l=new Float32Array(n.length*t);for(let f=0;f<n.length;f++){let d=n[f],p=s?fe.q8RowsBlob(o,e.nElems,d,1,t):i?fe.q4RowsBlob(o,e.nElems,d,1,t):o.subarray(d*u,(d+1)*u),m=fe.embedCpuOn?fe.EMBED_CPU[e.type]:void 0,g=m?m(p,t/le.BLOCK_ELEMS[e.type]):await this.engine.dequantizeByType(e.type,p,t);if(c!==1)for(let h=0;h<t;h++)g[h]*=c;l.set(g,f*t)}return l}async getProjectionQ8(n){if(this.projQ8)return this.projQ8;let t=this.manifest.tensors["output.weight"]?"output.weight":"token_embd.weight",e=this.manifest.tensors[t];if(!e)throw new Error("Logits projection tensor not found (output.weight / token_embd.weight)");let a=e.nElems/n;this.projVocab=a;let s=await this.rawTensor(t),i=Math.max(1,Math.floor(this.engine.maxStorageBufferBindingSize*.9/n)),u=[];if(e.type==="Q4W"){for(let c=0;c<a;c+=i){let l=Math.min(i,a-c),f=fe.q4RowsBlob(s,e.nElems,c,l,n),d=l*n/2,p=l*(n/32)*2;u.push({w:{nib:this.engine.uploadGpuRaw(f.subarray(0,d)),sc:this.engine.uploadGpuRaw(f.subarray(d,d+p)),mn:this.engine.uploadGpuRaw(f.subarray(d+p))},rows:l,r0:c})}return this.projQ8=u,u}if(e.type==="PQ2_0"&&this.engine.pq2NativeOk&&this.engine.pq2HeadOk&&n%128===0&&e.bytes%a===0){let c=e.bytes/a,l=Math.max(1,Math.floor(this.engine.maxStorageBufferBindingSize*.9/c)),f=[];for(let p=0;p<a;p+=l){let m=Math.min(l,a-p);f.push({w:this.engine.uploadKq("PQ2_0",s.subarray(p*c,(p+m)*c)),rows:m,r0:p})}let d=null;for(let p of f)if(d=await this.engine.checkPq2Matrix(p.w,s.subarray(p.r0*c,(p.r0+p.rows)*c),n,p.rows),d)break;if(!d)return t==="output.weight"&&this.rawCache.delete(t),this.projQ8=f,f;for(let p of f)fe.destroyWeight(p.w);console.error(`[pq2head] t\xEAte PQ2_0 native KO (${d}) : repli int8`)}if(["Q6_K","Q4_K","Q5_K","Q8_0","Q4_0","Q5_0","PQ2_0"].includes(e.type)&&e.bytes%a===0){let c=e.bytes/a,l=Math.max(1,Math.floor(Math.min(this.engine.maxStorageBufferBindingSize*.9,256<<20)/(n*4))),f=globalThis,d=this.engine.device.createBuffer({size:l*n*4,usage:f.GPUBufferUsage.STORAGE|f.GPUBufferUsage.COPY_DST|f.GPUBufferUsage.COPY_SRC});for(let p=0;p<a;p+=l){let m=Math.min(l,a-p);this.engine.dequantizeIntoGpu(e.type,s.subarray(p*c,(p+m)*c),m*n,d),u.push({w:this.engine.f32ToQ8Gpu(d,m*n),rows:m,r0:p}),await this.engine.settleGpu()}return d.destroy(),t==="output.weight"&&this.rawCache.delete(t),this.projQ8=u,u}let o=e.type==="Q8W"?s:await this.engine.quantizeToBytes(e.type,s,e.nElems,"q8");for(let c=0;c<a;c+=i){let l=Math.min(i,a-c),f=fe.q8RowsBlob(o,e.nElems,c,l,n),d=l*n;u.push({w:{codes:this.engine.uploadGpuRaw(f.subarray(0,d)),sc:this.engine.uploadGpuRaw(f.subarray(d))},rows:l,r0:c})}return this.projQ8=u,u}async argmaxLogits(n,t){let e=await this.getProjectionQ8(t),a=0,s=-1/0;for(let i of e){let u=i.w.kq?await this.engine.matmulHandle(n,i.w,1,t,i.rows):i.w.nib?await this.engine.matmulQ4(n,i.w.nib,i.w.sc,i.w.mn,1,t,i.rows):await this.engine.matmulQ8(n,i.w.codes,i.w.sc,1,t,i.rows);for(let o=0;o<u.length;o++)u[o]>s&&(s=u[o],a=i.r0+o)}return a}archFlags(){let n=this.manifest.config;return{attnScale:n.attnScale,attnLogitSoftcap:n.attnLogitSoftcap,act:n.act,rmsGainOnePlus:n.rmsGainOnePlus,windowPerLayer:n.windowPerLayer,ropeThetaPerLayer:n.ropeThetaPerLayer,skipRopePerLayer:n.skipRopePerLayer,ropeInterleaved:fe.ropeNormOn?n.ropeInterleaved??(an(this.manifest.arch)||void 0):void 0}}mropePositions(n,t){let e=n+t,a=new Uint32Array(t*3),s=[...this.visionSegments].sort((l,f)=>l.at-f.at),i=(l,f,d,p)=>{l>=n&&l<e&&(a[(l-n)*3]=f,a[(l-n)*3+1]=d,a[(l-n)*3+2]=p)},u=0,o=0,c=0;for(;u<e;){let l=c<s.length?s[c]:null;if(l&&u===l.at){let f=o,d=l.gh*l.gw;for(let p=0;p<d;p++)i(u+p,f,f+Math.floor(p/l.gw),f+p%l.gw);o=f+Math.max(l.gh,l.gw),u+=d,c++}else i(u,o,o,o),o++,u++}return a}async getRopeFactors(){if(this.ropeFactorsCache!==void 0)return this.ropeFactorsCache;if(!fe.ropeFactorsOn)return console.warn("[model] facteurs RoPE COUP\xC9S par ?ropefactors=0 : RoPE standard"),this.ropeFactorsCache=null,null;if(this.manifest.tensors["rope_freqs.weight"])this.ropeFactorsCache=await this.dequant("rope_freqs.weight"),console.log("[model] rope_freqs.weight pr\xE9sent : RoPE \xE0 facteurs (scaling llama3) actif");else if(this.manifest.config.yarn){let{factor:n,betaFast:t,betaSlow:e,origCtx:a}=this.manifest.config.yarn,{headDim:s,ropeTheta:i}=this.manifest.config,u=s/2,o=d=>s*Math.log(a/(d*2*Math.PI))/(2*Math.log(i)),c=o(t),l=o(e),f=new Float32Array(u);for(let d=0;d<u;d++){let p=1-Math.min(1,Math.max(0,(d-c)/Math.max(.001,l-c)));f[d]=1/(1/n*(1-p)+p)}this.ropeFactorsCache=f,console.log(`[model] YaRN statique actif (factor ${n}, dims corr ${c.toFixed(1)}\u2013${l.toFixed(1)})`)}else this.ropeFactorsCache=null;return this.ropeFactorsCache}applyMrope(n,t,e){let a=this.manifest.config.mropeSections;if(a){if(!this.engine.mropeOk)throw new we("M-RoPE is not available on this GPU (startup self-check failed): vision disabled.","M-RoPE indisponible sur ce GPU (selfValidate) : vision d\xE9sactiv\xE9e.");n.mropeSections=a,n.positions=this.mropePositions(t,e)}}static applyInjections(n,t,e,a,s){if(s)for(let i of s){let u=i.rows.length/t;for(let o=0;o<u;o++){let c=i.at+o-e;c>=0&&c<a&&n.set(i.rows.subarray(o*t,(o+1)*t),c*t)}}}get kvQuant(){return this.engine.kvQuant===!0}setKvQuant(n){this.engine.setKvQuant(n)}reset(){this.engine.clearKvCache(),this.visionSegments=[]}unload(){this.reset();for(let n of this.layerGpuCache.values())for(let t of Object.values(n))fe.destroyWeight(t);this.layerGpuCache.clear(),this.finalNormGpu?.destroy?.(),this.finalNormGpu=null;for(let n of this.projQ8??[])fe.destroyWeight(n.w);this.projQ8=null,this.layerCache.clear(),this.rawCache.clear(),this.layerSpan.clear()}async hiddenKV(n,t,e,a){let s=this.manifest,{d:i,nHeads:u,nKvHeads:o,headDim:c,ffn:l,blockCount:f,ropeTheta:d,rmsEps:p}=s.config,m={seq:n.length,d:i,nHeads:u,nKvHeads:o,headDim:c,ffn:l,ropeTheta:d,eps:p,...this.archFlags()};this.applyMrope(m,t,n.length),m.ropeFactors=await this.getRopeFactors()??void 0;let g=await this.embed(n,i);fe.applyInjections(g,i,t,n.length,a);let h=await Promise.all(Array.from({length:f},(v,w)=>this.layerWeightsGpu(w))),b=await this.getFinalNormGpu();return this.engine.runDecodeGpu(g,m,h,t,b,e)}async generateNextKV(n,t,e,a){let s=await this.hiddenKV(n,t,e,a);return this.argmaxLogits(s,this.manifest.config.d)}async logitsKV(n,t,e,a){let s=this.manifest,{d:i,nHeads:u,nKvHeads:o,headDim:c,ffn:l,blockCount:f,ropeTheta:d,rmsEps:p}=s.config,m={seq:n.length,d:i,nHeads:u,nKvHeads:o,headDim:c,ffn:l,ropeTheta:d,eps:p,...this.archFlags()};this.applyMrope(m,t,n.length),m.ropeFactors=await this.getRopeFactors()??void 0;let g=fe.timingOn?(x,k)=>console.info(`[timing] ${x} ${(performance.now()-k).toFixed(0)} ms`):null,h=performance.now(),b=await this.embed(n,i);g?.("embed",h),h=performance.now(),fe.applyInjections(b,i,t,n.length,a);let v=await Promise.all(Array.from({length:f},(x,k)=>this.layerWeightsGpu(k)));g?.("poids des couches",h),h=performance.now();let w=await this.getFinalNormGpu(),y=await this.getProjectionQ8(i);g?.("norme finale + t\xEAte de projection",h),h=performance.now();let _=await this.engine.decodeLogitsQ8(b,m,v,t,w,e,y,this.projVocab);g?.("forward + logits",h);let G=s.config.finalLogitSoftcap;if(G&&G>0)for(let x=0;x<_.length;x++)_[x]=G*Math.tanh(_[x]/G);return _}async topKKV(n,t,e,a,s,i){let u=this.manifest,{d:o,nHeads:c,nKvHeads:l,headDim:f,ffn:d,blockCount:p,ropeTheta:m,rmsEps:g}=u.config,h={seq:n.length,d:o,nHeads:c,nKvHeads:l,headDim:f,ffn:d,ropeTheta:m,eps:g,...this.archFlags()};this.applyMrope(h,t,n.length),h.ropeFactors=await this.getRopeFactors()??void 0;let b=fe.timingOn?(k,A)=>console.info(`[timing] ${k} ${(performance.now()-A).toFixed(0)} ms`):null,v=performance.now(),w=await this.embed(n,o);b?.("embed",v),v=performance.now(),fe.applyInjections(w,o,t,n.length,i);let y=await Promise.all(Array.from({length:p},(k,A)=>this.layerWeightsGpu(A)));b?.("poids des couches",v),v=performance.now();let _=await this.getFinalNormGpu(),G=await this.getProjectionQ8(o);b?.("norme finale + tete de projection",v),v=performance.now();let x=await this.engine.decodeTopKQ8(w,h,y,t,_,e,G,this.projVocab,a,s,u.config.finalLogitSoftcap??0);return b?.("forward + top-k",v),x}get batchAvailable(){return!this.engine.kvQuant&&!this.manifest.config.mropeSections&&this.engine.gemvMOk}async topKBatch(n,t,e,a,s){let i=this.manifest,{d:u,nHeads:o,nKvHeads:c,headDim:l,ffn:f,blockCount:d,ropeTheta:p,rmsEps:m}=i.config,g={seq:n.length,d:u,nHeads:o,nKvHeads:c,headDim:l,ffn:f,ropeTheta:p,eps:m,...this.archFlags()};g.ropeFactors=await this.getRopeFactors()??void 0;let h=await this.embed(n,u),b=await Promise.all(Array.from({length:d},(y,_)=>this.layerWeightsGpu(_))),v=await this.getFinalNormGpu(),w=await this.getProjectionQ8(u);return this.engine.decodeTopKBatch(h,g,b,t,e,v,w,this.projVocab,a,s,i.config.finalLogitSoftcap??0)}async debugHiddenPerLayer(n){let t=this.manifest,{d:e,nHeads:a,nKvHeads:s,headDim:i,ffn:u,blockCount:o,ropeTheta:c,rmsEps:l}=t.config,d={seq:n.length,d:e,nHeads:a,nKvHeads:s,headDim:i,ffn:u,ropeTheta:c,eps:l,...this.archFlags()};d.ropeFactors=await this.getRopeFactors()??void 0;let p=await this.embed(n,e),m=[];for(let g=0;g<o;g++)p=await this.engine.layerForward(p,d,await this.layerWeights(g),!0),m.push(Float32Array.from(p));return m}};fe.timingOn=(()=>{try{return re("timing")==="1"}catch{return!1}})(),fe.ropeNormOn=(()=>{try{return re("ropenorm")!=="0"}catch{return!0}})(),fe.unpermOn=(()=>{try{return re("unperm")!=="0"}catch{return!0}})(),fe.embedCpuOn=(()=>{try{return re("embedcpu")!=="0"}catch{return!0}})(),fe.EMBED_CPU={Q4_K:ke,Q8_0:er,Q5_0:tr,Q4_0:rr,Q5_K:nr,Q6_K:Ce,Q3_K:it,Q4_1:st,PQ2_0:Me},fe.ropeFactorsOn=(()=>{try{return re("ropefactors")!=="0"}catch{return!0}})();_e=fe});var Le,qe,ft=V(()=>{"use strict";tt();Ie();Bt();Le=class Le extends _e{constructor(t,e,a){super(t,e,a);this.kv=new Map;this.kvSession=""}get fixedPrecision(){return!0}get supportsQ4(){return!1}get supportsQ8(){return!1}get supportsQ3(){return!1}get nativePrecision(){return"q8"}get precision(){return"q8"}get isMixedNative(){return!1}get kvQuant(){return!1}setKvQuant(t){}setWeightPrecision(t){if(t!=="q8")throw new Error(`pr\xE9cision ${t} : fix\xE9e par le fichier pour ce mod\xE8le`)}get batchAvailable(){return!1}get precisionLabel(){let t=new Set;for(let[e,a]of Object.entries(this.manifest.tensors)){if(!e.startsWith("blk.")||a.shape.length<2||/^(F32|F16|BF16)$/.test(a.type))continue;let s=a.type==="Q4_K"&&this.engine.kqOk&&!Le.q4Requant&&a.shape[0]%256===0,i=a.type==="Q6_K"&&this.engine.kqOk&&Le.q6Native&&a.shape[0]%256===0,u=a.type==="PQ2_0"&&this.engine.pq2NativeOk&&a.shape[0]%128===0,o=Le.q4Requant&&/^Q4_(K|0|1)$/.test(a.type);t.add(s||i||u?a.type:o?"int4":"int8")}return[...t].sort().join(" + ")||"int8"}async mat(t,e,a){let s=this.manifest.tensors[t],i=e??await this.rawTensor(t),u=a??s.nElems;if(this.engine.kqOk&&!Le.q4Requant&&s.shape[0]%256===0&&(s.type==="Q4_K"||s.type==="Q6_K"&&Le.q6Native))return this.engine.uploadKq(s.type,i);if(s.type==="PQ2_0"&&this.engine.pq2NativeOk&&s.shape[0]%128===0)return this.engine.uploadKq("PQ2_0",i);let c=this.engine.dequantizeToGpu(s.type,i,u),l=Le.q4Requant&&(s.type==="Q4_K"||s.type==="Q4_0"||s.type==="Q4_1")?this.engine.f32ToQ4Gpu(c,u):this.engine.f32ToQ8Gpu(c,u);return c.destroy?.(),l}up(t){return this.engine.uploadGpu(t)}layerBytes(t){let e=new Array(t).fill(0);for(let[a,s]of Object.entries(this.manifest.tensors)){let i=a.match(/^blk\.(\d+)\./);i&&Number(i[1])<t&&(e[Number(i[1])]+=s.bytes)}return e}dropLayerBytes(t){for(let e of this.rawCache.keys())e.startsWith(`blk.${t}.`)&&this.rawCache.delete(e);this.layerSpan.delete(t)}async embed(t,e){let a=this.manifest.tensors["token_embd.weight"],s=a.type==="Q6_K"?Ce:a.type==="Q4_K"?ke:a.type==="PQ2_0"?(l,f)=>Me(l,f*2):null;if(!s)return super.embed(t,e);let i=await this.rawTensor("token_embd.weight"),u=e/256*(a.type==="Q6_K"?210:a.type==="PQ2_0"?68:144),o=this.manifest.config.embedScale??1,c=new Float32Array(t.length*e);for(let l=0;l<t.length;l++){let f=s(i.subarray(t[l]*u,(t[l]+1)*u),e/256);for(let d=0;d<e;d++)c[l*e+d]=f[d]*o}return c}async getProjectionQ8(t){if(this.projQ8)return this.projQ8;let e=this.manifest.tensors["output.weight"]?"output.weight":"token_embd.weight",a=this.manifest.tensors[e];if(!["Q6_K","Q4_K","Q5_K","Q8_0","Q4_0","Q5_0"].includes(a.type))return super.getProjectionQ8(t);let i=a.nElems/t;this.projVocab=i;let u=await this.rawTensor(e),o=a.bytes/i;if(a.type==="Q6_K"&&this.engine.kqOk&&!Le.q4Requant&&Le.q6Native){let p=Math.max(1,Math.floor(this.engine.maxStorageBufferBindingSize*.9/o)),m=[];for(let g=0;g<i;g+=p){let h=Math.min(p,i-g);m.push({w:this.engine.uploadKq("Q6_K",u.subarray(g*o,(g+h)*o)),rows:h,r0:g})}return this.projQ8=m,m}let c=Math.max(1,Math.floor(Math.min(this.engine.maxStorageBufferBindingSize*.9,256<<20)/(t*4))),l=[],f=globalThis,d=this.engine.device.createBuffer({size:c*t*4,usage:f.GPUBufferUsage.STORAGE|f.GPUBufferUsage.COPY_DST|f.GPUBufferUsage.COPY_SRC});for(let p=0;p<i;p+=c){let m=Math.min(c,i-p);this.engine.dequantizeIntoGpu(a.type,u.subarray(p*o,(p+m)*o),m*t,d),l.push({w:this.engine.f32ToQ8Gpu(d,m*t),rows:m,r0:p}),await this.engine.settleGpu()}return d.destroy(),e==="output.weight"&&this.rawCache.delete(e),this.projQ8=l,l}ensureKv(t,e,a){let s=this.kv.get(t);if(s&&s.cap>=e)return s;let i=Math.max(e,(s?.cap??0)+1024,1024),u=globalThis,o=()=>this.engine.device.createBuffer({size:i*a*4,usage:u.GPUBufferUsage.STORAGE|u.GPUBufferUsage.COPY_DST|u.GPUBufferUsage.COPY_SRC}),c=o(),l=o();if(s){let d=this.engine.device.createCommandEncoder();d.copyBufferToBuffer(s.k,0,c,0,s.cap*a*4),d.copyBufferToBuffer(s.v,0,l,0,s.cap*a*4),this.engine.device.queue.submit([d.finish()]),s.k.destroy?.(),s.v.destroy?.()}let f={k:c,v:l,cap:i};return this.kv.set(t,f),f}resetState(){for(let t of this.kv.values())t.k.destroy?.(),t.v.destroy?.();this.kv.clear(),this.kvSession=""}reset(){this.resetState(),super.reset()}async prepare(t,e,a){(a!==this.kvSession||e===0)&&(this.resetState(),this.kvSession=a);let{d:s}=this.manifest.config,[i,u,o]=await Promise.all([this.embed(t,s),this.prepareInputs(t),this.getProjectionQ8(s)]);return await this.getFinalNormGpu(),{embeds:i,extra:u,tiles:o}}recordTopK(t,e,a,s,i,u,o=64){let c=this.engine,l=this.manifest.config.finalLogitSoftcap??0;if(l>0){let p=c.uniform([s],{offset:4,value:l});c.recordPass(t,"softcap_logits",[p,a],c.grid1D(s)),e.push(p)}if(u&&u!==1&&i.length){let p=Uint32Array.from(i),m=c.storage(Math.max(16,p.byteLength));e.push(m),c.device.queue.writeBuffer(m,0,p);let g=c.uniform([p.length],{offset:4,value:u});c.recordPass(t,"penalize_logits",[g,m,a],c.grid1D(p.length)),e.push(g)}let f=c.storage(o*2*4);e.push(f);let d=c.uniform([s,o]);return e.push(d),c.recordPass(t,c.topKParOk?"top_k_par":"top_k",[d,a,f],[1,1,1]),f}recordHead(t,e,a,s,i){let u=this.engine,{d:o}=this.manifest.config,c=this.projVocab,l=u.storage(s*c*4);e.push(l);for(let f of i){let d=u.recMM(t,e,a,f.w,s,o,f.rows,!1);for(let p=0;p<s;p++)t.copyBufferToBuffer(d,p*f.rows*4,l,(p*c+f.r0)*4,f.rows*4)}return l}async readTopKs(t,e,a=64){let s=this.engine,i=globalThis,u=s.device.createBuffer({size:e.length*a*8,usage:i.GPUBufferUsage.COPY_DST|i.GPUBufferUsage.MAP_READ});e.forEach((c,l)=>t.copyBufferToBuffer(c,0,u,l*a*8,a*8)),s.device.queue.submit([t.finish()]),await u.mapAsync(i.GPUMapMode.READ);let o=new Uint32Array(u.getMappedRange().slice(0));return u.unmap(),u.destroy(),e.map((c,l)=>({ids:o.slice(l*2*a,l*2*a+a),vals:new Float32Array(o.buffer,(l*2*a+a)*4,a)}))}async topKKV(t,e,a,s,i){let u=this.engine,{embeds:o,extra:c,tiles:l}=await this.prepare(t,e,a),f=[],d=u.device.createCommandEncoder(),p=this.recordForward(d,f,o,c,t.length,e),m=this.recordHead(d,f,p,1,l),g=this.recordTopK(d,f,m,this.projVocab,s,i),[h]=await this.readTopKs(d,[g]);return u.release(f),h}async logitsKV(t,e,a){let s=this.engine,i=_e.timingOn?(v,w)=>console.info(`[timing:graph] ${v} ${(performance.now()-w).toFixed(1)} ms`):null,u=performance.now(),{embeds:o,extra:c,tiles:l}=await this.prepare(t,e,a);i?.("pr\xE9paration CPU",u),u=performance.now();let f=this.projVocab,d=[],p=s.device.createCommandEncoder(),m=this.recordForward(p,d,o,c,t.length,e),g=this.recordHead(p,d,m,1,l);i?.(`enregistrement (${d.length} buffers)`,u),u=performance.now(),s.device.queue.submit([p.finish()]);let h=await s.readBack(g,f*4);i?.("GPU (submit \u2192 readback)",u),s.release(d);let b=this.manifest.config.finalLogitSoftcap??0;if(b>0)for(let v=0;v<h.length;v++)h[v]=b*Math.tanh(h[v]/b);return h}};Le.q4Requant=(()=>{try{return re("q4req")==="1"}catch{return!1}})(),Le.q6Native=(()=>{try{return re("q6k")==="1"}catch{return!1}})();qe=Le});var Ki,fr,ji=V(()=>{"use strict";tt();Ie();kt();ft();Ve();Ki="per_layer_token_embd.weight",fr=class extends qe{constructor(t,e,a){super(t,e,a);this.layers=[];this.ones256=null;this.ones512=null;this.ropeFf=null;this.pleNormW=null;this.pleChunks=new Map;this.pleProjCache=null;if(!a.config.gemma4)throw new Error("Gemma4Model : manifeste sans config gemma4")}get g4(){return this.manifest.config.gemma4}async loadLayer(t){await this.ensureLayerSpan(t);let e=`blk.${t}`,a=t<this.g4.nLayerKv,s=async A=>this.up(await this.dequant(`${e}.${A}.weight`)),[i,u,o,c,l,f,d]=await Promise.all([s("attn_norm"),s("attn_q_norm"),a?s("attn_k_norm"):Promise.resolve(void 0),s("post_attention_norm"),s("ffn_norm"),s("post_ffw_norm"),s("post_norm")]),p=this.manifest.tensors[`${e}.layer_output_scale.weight`]?(await this.dequant(`${e}.layer_output_scale.weight`))[0]:1,m=await this.mat(`${e}.attn_q.weight`),g=a?await this.mat(`${e}.attn_k.weight`):void 0,h=a&&this.manifest.tensors[`${e}.attn_v.weight`]?await this.mat(`${e}.attn_v.weight`):void 0,b=await this.mat(`${e}.attn_output.weight`),v=await this.mat(`${e}.ffn_gate.weight`),w=await this.mat(`${e}.ffn_up.weight`),y=await this.mat(`${e}.ffn_down.weight`),_=await this.mat(`${e}.inp_gate.weight`),G=await this.mat(`${e}.proj.weight`),x=await this.pleProjection(t);this.dropLayerBytes(t);let k=this.manifest.tensors[`${e}.ffn_gate.weight`].shape[1];return{attnNorm:i,qNorm:u,kNorm:o,postAttnNorm:c,ffnNorm:l,postFfnNorm:f,postNorm:d,wq:m,wk:g,wv:h,wo:b,wgate:v,wup:w,wdown:y,inpGate:_,proj:G,wPle:x,outScale:p,ffn:k}}async pleProjection(t){let e="per_layer_model_proj.weight",a=this.manifest.tensors[e],{d:s}=this.manifest.config,i=this.g4.perLayer;this.pleProjCache||(this.pleProjCache=await this.rawTensor(e));let u=this.pleProjCache,o=i*s,c=new Float32Array(o),l=1/Math.sqrt(s);if(a.type==="BF16"){let p=new Uint16Array(u.buffer,u.byteOffset+t*o*2,o),m=new Uint32Array(c.buffer);for(let g=0;g<o;g++)m[g]=p[g]<<16;for(let g=0;g<o;g++)c[g]*=l}else if(a.type==="F32"){c.set(new Float32Array(u.buffer.slice(u.byteOffset+t*o*4,u.byteOffset+(t+1)*o*4)));for(let p=0;p<o;p++)c[p]*=l}else throw new Error(`Gemma 4 : per_layer_model_proj en ${a.type} non g\xE9r\xE9 (BF16/F32 attendus)`);let f=this.up(c),d=this.engine.f32ToQ8Gpu(f,o);return f.destroy?.(),d}async prewarmGpu(t){if(!this.engine.gemma4Ok)throw new we("Gemma 4 is not available on this GPU (startup self-check failed, or ?gemma4=0).","Gemma 4 indisponible sur ce GPU (selfValidate, ou ?gemma4=0).");let{blockCount:e,d:a}=this.manifest.config,s=this.layerBytes(e),i=s.reduce((l,f)=>l+f,0),u=0;this.ones256=this.up(new Float32Array(this.g4.headDimSwa).fill(1)),this.ones512=this.up(new Float32Array(this.manifest.config.headDim).fill(1));let o=this.manifest.tensors["rope_freqs.weight"]?await this.dequant("rope_freqs.weight"):new Float32Array(this.manifest.config.headDim/2).fill(1);this.ropeFf=this.up(o);let c=await this.dequant("per_layer_proj_norm.weight");this.pleNormW=this.up(c.map(l=>l*Math.SQRT1_2));for(let l=0;l<e;l++)this.layers[l]=await this.loadLayer(l),await this.engine.settleGpu(),u+=s[l],t?.(u,i);this.pleProjCache=null,this.rawCache.delete("per_layer_model_proj.weight"),await this.getFinalNormGpu(),await this.getProjectionQ8(a),await this.engine.settleGpu()}async pleChunk(t){let e=this.pleChunks.get(t);if(e)return this.pleChunks.delete(t),this.pleChunks.set(t,e),e;let a=this.manifest.tensors[Ki],s=t*Ke,i=await this.source.bytes(a.offset+s,Math.min(Ke,a.bytes-s));return this.pleChunks.set(t,i),this.pleChunks.size>32&&this.pleChunks.delete(this.pleChunks.keys().next().value),i}async pleRow(t){let e=this.manifest.tensors[Ki],a=e.shape[0],s=e.type==="Q6_K"?{blockBytes:210,dequant:Ce}:e.type==="Q4_K"?{blockBytes:144,dequant:ke}:null;if(!s)throw new Error(`Gemma 4 : table PLE en ${e.type} non g\xE9r\xE9e (Q6_K ou Q4_K attendu)`);let i=a/256*s.blockBytes,u=t*i,o=Math.floor(u/Ke),c=Math.floor((u+i-1)/Ke),l;if(o===c)l=(await this.pleChunk(o)).subarray(u-o*Ke,u-o*Ke+i);else{let p=await this.pleChunk(o),m=await this.pleChunk(c);l=new Uint8Array(i);let g=c*Ke-u;l.set(p.subarray(u-o*Ke),0),l.set(m.subarray(0,i-g),g)}let f=s.dequant(l,a/256),d=Math.sqrt(this.g4.perLayer)*Math.SQRT1_2;for(let p=0;p<f.length;p++)f[p]*=d;return f}async pleInputs(t){let e=this.manifest.config.blockCount,a=this.g4.perLayer,s=t.length,i=new Float32Array(e*s*a);for(let u=0;u<s;u++){let o=await this.pleRow(t[u]);for(let c=0;c<e;c++)i.set(o.subarray(c*a,(c+1)*a),(c*s+u)*a)}return i}prepareInputs(t){return this.pleInputs(t)}unload(){this.resetState();for(let t of this.layers)for(let e of Object.values(t))typeof e!="number"&&_e.destroyWeight(e);this.layers=[];for(let t of[this.ones256,this.ones512,this.ropeFf,this.pleNormW])t?.destroy?.();this.pleChunks.clear(),super.unload()}recordForward(t,e,a,s,i,u,o,c){let l=this.engine,f=this.manifest.config,d=this.g4,{d:p,nHeads:m,nKvHeads:g,rmsEps:h}=f,b=d.perLayer,v=u+i,w=A=>{let U=l.storage(A.byteLength);return l.device.queue.writeBuffer(U,0,A),e.push(U),U},y=w(a),_=y,G=w(s);for(let A=0;A<f.blockCount;A++){let U=e.length,P=this.layers[A],S=(X,te,ee)=>(c&&c.layer===A&&c.out.set(X,{buf:te,cols:ee}),te),F=d.swa[A],q=F?d.headDimSwa:f.headDim,B=F?d.ropeThetaSwa:f.ropeTheta,M=m*q,O=g*q,T=(X,te,ee)=>F?l.recRope(t,e,X,te,q,ee,u,B,!1):l.recRopeFactors(t,e,X,this.ropeFf,te,q,ee,u,B,!1),D=l.storage(i*b*4);e.push(D),t.copyBufferToBuffer(G,A*i*b*4,D,0,i*b*4);let C=l.recRmsnorm(t,e,l.recMM(t,e,_,P.wPle,i,p,b,!1),this.pleNormW,i,b,h),H=S("inp_per_layer (permuted) (cont) (view)",l.recBinary(t,e,"add",C,D,i*b),b);A===0&&S("inp_scaled",y,p);let $=S(`attn_norm-${A}`,l.recRmsnorm(t,e,y,P.attnNorm,i,p,h),p),ne=l.recMM(t,e,$,P.wq,i,p,M,!1);ne=T(l.recRmsnorm(t,e,ne,P.qNorm,i*m,q,h),i*m,m);let ae=d.kvSrc[A],ie=this.ensureKv(ae,v,O);if(ae===A){let X=l.recMM(t,e,$,P.wk,i,p,O,!1),te=P.wv?l.recMM(t,e,$,P.wv,i,p,O,!1):X,ee=T(l.recRmsnorm(t,e,X,P.kNorm,i*g,q,h),i*g,g),oe=l.recRmsnorm(t,e,te,F?this.ones256:this.ones512,i*g,q,h);t.copyBufferToBuffer(ee,0,ie.k,u*O*4,i*O*4),t.copyBufferToBuffer(oe,0,ie.v,u*O*4,i*O*4)}let ue=S(`kqv_out-${A}`,l.recAttention(t,e,ne,ie.k,ie.v,i,m,g,q,v,u,1,0,F?d.window:0),M),j=l.recRmsnorm(t,e,l.recMM(t,e,ue,P.wo,i,M,p,!1),P.postAttnNorm,i,p,h),Q=S(`attn_out-${A}`,l.recBinary(t,e,"add",j,y,i*p),p),R=P.ffn,L=l.recRmsnorm(t,e,Q,P.ffnNorm,i,p,h),z=l.recBinary(t,e,"geglu",l.recMM(t,e,L,P.wgate,i,p,R,!1),l.recMM(t,e,L,P.wup,i,p,R,!1),i*R),N=l.recRmsnorm(t,e,S(`ffn_out-${A}`,l.recMM(t,e,z,P.wdown,i,R,p,!1),p),P.postFfnNorm,i,p,h),K=S(`pe_in-${A}`,l.recBinary(t,e,"add",N,Q,i*p),p),E=l.recBinary(t,e,"geglu",l.recMM(t,e,K,P.inpGate,i,p,b,!1),H,i*b),W=S(`per_layer_embd_out-${A}`,l.recRmsnorm(t,e,l.recMM(t,e,E,P.proj,i,b,p,!1),P.postNorm,i,p,h),p),Z=l.recBinary(t,e,"add",K,W,i*p);y=P.outScale!==1?l.recScale(t,e,Z,P.outScale,i*p):Z,S(`l_out-${A}`,y,p),o?.push(y),!o&&!c&&l.recycleStorage(e.slice(U).filter(X=>X!==y))}let x=l.recRmsnorm(t,e,y,this.finalNormGpu,i,p,h),k=l.storage(p*4);return e.push(k),t.copyBufferToBuffer(x,(i-1)*p*4,k,0,p*4),k}async debugLayerOutputs(t){let e=this.engine,{embeds:a,extra:s}=await this.prepare(t,0,"debug-layers"),{d:i}=this.manifest.config,u=[],o=[],c=e.device.createCommandEncoder();this.recordForward(c,u,a,s,t.length,0,o),e.device.queue.submit([c.finish()]);let l=[];for(let f of o)l.push(await e.readBack(f,t.length*i*4));return e.release(u),l}async debugLayerSteps(t,e){let a=this.engine,{embeds:s,extra:i}=await this.prepare(t,0,"debug-steps"),u=[],o={layer:e,out:new Map},c=a.device.createCommandEncoder();this.recordForward(c,u,s,i,t.length,0,void 0,o),a.device.queue.submit([c.finish()]);let l=new Map;for(let[f,{buf:d,cols:p}]of o.out)l.set(f,{data:await a.readBack(d,t.length*p*4),cols:p});return a.release(u),l}}});function Hl(r,n){let t={Q4_K:144,Q5_K:176,Q6_K:210,Q8_K:292},e={Q8_0:34,Q4_0:18,Q4_1:20,Q5_0:22,Q5_1:24};if(t[r])return n/256*t[r];if(e[r])return n/32*e[r];if(r==="F16"||r==="BF16")return n*2;if(r==="F32")return n*4;throw new Error(`Spark : type ${r} non g\xE9r\xE9 pour attn_qkv`)}var dr,Wi=V(()=>{"use strict";tt();ft();Ve();dr=class extends qe{constructor(t,e,a){super(t,e,a);this.layers=[];if(!a.config.spark)throw new Error("SparkModel : manifeste sans config spark")}get sp(){return this.manifest.config.spark}async loadLayer(t){await this.ensureLayerSpan(t);let e=`blk.${t}`,{d:a,nHeads:s,nKvHeads:i,headDim:u}=this.manifest.config,[o,c]=await Promise.all([this.dequant(`${e}.attn_norm.weight`).then(A=>this.up(A)),this.dequant(`${e}.ffn_norm.weight`).then(A=>this.up(A))]),l=`${e}.attn_qkv.weight`,f=this.manifest.tensors[l],d=await this.rawTensor(l),p=Hl(f.type,a),m=s*u,g=i*u,h=(A,U)=>this.mat(l,d.subarray(A*p,(A+U)*p),U*a),b=await h(0,m),v=await h(m,g),w=await h(m+g,g),y=await this.mat(`${e}.attn_gate.weight`),_=await this.mat(`${e}.attn_output.weight`),G=await this.mat(`${e}.ffn_gate.weight`),x=await this.mat(`${e}.ffn_up.weight`),k=await this.mat(`${e}.ffn_down.weight`);return this.dropLayerBytes(t),{attnNorm:o,ffnNorm:c,wq:b,wk:v,wv:w,wg:y,wo:_,wgate:G,wup:x,wdown:k}}async prewarmGpu(t){if(!this.engine.sparkOk)throw new we("Spark-X2.5 is not available on this GPU (startup self-check failed, or ?spark=0).","Spark-X2.5 indisponible sur ce GPU (selfValidate, ou ?spark=0).");let{blockCount:e,d:a}=this.manifest.config,s=this.layerBytes(e),i=s.reduce((o,c)=>o+c,0),u=0;for(let o=0;o<e;o++)this.layers[o]=await this.loadLayer(o),await this.engine.settleGpu(),u+=s[o],t?.(u,i);await this.getFinalNormGpu(),await this.getProjectionQ8(a),await this.engine.settleGpu()}prepareInputs(){return Promise.resolve(null)}unload(){this.resetState();for(let t of this.layers)for(let e of Object.values(t))_e.destroyWeight(e);this.layers=[],super.unload()}recordForward(t,e,a,s,i,u,o){let c=this.engine,l=this.manifest.config,f=this.sp,{d,nHeads:p,nKvHeads:m,headDim:g,ffn:h,rmsEps:b}=l,v=p*g,w=m*g,y=u+i,_=c.storage(a.byteLength);e.push(_),c.device.queue.writeBuffer(_,0,a);let G=_;for(let A=0;A<l.blockCount;A++){let U=e.length,P=this.layers[A],S=f.swa[A],F=S?f.ropeThetaSwa:l.ropeTheta,q=S?f.nRotSwa:f.nRot,B=(j,Q)=>q>=g?c.recRope(t,e,j,i*Q,g,Q,u,F,!1):c.recRopePartial(t,e,j,i*Q,g,Q,u,F,q),M=c.recRmsnorm(t,e,G,P.attnNorm,i,d,b),O=B(c.recMM(t,e,M,P.wq,i,d,v,!1),p),T=B(c.recMM(t,e,M,P.wk,i,d,w,!1),m),D=c.recMM(t,e,M,P.wv,i,d,w,!1),C=this.ensureKv(A,y,w);t.copyBufferToBuffer(T,0,C.k,u*w*4,i*w*4),t.copyBufferToBuffer(D,0,C.v,u*w*4,i*w*4);let H=c.recAttention(t,e,O,C.k,C.v,i,p,m,g,y,u,1/Math.sqrt(g),0,S?f.window:0),$=c.recMM(t,e,M,P.wg,i,d,p,!1),ne=c.recHeadGate(t,e,H,$,i*v,g),ae=c.recBinary(t,e,"add",c.recMM(t,e,ne,P.wo,i,v,d,!1),G,i*d),ie=c.recRmsnorm(t,e,ae,P.ffnNorm,i,d,b),ue=c.recBinary(t,e,"geglu",c.recMM(t,e,ie,P.wgate,i,d,h,!1),c.recMM(t,e,ie,P.wup,i,d,h,!1),i*h);G=c.recBinary(t,e,"add",c.recMM(t,e,ue,P.wdown,i,h,d,!1),ae,i*d),o?.push(G),o||c.recycleStorage(e.slice(U).filter(j=>j!==G))}let x=c.recRmsnorm(t,e,G,this.finalNormGpu,i,d,b),k=c.storage(d*4);return e.push(k),t.copyBufferToBuffer(x,(i-1)*d*4,k,0,d*4),k}async debugLayerOutputs(t){let e=this.engine,{embeds:a}=await this.prepare(t,0,"debug-layers"),{d:s}=this.manifest.config,i=[],u=[],o=e.device.createCommandEncoder();this.recordForward(o,i,a,null,t.length,0,u),e.device.queue.submit([o.finish()]);let c=[];for(let l of u)c.push(await e.readBack(l,t.length*s*4));return e.release(i),c}}});var pr,Hi=V(()=>{"use strict";tt();ft();Ve();pr=class extends qe{constructor(t,e,a){super(t,e,a);this.layers=[];this.finalNormW=null;let s=a.config.k2h;if(!s)throw new Error("K2hModel : manifeste sans config k2h");if(s.nExpert>0)throw new Error("K2-Horizon : variante \xE0 experts (MoE/MoVA) non g\xE9r\xE9e \u2014 seul le mod\xE8le dense l'est");if(a.tensors["blk.0.attn_q_norm.weight"]||a.tensors["blk.0.attn_gate.weight"])throw new Error("K2-Horizon : q/k norm ou porte d'attention non g\xE9r\xE9es")}get groups(){return this.manifest.config.k2h.normGroups}async loadLayer(t){await this.ensureLayerSpan(t);let e=`blk.${t}`,a=async i=>this.up(await this.dequant(`${e}.${i}.weight`)),s={attnNorm:await a("attn_norm"),ffnNorm:await a("ffn_norm"),wq:await this.mat(`${e}.attn_q.weight`),wk:await this.mat(`${e}.attn_k.weight`),wv:await this.mat(`${e}.attn_v.weight`),wo:await this.mat(`${e}.attn_output.weight`),wgate:await this.mat(`${e}.ffn_gate.weight`),wup:await this.mat(`${e}.ffn_up.weight`),wdown:await this.mat(`${e}.ffn_down.weight`)};return this.dropLayerBytes(t),s}async prewarmGpu(t){if(!this.engine.k2hOk)throw new we("K2-Horizon is not available on this GPU (startup self-check failed, or ?k2h=0).","K2-Horizon indisponible sur ce GPU (selfValidate, ou ?k2h=0).");let{blockCount:e,d:a}=this.manifest.config,s=this.layerBytes(e),i=s.reduce((o,c)=>o+c,0),u=0;for(let o=0;o<e;o++)this.layers[o]=await this.loadLayer(o),await this.engine.settleGpu(),u+=s[o],t?.(u,i);this.finalNormW=this.up(await this.dequant("output_norm.weight")),await this.getProjectionQ8(a),await this.engine.settleGpu()}prepareInputs(){return Promise.resolve(null)}unload(){this.resetState();for(let t of this.layers)for(let e of Object.values(t))_e.destroyWeight(e);this.layers=[],this.finalNormW?.destroy?.(),super.unload()}recordForward(t,e,a,s,i,u){let o=this.engine,c=this.manifest.config,{d:l,nHeads:f,nKvHeads:d,headDim:p,ffn:m,rmsEps:g,ropeTheta:h}=c,b=this.groups,v=f*p,w=d*p,y=u+i,_=o.storage(a.byteLength);e.push(_),o.device.queue.writeBuffer(_,0,a);let G=_;for(let A=0;A<c.blockCount;A++){let U=e.length,P=this.layers[A],S=o.recRmsnormGrouped(t,e,G,P.attnNorm,i,l,b,g),F=o.recRope(t,e,o.recMM(t,e,S,P.wq,i,l,v,!1),i*f,p,f,u,h,!1),q=o.recRope(t,e,o.recMM(t,e,S,P.wk,i,l,w,!1),i*d,p,d,u,h,!1),B=o.recMM(t,e,S,P.wv,i,l,w,!1),M=this.ensureKv(A,y,w);t.copyBufferToBuffer(q,0,M.k,u*w*4,i*w*4),t.copyBufferToBuffer(B,0,M.v,u*w*4,i*w*4);let O=o.recAttention(t,e,F,M.k,M.v,i,f,d,p,y,u,1/Math.sqrt(p),0,0),T=o.recBinary(t,e,"add",o.recMM(t,e,O,P.wo,i,v,l,!1),G,i*l),D=o.recRmsnormGrouped(t,e,T,P.ffnNorm,i,l,b,g),C=o.recBinary(t,e,"swiglu",o.recMM(t,e,D,P.wgate,i,l,m,!1),o.recMM(t,e,D,P.wup,i,l,m,!1),i*m);G=o.recBinary(t,e,"add",o.recMM(t,e,C,P.wdown,i,m,l,!1),T,i*l),o.recycleStorage(e.slice(U).filter(H=>H!==G))}let x=o.recRmsnormGrouped(t,e,G,this.finalNormW,i,l,b,g),k=o.storage(l*4);return e.push(k),t.copyBufferToBuffer(x,(i-1)*l*4,k,0,l*4),k}}});var gr,mr,Ni=V(()=>{"use strict";tt();Ie();ft();Bt();Ve();gr=class gr extends qe{constructor(t,e,a){super(t,e,a);this.layers=[];this.hd=null;this.mtp=null;this.convState=new Map;this.ssmState=new Map;this.convSnap=new Map;this.ssmSnap=new Map;this.hLast=null;this.hVerify=null;if(!a.config.qwen35)throw new Error("Qwen35Model : manifeste sans config qwen35")}get recurrentState(){return!0}get q(){return this.manifest.config.qwen35}get nLayer(){return this.q.nLayer}isRecurrent(t){return(t+1)%this.q.fullAttnInterval!==0}get ssm(){let t=this.q.dState,e=this.q.nGroup,a=this.q.dtRank;return{S:t,Hk:e,Hv:a,kOff:e*t,vOff:2*e*t,C:2*e*t+a*t,dInner:a*t}}async splitQGate(t){let e=await this.rawTensor(t),{nHeads:a,headDim:s,d:i}=this.manifest.config,u=2*a*s,o=e.byteLength/u;if(!Number.isInteger(o))throw new Error(`${t} : lignes non uniformes`);let c=new Uint8Array(a*s*o),l=new Uint8Array(a*s*o);for(let d=0;d<a;d++){let p=d*2*s*o,m=d*s*o,g=s*o;c.set(e.subarray(p,p+g),m),l.set(e.subarray(p+g,p+2*g),m)}let f=a*s*i;return[await this.mat(t,c,f),await this.mat(t,l,f)]}async splitEh(t){let e=await this.rawTensor(t),{d:a}=this.manifest.config,s=e.byteLength/a,i=s/2;if(!Number.isInteger(i))throw new Error(`${t} : lignes non coupables en deux`);let u=new Uint8Array(a*i),o=new Uint8Array(a*i);for(let c=0;c<a;c++)u.set(e.subarray(c*s,c*s+i),c*i),o.set(e.subarray(c*s+i,(c+1)*s),c*i);return[await this.mat(t,u,a*a),await this.mat(t,o,a*a)]}async loadAttn(t){let e=async i=>this.up(await this.dequant(`${t}.${i}`)),[a,s]=await this.splitQGate(`${t}.attn_q.weight`);return{wq:a,wqGate:s,wk:await this.mat(`${t}.attn_k.weight`),wv:await this.mat(`${t}.attn_v.weight`),wo:await this.mat(`${t}.attn_output.weight`),qNorm:await e("attn_q_norm.weight"),kNorm:await e("attn_k_norm.weight")}}async loadLayer(t){await this.ensureLayerSpan(t);let e=`blk.${t}`,a=async u=>this.up(await this.dequant(`${e}.${u}`)),s=this.isRecurrent(t),i={recurrent:s,attnNorm:await a("attn_norm.weight"),ffnNorm:await a("post_attention_norm.weight")};return this.q.moe?i.moe={router:await a("ffn_gate_inp.weight"),gateExps:await this.experts(`${e}.ffn_gate_exps.weight`),upExps:await this.experts(`${e}.ffn_up_exps.weight`),downExps:await this.experts(`${e}.ffn_down_exps.weight`),shGate:await this.mat(`${e}.ffn_gate_shexp.weight`),shUp:await this.mat(`${e}.ffn_up_shexp.weight`),shDown:await this.mat(`${e}.ffn_down_shexp.weight`),shInp:await a("ffn_gate_inp_shexp.weight")}:(i.wgate=await this.mat(`${e}.ffn_gate.weight`),i.wup=await this.mat(`${e}.ffn_up.weight`),i.wdown=await this.mat(`${e}.ffn_down.weight`)),s?(i.wqkv=await this.mat(`${e}.attn_qkv.weight`),i.wz=await this.mat(`${e}.attn_gate.weight`),i.walpha=await this.mat(`${e}.ssm_alpha.weight`),i.wbeta=await this.mat(`${e}.ssm_beta.weight`),i.conv=await a("ssm_conv1d.weight"),i.dt=await a("ssm_dt.bias"),i.A=await a("ssm_a"),i.ssmNorm=await a("ssm_norm.weight"),i.wout=await this.mat(`${e}.ssm_out.weight`)):i.attn=await this.loadAttn(e),this.dropLayerBytes(t),i}async experts(t){let e=this.manifest.tensors[t];if(e.type!=="Q4_K"&&e.type!=="Q6_K"||e.shape[0]%256!==0)throw new Error(`MoE : ${t} en ${e.type} (k = ${e.shape[0]}) non g\xE9r\xE9 \u2014 Q4_K/Q6_K, k multiple de 256`);return this.engine.uploadKq(e.type,await this.rawTensor(t))}async loadMtp(){let t=this.nLayer,e=`blk.${t}`;if(!this.manifest.tensors[`${e}.nextn.eh_proj.weight`]||!this.manifest.tensors[`${e}.attn_q.weight`])return null;await this.ensureLayerSpan(t);let a=async c=>this.up(await this.dequant(c)),[s,i]=await this.splitEh(`${e}.nextn.eh_proj.weight`),u=this.manifest.tensors[`${e}.nextn.shared_head_norm.weight`]?`${e}.nextn.shared_head_norm.weight`:"output_norm.weight",o={we:s,wh:i,enorm:await a(`${e}.nextn.enorm.weight`),hnorm:await a(`${e}.nextn.hnorm.weight`),headNorm:await a(u),attnNorm:await a(`${e}.attn_norm.weight`),attn:await this.loadAttn(e),ffnNorm:await a(`${e}.post_attention_norm.weight`),wgate:await this.mat(`${e}.ffn_gate.weight`),wup:await this.mat(`${e}.ffn_up.weight`),wdown:await this.mat(`${e}.ffn_down.weight`)};return this.dropLayerBytes(t),o}async prewarmGpu(t){if(!this.engine.qwen35SsmOk)throw new we("Qwen 3.5 is not available on this GPU (startup self-check failed, or ?qwen35ssm=0).","Qwen 3.5 indisponible sur ce GPU (selfValidate, ou ?qwen35ssm=0).");if(this.q.moe&&!this.engine.moeOk)throw new we("Mixture-of-experts models are not available on this GPU (MoE self-check failed, or ?moe=0).","Mod\xE8le \xE0 experts indisponible sur ce GPU (selfValidate MoE, ou ?moe=0).");this.loadHadamard();let{d:e}=this.manifest.config,a=this.layerBytes(this.nLayer),s=a.reduce((c,l)=>c+l,0),i=0;for(let c=0;c<this.nLayer;c++)this.layers[c]=await this.loadLayer(c),await this.engine.settleGpu(),i+=a[c],t?.(i,s);gr.mtpOn&&this.engine.gemvMOk&&!this.q.moe&&!this.hd&&(this.mtp=await this.loadMtp().catch(c=>(console.warn("[qwen35] couche MTP illisible, d\xE9codage classique :",c),null)),await this.engine.settleGpu()),await this.getFinalNormGpu(),await this.getProjectionQ8(e);let u=globalThis,o=c=>this.engine.device.createBuffer({size:c,usage:u.GPUBufferUsage.STORAGE|u.GPUBufferUsage.COPY_DST|u.GPUBufferUsage.COPY_SRC});this.hLast=o(e*4),this.hVerify=o(2*e*4),await this.engine.settleGpu()}resetState(){super.resetState();for(let t of[this.convState,this.ssmState,this.convSnap,this.ssmSnap]){for(let e of t.values())e.destroy?.();t.clear()}}zeroed(t){let e=globalThis;return this.engine.device.createBuffer({size:t,usage:e.GPUBufferUsage.STORAGE|e.GPUBufferUsage.COPY_DST|e.GPUBufferUsage.COPY_SRC})}stateFor(t,e,a){let s=t.get(e);return s||(s=this.zeroed(a),t.set(e,s)),s}prepareInputs(){return Promise.resolve(null)}loadHadamard(){let t=this.manifest.metadata,e=t["prism.hadamard.version"];if(e===void 0)return;let a=d=>{throw new Error(`prism.hadamard : ${d} \u2014 ce mod\xE8le ne peut pas tourner correctement ici.`)};Number(e)!==1&&a(`version ${String(e)} non g\xE9r\xE9e (1 seulement : t\xEAte explicite, pas de t\xEAte latente partag\xE9e)`),Number(t["prism.hadamard.block_size"])!==1024&&a(`bloc de ${String(t["prism.hadamard.block_size"])} (1 024 seulement)`),t["prism.hadamard.transform"]!=="normalized-sylvester-walsh-hadamard"&&a(`transform\xE9e \xAB ${String(t["prism.hadamard.transform"])} \xBB`),t["prism.hadamard.axis"]!=="input-last-dimension"&&a(`axe \xAB ${String(t["prism.hadamard.axis"])} \xBB`),this.q.moe&&a("mod\xE8le \xE0 experts"),this.engine.hadamardOk||a("rotation de Hadamard indisponible sur ce GPU (selfValidate)");let s=t["prism.hadamard.sign_widths"]??[],i=t["prism.hadamard.sign_values"]??[],u=new Map,o=0;for(let d of s){let p=Float32Array.from(i.slice(o,o+d));(p.length!==d||p.some(m=>m!==1&&m!==-1))&&a(`signes de largeur ${d} invalides`),u.set(d,p),o+=d}o!==i.length&&a("longueur des signes incoh\xE9rente");let{S:c,Hk:l,Hv:f}=this.ssm;this.hd={rot:new Set(t["prism.hadamard.weight_names"]??[]),inv:new Set(t["prism.hadamard.inverse_weight_names"]??[]),signsCpu:u,signs:new Map([...u].map(([d,p])=>[d,this.up(p)])),perm:t["prism.hadamard.gdn_v_grouped"]?{hd:c,nk:l,rep:f/l}:null},console.info(`[qwen35] prism.hadamard : ${this.hd.rot.size} poids repli\xE9s, ${this.hd.inv.size} table(s) latente(s), FWHT ${this.engine.fwhtOk?"rapide":"na\xEFve"}`)}rotIn(t,e,a,s,i,u,o=!1){if(!this.hd)return a;let c=u.filter(f=>this.hd.rot.has(f)).length;if(c===0)return a;if(c!==u.length)throw new Error(`prism.hadamard : ${u.join(", ")} partagent une entr\xE9e mais pas leur repliement`);let l=this.hd.signs.get(i);if(!l)throw new Error(`prism.hadamard : pas de signes pour la largeur ${i}`);return this.engine.recHadamard(t,e,a,s,i,l,o?this.hd.perm??void 0:void 0)}async embed(t,e){let a=await super.embed(t,e);if(!this.hd?.inv.has("token_embd.weight"))return a;let s=this.hd.signsCpu.get(e);if(!s)throw new Error(`prism.hadamard : pas de signes pour l'embedding (largeur ${e})`);for(let i=0;i<t.length;i++)a.set($r(a.subarray(i*e,(i+1)*e),s),i*e);return a}recordHead(t,e,a,s,i){let u=this.rotIn(t,e,a,s,this.manifest.config.d,["output.weight"]);return super.recordHead(t,e,u,s,i)}unload(){this.resetState();let t=a=>"destroy"in a||"codes"in a||"nib"in a||"kq"in a,e=a=>{for(let[s,i]of Object.entries(a))s==="recurrent"||!i||typeof i!="object"||(t(i)?_e.destroyWeight(i):e(i))};for(let a of this.layers)e(a);this.mtp&&e(this.mtp),this.layers=[],this.mtp=null,this.hLast?.destroy?.(),this.hVerify?.destroy?.(),super.unload()}recordAttn(t,e,a,s,i,u,o){let c=this.engine,{d:l,nHeads:f,nKvHeads:d,headDim:p,rmsEps:m,ropeTheta:g}=this.manifest.config,h=o+u,b=d*p,v=f*p,w=`blk.${i}`,y=this.rotIn(t,e,a,u,l,[`${w}.attn_q.weight`,`${w}.attn_k.weight`,`${w}.attn_v.weight`]),_=c.recMM(t,e,y,s.wq,u,l,v,!1),G=c.recMM(t,e,y,s.wqGate,u,l,v,!1),x=c.recMM(t,e,y,s.wk,u,l,b,!1),k=c.recMM(t,e,y,s.wv,u,l,b,!1);_=c.recRopePartial(t,e,c.recRmsnorm(t,e,_,s.qNorm,u*f,p,m),u*f,p,f,o,g,this.q.nRot);let A=c.recRopePartial(t,e,c.recRmsnorm(t,e,x,s.kNorm,u*d,p,m),u*d,p,d,o,g,this.q.nRot),U=this.ensureKv(i,h,b);t.copyBufferToBuffer(A,0,U.k,o*b*4,u*b*4),t.copyBufferToBuffer(k,0,U.v,o*b*4,u*b*4);let P=c.recAttention(t,e,_,U.k,U.v,u,f,d,p,h,o,1/Math.sqrt(p),0,0),S=c.storage(u*v*4);e.push(S),c.recordPass(t,"sigmoid",[G,S],c.grid1D(u*v));let F=this.rotIn(t,e,c.recBinary(t,e,"mul",P,S,u*v),u,v,[`${w}.attn_output.weight`]);return c.recMM(t,e,F,s.wo,u,v,l,!1)}recordLayers(t,e,a,s,i,u=!1){let o=this.engine,c=this.manifest.config,{d:l,ffn:f,rmsEps:d}=c,{S:p,Hk:m,Hv:g,kOff:h,vOff:b,C:v,dInner:w}=this.ssm,y=o.storage(a.byteLength);e.push(y),o.device.queue.writeBuffer(y,0,a);for(let _=0;_<this.nLayer;_++){let G=e.length,x=this.layers[_],k=`blk.${_}`,A=o.recRmsnorm(t,e,y,x.attnNorm,s,l,d),U;if(x.recurrent){let F=this.stateFor(this.convState,_,3*v*4),q=this.stateFor(this.ssmState,_,g*p*p*4),B=u?this.stateFor(this.convSnap,_,3*v*4):void 0,M=u?this.stateFor(this.ssmSnap,_,g*p*p*4):void 0,O=this.rotIn(t,e,A,s,l,[`${k}.attn_qkv.weight`,`${k}.attn_gate.weight`]),T=o.recMM(t,e,O,x.wqkv,s,l,v,!1),D=o.recMM(t,e,O,x.wz,s,l,w,!1),C=o.recMM(t,e,this.rotIn(t,e,A,s,l,[`${k}.ssm_alpha.weight`]),x.walpha,s,l,g,!1),H=o.recMM(t,e,this.rotIn(t,e,A,s,l,[`${k}.ssm_beta.weight`]),x.wbeta,s,l,g,!1),$=o.recQwen35Conv(t,e,T,x.conv,F,s,v,B,0),ne=o.recQwen35Gdn(t,e,$,C,H,x.dt,x.A,q,s,g,m,p,v,h,b,d,M,0),ae=o.recRmsnorm(t,e,ne,x.ssmNorm,s*g,p,d),ie=o.recBinary(t,e,"swiglu",D,ae,s*w);U=o.recMM(t,e,this.rotIn(t,e,ie,s,w,[`${k}.ssm_out.weight`],!0),x.wout,s,w,l,!1)}else U=this.recordAttn(t,e,A,x.attn,_,s,i);let P=o.recBinary(t,e,"add",y,U,s*l),S=o.recRmsnorm(t,e,P,x.ffnNorm,s,l,d);if(x.moe)y=o.recBinary(t,e,"add",P,this.recordMoe(t,e,S,x.moe,s),s*l);else{let F=this.rotIn(t,e,S,s,l,[`${k}.ffn_gate.weight`,`${k}.ffn_up.weight`]),q=o.recBinary(t,e,"swiglu",o.recMM(t,e,F,x.wgate,s,l,f,!1),o.recMM(t,e,F,x.wup,s,l,f,!1),s*f);y=o.recBinary(t,e,"add",P,o.recMM(t,e,this.rotIn(t,e,q,s,f,[`${k}.ffn_down.weight`]),x.wdown,s,f,l,!1),s*l)}o.recycleStorage(e.slice(G).filter(F=>F!==y))}return o.recRmsnorm(t,e,y,this.finalNormGpu,s,l,d)}recordMoe(t,e,a,s,i){let u=this.engine,{d:o}=this.manifest.config,{nExpert:c,nUsed:l,ffExp:f,ffShexp:d,scale:p}=this.q.moe,m=u.recMM(t,e,a,s.router,i,o,c,!1),g=u.recMoeRoute(t,e,m,i,c,l,p),h=i>=8&&u.moeGemmOk?u.recMoeGroup(t,e,g.ids,i*l,c):null,b=(A,U,P,S,F)=>h?u.recMoeGemm(t,e,A,U,h,i*l,c,i,P,S,F):u.recMoeGemv(t,e,A,U,g.ids,i*l,P,S,F),v=b(a,s.gateExps,l,o,f),w=b(a,s.upExps,l,o,f),y=u.recBinary(t,e,"swiglu",v,w,i*l*f),_=b(y,s.downExps,1,f,o),G=u.recMoeSum(t,e,_,g.w,i,l,o),x=u.recMM(t,e,u.recBinary(t,e,"swiglu",u.recMM(t,e,a,s.shGate,i,o,d,!1),u.recMM(t,e,a,s.shUp,i,o,d,!1),i*d),s.shDown,i,d,o,!1),k=u.recMM(t,e,a,s.shInp,i,o,1,!1);return u.recBinary(t,e,"add",G,u.recHeadGate(t,e,x,k,i*o,o),i*o)}recordForward(t,e,a,s,i,u){let{d:o}=this.manifest.config,c=this.recordLayers(t,e,a,i,u),l=this.engine.storage(o*4);return e.push(l),t.copyBufferToBuffer(c,(i-1)*o*4,l,0,o*4),l}recordMtp(t,e,a,s,i,u){let o=this.engine,c=this.mtp,{d:l,ffn:f,rmsEps:d}=this.manifest.config,p=o.storage(s.byteLength);e.push(p),o.device.queue.writeBuffer(p,0,s);let m=o.recRmsnorm(t,e,p,c.enorm,i,l,d),g=o.recRmsnorm(t,e,a,c.hnorm,i,l,d),h=o.recBinary(t,e,"add",o.recMM(t,e,m,c.we,i,l,l,!1),o.recMM(t,e,g,c.wh,i,l,l,!1),i*l),b=o.recRmsnorm(t,e,h,c.attnNorm,i,l,d),v=o.recBinary(t,e,"add",h,this.recordAttn(t,e,b,c.attn,this.nLayer,i,u),i*l),w=o.recRmsnorm(t,e,v,c.ffnNorm,i,l,d),y=o.recBinary(t,e,"swiglu",o.recMM(t,e,w,c.wgate,i,l,f,!1),o.recMM(t,e,w,c.wup,i,l,f,!1),i*f),_=o.recBinary(t,e,"add",v,o.recMM(t,e,y,c.wdown,i,f,l,!1),i*l);return o.recRmsnorm(t,e,_,c.headNorm,i,l,d)}speculativeReady(){return!!this.mtp}async specPrefill(t,e,a,s,i){let u=this.engine,{d:o}=this.manifest.config,c=t.length,{embeds:l,tiles:f}=await this.prepare(t,e,a),d=[],p=u.device.createCommandEncoder(),m=this.recordLayers(p,d,l,c,e),g=u.storage(o*4);d.push(g),p.copyBufferToBuffer(m,(c-1)*o*4,g,0,o*4);let h=e===0?1:0,b=c-h;if(b>0){let y=u.storage(b*o*4);d.push(y),h===0&&p.copyBufferToBuffer(this.hLast,0,y,0,o*4),c>1&&p.copyBufferToBuffer(m,0,y,(1-h)*o*4,(c-1)*o*4),this.recordMtp(p,d,y,l.subarray(h*o),b,e+h)}p.copyBufferToBuffer(g,0,this.hLast,0,o*4);let v=this.recordTopK(p,d,this.recordHead(p,d,g,1,f),this.projVocab,s,i),[w]=await this.readTopKs(p,[v]);return u.release(d),w}async specDraft(t,e,a){let s=this.engine,{d:i}=this.manifest.config,u=t.length,o=await this.embed(t,i),c=await this.getProjectionQ8(i),l=[],f=s.device.createCommandEncoder(),d=a==="last"?this.hLast:this.hVerify,p=this.recordMtp(f,l,d,o,u,e),m=s.storage(i*4);l.push(m),f.copyBufferToBuffer(p,(u-1)*i*4,m,0,i*4);let g=this.recordTopK(f,l,this.recordHead(f,l,m,1,c),this.projVocab,[],1,64),[h]=await this.readTopKs(f,[g]);return s.release(l),h.ids[0]}async specVerify(t,e,a,s,i,u,o){let c=this.engine,{d:l}=this.manifest.config,f=this.projVocab,{embeds:d,tiles:p}=await this.prepare([t,e],a,s),m=[],g=c.device.createCommandEncoder(),h=this.recordLayers(g,m,d,2,a,!0);g.copyBufferToBuffer(h,0,this.hVerify,0,2*l*4);let b=this.recordHead(g,m,h,2,p),v=c.storage(f*4);m.push(v),g.copyBufferToBuffer(b,f*4,v,0,f*4);let w=this.recordTopK(g,m,b,f,i,o),y=this.recordTopK(g,m,v,f,u,o),[_,G]=await this.readTopKs(g,[w,y]);return c.release(m),[_,G]}specRollback(){let t=this.engine.device.createCommandEncoder();for(let[e,a]of this.convSnap)t.copyBufferToBuffer(a,0,this.convState.get(e),0,a.size);for(let[e,a]of this.ssmSnap)t.copyBufferToBuffer(a,0,this.ssmState.get(e),0,a.size);this.engine.device.queue.submit([t.finish()])}};gr.mtpOn=(()=>{try{return re("mtp")!=="0"}catch{return!0}})();mr=gr});var xt,$i=V(()=>{"use strict";tt();ft();Ve();xt=class extends qe{constructor(t,e,a){super(t,e,a);this.layers=[];this.ropeFf=null;this.convState=new Map;this.hook=null;this.dspark=null;this.unloaded=!1;let s=a.config;if(s.lfm3)this.l3=s.lfm3,this.isLfm2=!1;else if(s.lfm2)this.isLfm2=!0,this.l3={attn:s.lfm2.kvHeadsPerLayer.map(i=>i>0),swa:s.lfm2.kvHeadsPerLayer.map(()=>!1),window:0,ropeThetaSwa:s.ropeTheta,lCache:s.lfm2.lCache};else throw new Error("Lfm3Model : manifeste sans config lfm3 ni lfm2")}get recurrentState(){return!0}async getFinalNormGpu(){if(!this.finalNormGpu){let t=this.manifest.tensors["output_norm.weight"]?"output_norm.weight":"token_embd_norm.weight";this.finalNormGpu=this.engine.uploadGpu(await this.dequant(t))}return this.finalNormGpu}async loadLayer(t){await this.ensureLayerSpan(t);let e=`blk.${t}`,a=f=>!!this.manifest.tensors[`${e}.${f}.weight`],s=async f=>this.up(await this.dequant(`${e}.${f}.weight`)),[i,u,o,c]=await Promise.all([s("attn_norm"),s("ffn_norm"),a("post_attention_norm")?s("post_attention_norm"):Promise.resolve(void 0),a("post_ffw_norm")?s("post_ffw_norm"):Promise.resolve(void 0)]),l={attnNorm:i,ffnNorm:u,postAttnNorm:o,postFfnNorm:c,wgate:await this.mat(`${e}.ffn_gate.weight`),wup:await this.mat(`${e}.ffn_up.weight`),wdown:await this.mat(`${e}.ffn_down.weight`)};return this.l3.attn[t]?(l.wq=await this.mat(`${e}.attn_q.weight`),l.wk=await this.mat(`${e}.attn_k.weight`),l.wv=await this.mat(`${e}.attn_v.weight`),a("attn_gate")&&(l.wg=await this.mat(`${e}.attn_gate.weight`)),l.wo=await this.mat(`${e}.attn_output.weight`),l.qNorm=await s("attn_q_norm"),l.kNorm=await s("attn_k_norm")):(l.convW=await s("shortconv.conv"),l.inProj=await this.mat(`${e}.shortconv.in_proj.weight`),l.outProj=await this.mat(`${e}.shortconv.out_proj.weight`)),this.dropLayerBytes(t),l}async prewarmGpu(t){if(this.isLfm2?!this.engine.lfm2GraphOk:!this.engine.lfm3Ok)throw this.isLfm2?new we("LFM2 GGUF is not available on this GPU (startup self-check failed, or ?lfm2gguf=0).","LFM2 en GGUF indisponible sur ce GPU (selfValidate, ou ?lfm2gguf=0)."):new we("LFM3 is not available on this GPU (startup self-check failed, or ?lfm3=0).","LFM3 indisponible sur ce GPU (selfValidate, ou ?lfm3=0).");let{blockCount:e,d:a,headDim:s}=this.manifest.config,i=this.layerBytes(e),u=i.reduce((l,f)=>l+f,0),o=0,c=this.manifest.tensors["rope_freqs.weight"]?await this.dequant("rope_freqs.weight"):new Float32Array(s/2).fill(1);this.ropeFf=this.up(c);for(let l=0;l<e;l++)this.layers[l]=await this.loadLayer(l),await this.engine.settleGpu(),o+=i[l],t?.(o,u);await this.getFinalNormGpu(),await this.getProjectionQ8(a),await this.engine.settleGpu()}prepareInputs(){return Promise.resolve(null)}resetState(){super.resetState();for(let t of this.convState.values())t.destroy?.();this.convState.clear()}convFor(t){let e=this.convState.get(t);if(!e){let a=globalThis;e=this.engine.device.createBuffer({size:(this.l3.lCache-1)*this.manifest.config.d*4,usage:a.GPUBufferUsage.STORAGE|a.GPUBufferUsage.COPY_DST|a.GPUBufferUsage.COPY_SRC}),this.convState.set(t,e)}return e}unload(){this.unloaded=!0,this.dspark?.unload(),this.dspark=null,this.resetState();for(let t of this.layers)for(let e of Object.values(t))e&&_e.destroyWeight(e);this.layers=[],this.ropeFf?.destroy?.(),this.ropeFf=null,super.unload()}recordForward(t,e,a,s,i,u,o){let c=this.engine,l=this.manifest.config,f=this.l3,{d,nHeads:p,nKvHeads:m,headDim:g,ffn:h,rmsEps:b}=l,v=p*g,w=m*g,y=u+i,_=c.storage(a.byteLength);e.push(_),c.device.queue.writeBuffer(_,0,a);let G=_;for(let A=0;A<l.blockCount;A++){let U=e.length,P=this.layers[A],S=c.recRmsnorm(t,e,G,P.attnNorm,i,d,b),F;if(f.attn[A]){let T=f.swa[A],D=(ue,j)=>T?c.recRope(t,e,ue,i*j,g,j,u,f.ropeThetaSwa,!1):c.recRopeFactors(t,e,ue,this.ropeFf,i*j,g,j,u,l.ropeTheta,!1),C=D(c.recRmsnorm(t,e,c.recMM(t,e,S,P.wq,i,d,v,!1),P.qNorm,i*p,g,b),p),H=D(c.recRmsnorm(t,e,c.recMM(t,e,S,P.wk,i,d,w,!1),P.kNorm,i*m,g,b),m),$=c.recMM(t,e,S,P.wv,i,d,w,!1),ne=this.ensureKv(A,y,w);t.copyBufferToBuffer(H,0,ne.k,u*w*4,i*w*4),t.copyBufferToBuffer($,0,ne.v,u*w*4,i*w*4);let ae=c.recAttention(t,e,C,ne.k,ne.v,i,p,m,g,y,u,1/Math.sqrt(g),0,T?f.window:0),ie=P.wg?c.recHeadGate(t,e,ae,c.recMM(t,e,S,P.wg,i,d,p,!1),i*v,g):ae;F=c.recMM(t,e,ie,P.wo,i,v,d,!1)}else{let T=c.recMM(t,e,S,P.inProj,i,d,3*d,!1);if(this.hook){let C=this.convFor(A),H=(f.lCache-1)*d*4,$=c.storage(H);e.push($),t.copyBufferToBuffer(C,0,$,0,H),this.hook.snap.set(A,$),this.hook.bcx.set(A,T)}let D=c.recShortConv(t,e,T,this.convFor(A),P.convW,d,f.lCache,i);F=c.recMM(t,e,D,P.outProj,i,d,d,!1)}P.postAttnNorm&&(F=c.recRmsnorm(t,e,F,P.postAttnNorm,i,d,b));let q=c.recBinary(t,e,"add",F,G,i*d),B=c.recRmsnorm(t,e,q,P.ffnNorm,i,d,b),M=c.recBinary(t,e,"swiglu",c.recMM(t,e,B,P.wgate,i,d,h,!1),c.recMM(t,e,B,P.wup,i,d,h,!1),i*h),O=c.recMM(t,e,M,P.wdown,i,h,d,!1);P.postFfnNorm&&(O=c.recRmsnorm(t,e,O,P.postFfnNorm,i,d,b)),G=c.recBinary(t,e,"add",O,q,i*d),o?.push(G),o||c.recycleStorage(e.slice(U).filter(T=>T!==G))}let x=c.recRmsnorm(t,e,G,this.finalNormGpu,i,d,b);this.hook&&(this.hook.normed=x);let k=c.storage(d*4);return e.push(k),t.copyBufferToBuffer(x,(i-1)*d*4,k,0,d*4),k}async specPrepare(t,e,a){return(await this.prepare(t,e,a)).embeds}headTiles(){return this.getProjectionQ8(this.manifest.config.d)}recordVerify(t,e,a,s,i,u){this.hook=u;try{this.recordForward(t,e,a,null,s,i,u.taps)}finally{this.hook=null}return u.normed}recordRowsTopK(t,e,a,s,i,u,o){let c=this.engine,{d:l}=this.manifest.config,f=this.projVocab,d=this.projQ8;if(s.length===1){let m=c.storage(l*4);return e.push(m),t.copyBufferToBuffer(a,s[0]*l*4,m,0,l*4),[this.recordTopK(t,e,this.recordHead(t,e,m,1,d),f,i[0]??[],u,o)]}if(!s.every((m,g)=>m===g))throw new Error("recordRowsTopK : une ligne, ou les lignes 0..T-1");let p=this.recordHead(t,e,a,s.length,d);return s.map((m,g)=>{let h=c.storage(f*4);return e.push(h),t.copyBufferToBuffer(p,m*f*4,h,0,f*4),this.recordTopK(t,e,h,f,i[g]??[],u,o)})}readRows(t,e,a){return this.readTopKs(t,e,a)}recordConvRewind(t,e,a,s,i){if(s>=i)return;let u=this.engine,{d:o}=this.manifest.config,c=this.l3.lCache;for(let[l,f]of a.bcx){let d=this.convFor(l);if(s>=c-1&&u.lfm2BatchOk){let p=u.uniform([o,c,s]);e.push(p),u.recordPass(t,"lfm2_shortconv_state",[p,f,d],u.grid1D((c-1)*o))}else{t.copyBufferToBuffer(a.snap.get(l),0,d,0,(c-1)*o*4);for(let p=0;p<s;p++){let m=u.storage(3*o*4);e.push(m),t.copyBufferToBuffer(f,p*3*o*4,m,0,3*o*4),u.recLfm2ShortConv(t,e,m,d,this.layers[l].convW,o,c)}}}}}});var hr,zi=V(()=>{"use strict";ft();Ve();hr=class r extends qe{constructor(t,e,a,s){super(t,e,a);this.target=s;this.dl=[];this.fc=null;this.encNorm=null;this.outNorm=null;this.w1=null;this.w2=null;this.maskEmb=null;this.tiles=[];let i=a.metadata??{},u=i["dflash.target_layers"];this.targetLayers=Array.isArray(u)?u.map(Number):[],this.maskId=Number(i["tokenizer.ggml.mask_token_id"]??-1),this.blockSize=Number(i["dflash.block_size"]??0)}static unsupported(t){if(t.arch!=="dflash")return`arch ${t.arch}, pas dflash`;let e=t.tensors;return!e["markov_w1.weight"]||!e["markov_w2.weight"]?"pas de t\xEAte de Markov (DFlash simple)":e["markov_w1.weight"].type!=="Q4_K"||e["markov_w2.weight"].type!=="Q4_K"?`Markov en ${e["markov_w1.weight"].type} (seul Q4_K est c\xE2bl\xE9)`:!e["fc.weight"]||e["dspark_joint_proj.weight"]?"variante non prise en charge (sans fc, ou Markov r\xE9currente)":Number(t.metadata?.["tokenizer.ggml.mask_token_id"]??-1)<0?"mask_token_id absent":null}get featDim(){return this.targetLayers.length*this.manifest.config.d}async prewarmGpu(){if(!this.engine.dsparkOk)throw new we("The DSpark drafter is not available on this GPU (startup self-check failed, or ?dspark=0).","Drafter DSpark indisponible sur ce GPU (selfValidate, ou ?dspark=0).");let t=r.unsupported(this.manifest);if(t)throw new Error(`drafter DSpark : ${t}`);let{blockCount:e,d:a}=this.manifest.config,s=async i=>this.up(await this.dequant(i));this.fc=await this.mat("fc.weight"),this.encNorm=await s("enc.output_norm.weight"),this.outNorm=await s("output_norm.weight"),this.w1=this.engine.uploadKq("Q4_K",await this.rawTensor("markov_w1.weight")),this.w2=this.engine.uploadKq("Q4_K",await this.rawTensor("markov_w2.weight")),this.rawCache.delete("markov_w1.weight"),this.rawCache.delete("markov_w2.weight"),this.rawCache.delete("fc.weight");for(let i=0;i<e;i++){await this.ensureLayerSpan(i);let u=`blk.${i}`;this.dl[i]={attnNorm:await s(`${u}.attn_norm.weight`),ffnNorm:await s(`${u}.ffn_norm.weight`),qNorm:await s(`${u}.attn_q_norm.weight`),kNorm:await s(`${u}.attn_k_norm.weight`),wq:await this.mat(`${u}.attn_q.weight`),wk:await this.mat(`${u}.attn_k.weight`),wv:await this.mat(`${u}.attn_v.weight`),wo:await this.mat(`${u}.attn_output.weight`),wgate:await this.mat(`${u}.ffn_gate.weight`),wup:await this.mat(`${u}.ffn_up.weight`),wdown:await this.mat(`${u}.ffn_down.weight`)},this.dropLayerBytes(i),await this.engine.settleGpu()}this.tiles=await this.target.headTiles(),this.projVocab=this.tiles.reduce((i,u)=>Math.max(i,u.r0+u.rows),0),this.maskEmb=await this.target.embed([this.maskId],a)}reserve(t){let{blockCount:e,nKvHeads:a,headDim:s}=this.manifest.config;for(let i=0;i<e;i++)this.ensureKv(i,t,a*s)}kvRope(t,e,a,s,i,u,o){let{headDim:c,rmsEps:l,ropeTheta:f}=this.manifest.config,d=this.engine;return d.recRope(t,e,d.recRmsnorm(t,e,a,s,i*u,c,l),i*u,c,u,o,f,!1)}recordInject(t,e,a,s,i){let u=this.engine,o=this.manifest.config,{d:c,nKvHeads:l,headDim:f,rmsEps:d}=o,p=l*f,m=u.recRmsnorm(t,e,u.recMM(t,e,a,this.fc,s,this.featDim,c,!1),this.encNorm,s,c,d);for(let g=0;g<o.blockCount;g++){let h=this.dl[g],b=this.kvRope(t,e,u.recMM(t,e,m,h.wk,s,c,p,!1),h.kNorm,s,l,i),v=u.recMM(t,e,m,h.wv,s,c,p,!1),w=this.ensureKv(g,i+s,p);t.copyBufferToBuffer(b,0,w.k,i*p*4,s*p*4),t.copyBufferToBuffer(v,0,w.v,i*p*4,s*p*4)}}recordDraft(t,e,a,s,i,u){let o=this.engine,c=this.manifest.config,{d:l,nHeads:f,nKvHeads:d,headDim:p,ffn:m,rmsEps:g}=c,h=f*p,b=d*p,v=i+u,w=new Float32Array(u*l);w.set(s.subarray(0,l),0);for(let S=1;S<u;S++)w.set(this.maskEmb,S*l);let y=o.storage(w.byteLength);e.push(y),o.device.queue.writeBuffer(y,0,w);let _=y;for(let S=0;S<c.blockCount;S++){let F=this.dl[S],q=o.recRmsnorm(t,e,_,F.attnNorm,u,l,g),B=this.kvRope(t,e,o.recMM(t,e,q,F.wq,u,l,h,!1),F.qNorm,u,f,i),M=this.kvRope(t,e,o.recMM(t,e,q,F.wk,u,l,b,!1),F.kNorm,u,d,i),O=o.recMM(t,e,q,F.wv,u,l,b,!1),T=this.ensureKv(S,v,b);t.copyBufferToBuffer(M,0,T.k,i*b*4,u*b*4),t.copyBufferToBuffer(O,0,T.v,i*b*4,u*b*4);let D=o.recAttentionFull(t,e,B,T.k,T.v,u,f,d,p,v,1/Math.sqrt(p)),C=o.recBinary(t,e,"add",o.recMM(t,e,D,F.wo,u,h,l,!1),_,u*l),H=o.recRmsnorm(t,e,C,F.ffnNorm,u,l,g),$=o.recBinary(t,e,"swiglu",o.recMM(t,e,H,F.wgate,u,l,m,!1),o.recMM(t,e,H,F.wup,u,l,m,!1),u*m);_=o.recBinary(t,e,"add",o.recMM(t,e,$,F.wdown,u,m,l,!1),C,u*l)}let G=o.recRmsnorm(t,e,_,this.outNorm,u,l,g),x=this.recordHead(t,e,G,u,this.tiles),k=this.projVocab,A=o.storage(16);e.push(A),o.device.queue.writeBuffer(A,0,new Uint32Array([a,0,0,0]));let U=[],P=A;for(let S=0;S<u;S++){let F=o.recDsparkMarkov(t,e,P,0,this.w1.buf,this.w2.buf,x,S,k);P=this.recordTopK(t,e,F,k,[],1,1),U.push(P)}return U}async readDrafts(t,e){return(await this.readTopKs(t,e,1)).map(s=>s.ids[0])}recordForward(){throw new Error("DsparkDrafter : pas de forward autonome (recordDraft)")}prepareInputs(){return Promise.resolve(null)}unload(){this.resetState();for(let t of this.dl)for(let e of Object.values(t))e&&qe.destroyWeight(e);this.dl=[];for(let t of[this.fc,this.encNorm,this.outNorm])t&&qe.destroyWeight(t);this.w1?.buf?.destroy?.(),this.w2?.buf?.destroy?.(),this.fc=this.encNorm=this.outNorm=this.w1=this.w2=null,this.tiles=[],this.projQ8=null,super.unload()}}});var Qi,br,Ii=V(()=>{"use strict";Qi=(r,n,t)=>r!==1?[...new Set(n.slice(-t))]:[],br=class{constructor(n,t,e){this.target=n;this.drafter=t;this.engine=e;this.stats={rounds:0,drafted:0,accepted:0,draftMs:0,verifyMs:0,prefillMs:0};this.session="";this.n=0;this.pending=null}canContinue(n,t){return t===0||n===this.session&&t===this.position}recordFeat(n,t,e,a){let s=this.engine,i=this.drafter.manifest.config.d,u=this.drafter.featDim,o=s.storage(a*u*4);return t.push(o),this.drafter.targetLayers.forEach((c,l)=>{for(let f=0;f<a;f++)n.copyBufferToBuffer(e[c-1],f*i*4,o,(f*u+l*i)*4,i*4)}),o}async prefill(n,t,e,a,s,i,u){return this.guard(()=>this.prefillInner(n,t,e,a,s,i,u))}async guard(n){try{return await n()}catch(t){throw this.pending&&(this.engine.release(this.pending.trash),this.pending=null),this.session="",t}}async prefillInner(n,t,e,a,s,i,u){let o=this.target,c=this.drafter,l=this.engine,f=performance.now();if(t===0||e!==this.session)this.pending&&(l.release(this.pending.trash),this.pending=null),c.reset(),this.session=e;else if(t!==this.position)throw new Error(`DSpark : prefill \xE0 ${t}, la session est \xE0 ${this.position} (canContinue d'abord)`);this.flush();let d=n.length,p=await o.specPrepare(n,t,e);c.reserve(t+d+1);let m=[],g=l.device.createCommandEncoder(),h={taps:[],bcx:new Map,snap:new Map,normed:null},b=o.recordVerify(g,m,p,d,t,h);c.recordInject(g,m,this.recordFeat(g,m,h.taps,d),d,t);let v=null;return a?[v]=await o.readRows(g,o.recordRowsTopK(g,m,b,[d-1],[s],i,u),u):l.device.queue.submit([g.finish()]),l.release(m),this.n=t+d,this.stats.prefillMs+=performance.now()-f,v}async step(n,t,e,a){return this.guard(()=>this.stepInner(n,t,e,a))}async stepInner(n,t,e,a){let s=this.target,i=this.drafter,u=this.engine,o=s.manifest.config.d,c=Math.max(1,Math.min(a.B,i.blockSize||a.B));if(e!==this.session||t!==this.position)throw new Error(`DSpark : position ${t} \u2260 \xE9tat de la session (${this.position})`);let l=performance.now(),f=await s.embed([n],o);i.reserve(t+c+1);let d=[],p=u.device.createCommandEncoder(),m=this.pending;m&&s.recordConvRewind(p,d,m.hook,m.A,m.T);let g=await i.readDrafts(p,i.recordDraft(p,d,n,f,t,c));m&&u.release(m.trash),u.release(d),this.pending=null,this.stats.draftMs+=performance.now()-l,l=performance.now();let h=[n,...g],b=h.length,v=await s.specPrepare(h,t,e),w=[];p=u.device.createCommandEncoder();let y={taps:[],bcx:new Map,snap:new Map,normed:null},_=s.recordVerify(p,w,v,b,t,y);i.recordInject(p,w,this.recordFeat(p,w,y.taps,b),b,t);let G=h.map((A,U)=>Qi(a.penalty,a.window.concat(g.slice(0,U)),a.W)),x=await s.readRows(p,s.recordRowsTopK(p,w,_,h.map((A,U)=>U),G,a.penalty,a.K),a.K);this.stats.verifyMs+=performance.now()-l;let k=[];for(let A=0;A<=c;A++){let U=a.pick(x[A],A,g.slice(0,A));if(k.push(U),A===c||U!==g[A])break}return this.stats.rounds++,this.stats.drafted+=c,this.stats.accepted+=k.length-1,this.pending={hook:y,T:b,A:k.length,n0:t,trash:w},this.n=t+b,k}keep(n){this.pending&&(this.pending.A=Math.max(0,Math.min(n,this.pending.A)))}get position(){return this.pending?this.pending.n0+this.pending.A:this.n}finish(){this.flush()}flush(){let n=this.pending;if(!n)return;let t=this.engine,e=t.device.createCommandEncoder(),a=[];this.target.recordConvRewind(e,a,n.hook,n.A,n.T),t.device.queue.submit([e.finish()]),t.release(n.trash),t.release(a),this.n=n.n0+n.A,this.pending=null}unload(){this.pending&&(this.engine.release(this.pending.trash),this.pending=null),this.drafter.unload()}async generate(n,t,e,a,s,i){let u=s.penalty??1,o=s.recentWindow??64;Object.assign(this.stats,{rounds:0,drafted:0,accepted:0,draftMs:0,verifyMs:0,prefillMs:0});let c=[],l=[...n],f=s.prefillChunk??256,d=null;for(let g=0;g<n.length;g+=f){let h=g+f>=n.length;d=await this.prefill(n.slice(g,g+f),g,a,h,h?Qi(u,l,o):[],u,s.K)}let p=s.pick(d,l);if(c.push(p),l.push(p),e.includes(p)||i?.([p])===!1)return{tokens:c,stats:{...this.stats}};let m=n.length;for(;c.length<t;){let g=await this.step(p,m,a,{B:s.nMax,K:s.K,penalty:u,window:l.slice(-o),W:o,pick:(w,y,_)=>s.pick(w,l.concat(_))}),h=0,b=!1,v=[];for(let w of g)if(h++,v.push(w),c.push(w),l.push(w),e.includes(w)||c.length>=t){b=!0;break}if(this.keep(h),m+=h,p=c[c.length-1],i?.(v)===!1&&(b=!0),b)break}return this.finish(),{tokens:c,stats:{...this.stats}}}}});async function vr(r){let n=Math.min(r.size,104857600),e=await r.slice(0,n).arrayBuffer(),a=new sn(e),s=[String.fromCharCode(a.uint8()),String.fromCharCode(a.uint8()),String.fromCharCode(a.uint8()),String.fromCharCode(a.uint8())].join("");if(s!=="GGUF")throw new Error(`Fichier GGUF invalide. Sceau magique absent : ${s}`);let i=a.uint32();if(i!==2&&i!==3)throw new Error(`Version GGUF non support\xE9e : ${i}`);let u=a.uint64(),o=a.uint64();if(!Number.isSafeInteger(u)||u<0||u>1e5)throw new Error(`GGUF invalide : nombre de tenseurs hors bornes (${u})`);if(!Number.isSafeInteger(o)||o<0||o>1e5)throw new Error(`GGUF invalide : nombre de m\xE9tadonn\xE9es hors bornes (${o})`);let c=2e6,l=(B,M=0)=>{if(M>8)throw new Error("GGUF invalide : imbrication de m\xE9tadonn\xE9es excessive");switch(B){case 0:return a.uint8();case 1:return a.int8();case 2:return a.uint16();case 3:return a.int16();case 4:return a.uint32();case 5:return a.int32();case 6:return a.float32();case 7:return a.uint8()!==0;case 8:return a.string();case 9:{let O=a.uint32(),T=a.uint64();if(!Number.isSafeInteger(T)||T<0||T>c)throw new Error(`GGUF invalide : longueur de tableau de m\xE9tadonn\xE9es hors bornes (${T})`);let D=[];for(let C=0;C<T;C++)D.push(l(O,M+1));return D}case 10:return a.uint64();case 11:return a.int64();case 12:return a.float64();default:throw new Error(`Type de m\xE9tadonn\xE9es non support\xE9 : ${B}`)}},f={};for(let B=0;B<o;B++){let M=a.string(),O=a.uint32(),T=l(O);M!=="__proto__"&&M!=="constructor"&&M!=="prototype"&&(f[M]=T)}let d=Number(f["general.alignment"]??32),p=Number.isSafeInteger(d)&&d>0&&d<=4096&&(d&d-1)===0?d:32,m=typeof f["general.architecture"]=="string"?f["general.architecture"]:"llama",g=[];for(let B=0;B<u;B++){let M=a.string(),O=a.uint32();if(O>8)throw new Error(`GGUF invalide : nombre de dimensions hors bornes (${O}) pour ${M}`);let T=[];for(let H=0;H<O;H++){let $=a.uint64();if(!Number.isSafeInteger($)||$<0||$>1e9)throw new Error(`GGUF invalide : dimension hors bornes (${$}) pour ${M}`);T.push($)}let D=a.uint32(),C=a.uint64();if(!Number.isSafeInteger(C)||C<0)throw new Error(`GGUF invalide : offset n\xE9gatif ou hors bornes (${C}) pour ${M}`);g.push({name:M,shape:T,typeIdx:D,relativeOffset:C})}let h=a.getOffset(),b=Math.ceil(h/p)*p,v={};for(let B=0;B<g.length;B++){let M=g[B];if(M.name==="__proto__"||M.name==="constructor"||M.name==="prototype")continue;let O=$l[M.typeIdx]||zl[M.typeIdx]||"UNKNOWN",T=M.shape.reduce((C,H)=>C*H,1);if(!Number.isSafeInteger(T)||T<0)throw new Error(`GGUF invalide : nombre d'\xE9l\xE9ments hors bornes pour ${M.name}`);let D=0;if(B<g.length-1){D=g[B+1].relativeOffset-M.relativeOffset;try{let{block:C,size:H}=Vi(O),$=T/C*H;Number.isInteger($)&&(D<0||$<=D)&&(D=$)}catch{}}else{let{block:C,size:H}=Vi(O);D=T/C*H}if(!Number.isSafeInteger(D)||D<0)throw new Error(`GGUF invalide : taille d'octets invalide (${D}) pour ${M.name}`);v[M.name]={offset:b+M.relativeOffset,bytes:D,nElems:T,type:O,shape:M.shape}}let w=(B,M)=>{let O=f[`${m}.${B}`];return O!==void 0?Number(O):M},y=(B,M)=>{let O=f[`${m}.${B}`];return O!==void 0?Number(O):M},_=w("embedding_length",0),G=w("attention.head_count",0),x=w("attention.head_count_kv",G),k=w("block_count",0),A=y("rope.freq_base",1e4),U=y("attention.layer_norm_rms_epsilon",1e-5),P=w("attention.key_length",0)||(G>0?_/G:0),S=f[`${m}.feed_forward_length`],F=Array.isArray(S)?Math.max(...S.map(Number)):w("feed_forward_length",0),q={d:_,nHeads:G,nKvHeads:x,headDim:P,ffn:F,blockCount:k,ropeTheta:A,rmsEps:U};if(m==="rwkv7"||m==="rwkv6"){let B=w("wkv.head_size",64);q.headDim=B,q.nHeads=B>0?Math.floor(_/B):0,q.nKvHeads=q.nHeads,q.rwkv={headSize:B,decayLoraRank:w("attention.decay_lora_rank",64),iclrLoraRank:w("attention.iclr_lora_rank",64),valueLoraRank:w("attention.value_residual_mix_lora_rank",32),gateLoraRank:w("attention.gate_lora_rank",128)}}if(m==="lfm2"){let B=f["lfm2.attention.head_count_kv"],M=Array.isArray(B)?B.map(Number):[];q.nKvHeads=M.length?Math.max(...M):G,q.headDim=P||64,q.lfm2={lCache:w("shortconv.l_cache",3),kvHeadsPerLayer:M.length?M:Array(k).fill(q.nKvHeads)}}if(m==="lfm3"){let B=f["lfm3.attention.head_count_kv"],M=Array.isArray(B)?B.map(Number):[],O=f["lfm3.attention.sliding_window_pattern"];q.nKvHeads=M.length?Math.max(...M):G,q.headDim=P||128,q.lfm3={attn:M.length===k?M.map(T=>T>0):Array(k).fill(!0),swa:Array.isArray(O)&&O.length===k?O.map(T=>T===!0||T===1):Array(k).fill(!1),window:w("attention.sliding_window",256),ropeThetaSwa:y("rope.freq_base_swa",1e4),lCache:w("shortconv.l_cache",7)}}if(m==="qwen35"||m==="qwen3_5"||m==="qwen35moe"){let B=w("full_attention_interval",4);q.qwen35={fullAttnInterval:B,dConv:w("ssm.conv_kernel",4),dInner:w("ssm.inner_size",2*_),dState:w("ssm.state_size",128),dtRank:w("ssm.time_step_rank",32),nGroup:w("ssm.group_count",16),nRot:w("rope.dimension_count",P),nLayer:k-w("nextn_predict_layers",0),moe:m==="qwen35moe"?{nExpert:w("expert_count",0),nUsed:w("expert_used_count",8),ffExp:w("expert_feed_forward_length",0),ffShexp:w("expert_shared_feed_forward_length",0),scale:y("expert_weights_scale",1)||1}:void 0}}if((m==="gemma"||m==="gemma2")&&(q.act="gelu",q.embedScale=Math.sqrt(_)),m==="gemma2"){q.attnLogitSoftcap=y("attn_logit_softcapping",50),q.finalLogitSoftcap=y("final_logit_softcapping",30);let B=w("attention.query_pre_attn_scalar",0);q.attnScale=B>0?1/Math.sqrt(B):P>0?1/Math.sqrt(P):void 0}{let B=f[`${m}.rope.scaling.type`],M=y("rope.scaling.factor",1);if(B==="yarn"&&M>1&&P>0){q.yarn={factor:M,betaFast:y("rope.scaling.yarn_beta_fast",32),betaSlow:y("rope.scaling.yarn_beta_slow",1),origCtx:w("rope.scaling.original_context_length",0)};let O=1+.1*Math.log(M);q.attnScale=O*O/Math.sqrt(P)}}if(m==="gemma3"){q.act="gelu",q.embedScale=Math.sqrt(_);let B=w("attention.sliding_window",512),M=w("attention.sliding_window_pattern",6)||6,O=y("rope.local_freq_base",1e4),T=D=>(D+1)%M===0;q.windowPerLayer=Array.from({length:k},(D,C)=>T(C)?0:B),q.ropeThetaPerLayer=Array.from({length:k},(D,C)=>T(C)?A:O)}if(m==="gemma4"){let B=f["gemma4.attention.sliding_window_pattern"],M=Array.isArray(B)&&B.length===k?B.map(D=>D===!0||D===1):Array.from({length:k},(D,C)=>(C+1)%6!==0),O=k-w("attention.shared_kv_layers",0),T=D=>{for(let C=O-1;C>=0;C--)if(M[C]===D)return C;return-1};q.act="gelu",q.embedScale=Math.sqrt(_),q.attnScale=1,q.finalLogitSoftcap=y("final_logit_softcapping",0)||void 0,q.gemma4={swa:M,headDimSwa:w("attention.key_length_swa",256),ropeThetaSwa:y("rope.freq_base_swa",1e4),window:w("attention.sliding_window",512),perLayer:w("embedding_length_per_layer_input",0),nLayerKv:O,kvSrc:Array.from({length:k},(D,C)=>C<O?C:T(M[C]))}}if(m==="k2-horizon"&&(q.k2h={normGroups:w("attention.group_norm_groups",1)||1,nExpert:w("expert_count",0)}),m==="spark2_5"){let B=f["spark2_5.attention.sliding_window_pattern"],M=Array.isArray(B)&&B.length===k?B.map(O=>O===!0||O===1):Array.from({length:k},(O,T)=>(T+1)%4!==0);q.act="gelu",q.spark={swa:M,window:w("attention.sliding_window",512),ropeThetaSwa:y("rope.freq_base_swa",A),nRot:w("rope.dimension_count",P),nRotSwa:w("rope.dimension_count_swa",P)}}if(m==="smollm3"){let B=f[`${m}.no_rope_layers`],M=Array.isArray(B)?B.map(Number):[];q.skipRopePerLayer=M.length===k?M.map(O=>O===0):Array.from({length:k},(O,T)=>(T+1)%4===0)}if((m==="llama"||m==="mistral3"||m==="smollm3")&&(q.ropeInterleaved=!0),m==="qwen2vl"){let B=f["qwen2vl.rope.dimension_sections"],M=Array.isArray(B)?B.map(Number).filter(O=>O>0):[];q.mropeSections=M.length===3?M:[16,24,24]}return{arch:m,config:q,tensors:v,metadata:f}}var sn,Nl,$l,zl,Vi,on=V(()=>{"use strict";sn=class{constructor(n){this.offset=0;this.view=new DataView(n)}getOffset(){return this.offset}setOffset(n){this.offset=n}uint8(){let n=this.view.getUint8(this.offset);return this.offset+=1,n}int8(){let n=this.view.getInt8(this.offset);return this.offset+=1,n}uint16(){let n=this.view.getUint16(this.offset,!0);return this.offset+=2,n}int16(){let n=this.view.getInt16(this.offset,!0);return this.offset+=2,n}uint32(){let n=this.view.getUint32(this.offset,!0);return this.offset+=4,n}int32(){let n=this.view.getInt32(this.offset,!0);return this.offset+=4,n}float32(){let n=this.view.getFloat32(this.offset,!0);return this.offset+=4,n}float64(){let n=this.view.getFloat64(this.offset,!0);return this.offset+=8,n}uint64(){let n=this.view.getUint32(this.offset,!0),t=this.view.getUint32(this.offset+4,!0);return this.offset+=8,n+t*4294967296}int64(){let n=this.view.getUint32(this.offset,!0),t=this.view.getInt32(this.offset+4,!0);return this.offset+=8,n+t*4294967296}string(){let n=this.uint64();if(this.offset+n>this.view.byteLength)throw new Error(`BinaryReader: string length ${n} exceeds buffer size`);let t=new Uint8Array(this.view.buffer,this.offset,n);return this.offset+=n,Nl.decode(t)}},Nl=new TextDecoder("utf-8",{ignoreBOM:!0}),$l=["F32","F16","Q4_0","Q4_1","Q4_2","Q4_3","Q5_0","Q5_1","Q8_0","Q8_1","Q2_K","Q3_K","Q4_K","Q5_K","Q6_K","Q8_K","IQ2_XXS","IQ2_XS","IQ3_XXS","IQ1_S","IQ4_NL","IQ3_S","IQ2_S","IQ4_XS","I8","I16","I32","I64","F64","IQ1_M","BF16","Q4_0_4_4","Q4_0_4_8","Q4_0_8_8","TQ1_0","TQ2_0"],zl={142:"PQ2_0",143:"PTQ1_0"},Vi=r=>{switch(r){case"F32":return{block:1,size:4};case"F16":return{block:1,size:2};case"Q4_0":return{block:32,size:18};case"Q4_1":return{block:32,size:20};case"Q5_0":return{block:32,size:22};case"Q5_1":return{block:32,size:24};case"Q8_0":return{block:32,size:34};case"Q2_K":return{block:256,size:66};case"Q3_K":return{block:256,size:110};case"Q4_K":return{block:256,size:144};case"Q5_K":return{block:256,size:176};case"Q6_K":return{block:256,size:210};case"Q8_K":return{block:256,size:288};case"PQ2_0":return{block:128,size:34};case"BF16":return{block:1,size:2};default:throw new Error(`Type GGML non support\xE9 : ${r}. Types lus : F32, F16, Q4_0/1, Q5_0/1, Q8_0, Q2_K\u2026Q8_K, PQ2_0.`)}}});function yr(r,n=16){return Math.ceil(r/n)*n}function Rt(r){if(r.length>128||r.includes(".."))return!1;let n=r.split("/");return n.length<=2&&n.every(t=>Vl.test(t))}function Xi(r){let n=i=>{throw new Error(`BRIK: manifeste invalide \u2014 ${i}`)};(!r||typeof r!="object")&&n("ce n'est pas un objet"),r.format!=="brik"&&n(`champ format \xAB ${String(r.format)} \xBB (attendu \xAB brik \xBB)`),(!rt(r.version,1024)||r.version<1)&&n(`version ${String(r.version)}`),(!r.model||typeof r.model.name!="string"||r.model.name.length>512)&&n("champ model.name");let t=r.arch;(!t||typeof t!="object"||typeof t.arch!="string"||t.arch.length>64)&&n("champ arch.arch");for(let[i,u]of[["d",262144],["nHeads",4096],["nKvHeads",4096],["headDim",4096],["ffn",1048576],["blockCount",1024],["vocab",1e7]])rt(t[i],u)||n(`arch.${i} = ${String(t[i])}`);for(let i of["ropeTheta","rmsEps"])(typeof t[i]!="number"||!Number.isFinite(t[i]))&&n(`arch.${i} = ${String(t[i])}`);r.tokenizer&&(r.tokenizer.kind!=="hf-hub"&&r.tokenizer.kind!=="embedded"&&n(`tokenizer.kind \xAB ${String(r.tokenizer.kind)} \xBB`),r.tokenizer.id&&!Rt(r.tokenizer.id)&&n(`tokenizer.id \xAB ${r.tokenizer.id} \xBB (attendu : \xAB auteur/d\xE9p\xF4t \xBB ou une sentinelle sans barre oblique)`)),(!Array.isArray(r.shards)||r.shards.length===0||r.shards.length>Yi)&&n(`${Array.isArray(r.shards)?r.shards.length:"aucun"} shard`);let e=new Map;for(let i of r.shards)rt(i.id,Yi)||n(`shard.id = ${String(i.id)}`),e.has(i.id)&&n(`shard ${i.id} d\xE9clar\xE9 deux fois`),(typeof i.file!="string"||i.file.length>256)&&n(`shard.file du shard ${i.id}`),rt(i.byteLength,wr)||n(`shard.byteLength du shard ${i.id} = ${String(i.byteLength)}`),i.sha256!==void 0&&(typeof i.sha256!="string"||!Yl.test(i.sha256))&&n(`shard.sha256 du shard ${i.id}`),e.set(i.id,i.byteLength);(!r.tensors||typeof r.tensors!="object")&&n("champ tensors");let a=Object.keys(r.tensors);(a.length===0||a.length>Ql)&&n(`${a.length} tenseurs`);let s=0;for(let i of a){let u=r.tensors[i];(!u||typeof u!="object")&&n(`tenseur ${i}`),Il.includes(u.dtype)||n(`dtype \xAB ${String(u.dtype)} \xBB du tenseur ${i}`),(!Array.isArray(u.shape)||u.shape.length>8||!u.shape.every(c=>rt(c,2**32)))&&n(`shape du tenseur ${i}`),rt(u.nElems,2**40)||n(`nElems du tenseur ${i}`),(!rt(u.offset,wr)||!rt(u.byteLength,wr))&&n(`offset/byteLength du tenseur ${i}`);let o=e.get(u.shard);o===void 0&&n(`le tenseur ${i} r\xE9f\xE9rence le shard ${String(u.shard)}, absent du manifeste`),u.offset+u.byteLength>o&&n(`le tenseur ${i} d\xE9passe son shard (${u.offset}+${u.byteLength} > ${o})`),s+=u.byteLength}return s>wr&&n(`${s} octets de tenseurs au total`),r}var Yi,Ql,wr,Il,Vl,rt,Yl,kr=V(()=>{"use strict";Yi=4096,Ql=2e5,wr=64*1024*1024*1024,Il=["f16","f32","q4","q8","q3"],Vl=/^[A-Za-z0-9._-]+$/;rt=(r,n)=>typeof r=="number"&&Number.isInteger(r)&&r>=0&&r<=n,Yl=/^[0-9a-f]{64}$/i});function Lt(r){if(r.length<Et)throw new Error("BRIK: fichier tronqu\xE9 (en-t\xEAte)");let n=String.fromCharCode(r[0],r[1],r[2],r[3]);if(n!==Xl)throw new Error(`BRIK: sceau magique absent (${n})`);let t=new DataView(r.buffer,r.byteOffset,r.byteLength),e=t.getUint32(4,!0);if(e!==1)throw new Error(`BRIK: version non support\xE9e (${e})`);let a=t.getUint32(8,!0);if(a===0||a>Jl)throw new Error(`BRIK: taille de manifeste invalide (${a} o)`);return a}function Zl(r){return yr(Et+r)}function xr(r){let n=Lt(r);if(Et+n>r.length)throw new Error("BRIK: manifeste tronqu\xE9");return{manifest:Xi(JSON.parse(new TextDecoder().decode(r.subarray(Et,Et+n)))),version:1,dataStart:Zl(n)}}function Zi(r){let{manifest:n,version:t,dataStart:e}=xr(r),a=r.subarray(e),s=[...n.shards].sort((u,o)=>u.id-o.id),i=0;for(let u of s){if(i+u.byteLength>a.byteLength)throw new Error(`BRIK: section de donn\xE9es tronqu\xE9e au shard ${u.id} (${a.byteLength} < ${i+u.byteLength})`);i+=u.byteLength}return{manifest:n,version:t,dataStart:e,data:a}}var Xl,Et,Jl,es=V(()=>{"use strict";kr();Xl="BRIK",Et=12,Jl=64*1024*1024});function un(r){let n=[...r].sort((a,s)=>a.id-s.id),t=[],e=0;for(let a of n)t[a.id]=e,e+=a.byteLength;return t}function cn(r){let n=un(r.shards),t={};for(let[a,s]of Object.entries(r.tensors)){let i=ef[s.dtype];if(!i)throw new Error(`dtype BRIK inconnu pour ${a} : ${s.dtype}`);if(n[s.shard]===void 0)throw new Error(`shard ${s.shard} absent du manifeste (tenseur ${a})`);t[a]={offset:n[s.shard]+s.offset,bytes:s.byteLength,nElems:s.nElems,type:i,shape:s.shape}}let e=r.arch;return{arch:e.arch,config:{d:e.d,nHeads:e.nHeads,nKvHeads:e.nKvHeads,headDim:e.headDim,ffn:e.ffn,blockCount:e.blockCount,ropeTheta:e.ropeTheta,rmsEps:e.rmsEps,attnLogitSoftcap:e.attnLogitSoftcap,finalLogitSoftcap:e.finalLogitSoftcap,attnScale:e.attnScale,act:e.act,rmsGainOnePlus:e.rmsGainOnePlus,embedScale:e.embedScale,rwkv:e.rwkv,lfm2:e.lfm2},tensors:t}}var ef,ts=V(()=>{"use strict";ef={f16:"F16",f32:"F32",q4:"Q4W",q8:"Q8W",q3:"Q3W"}});function nf(){return globalThis.process?.getBuiltinModule?.("node:crypto")?.createHash??null}function af(r){let n=nf();return n?n("sha256").update(r).digest("hex"):sf(r)}function sf(r){let n=r.byteLength,t=new DataView(r.buffer,r.byteOffset,n),e=Math.floor(n/64),a=n-e*64,s=new Uint8Array(a+9>64?128:64);s.set(r.subarray(e*64)),s[a]=128;let i=new DataView(s.buffer);i.setUint32(s.length-8,Math.floor(n/536870912),!1),i.setUint32(s.length-4,n%536870912*8,!1);let u=1779033703,o=3144134277,c=1013904242,l=2773480762,f=1359893119,d=2600822924,p=528734635,m=1541459225,g=new Uint32Array(64),h=(b,v)=>{for(let P=0;P<16;P++)g[P]=b.getUint32(v+P*4,!1);for(let P=16;P<64;P++){let S=g[P-15],F=g[P-2],q=(S>>>7|S<<25)^(S>>>18|S<<14)^S>>>3,B=(F>>>17|F<<15)^(F>>>19|F<<13)^F>>>10;g[P]=g[P-16]+q+g[P-7]+B>>>0}let w=u,y=o,_=c,G=l,x=f,k=d,A=p,U=m;for(let P=0;P<64;P++){let S=(x>>>6|x<<26)^(x>>>11|x<<21)^(x>>>25|x<<7),F=x&k^~x&A,q=U+S+F+rf[P]+g[P]>>>0,B=(w>>>2|w<<30)^(w>>>13|w<<19)^(w>>>22|w<<10),M=w&y^w&_^y&_,O=B+M>>>0;U=A,A=k,k=x,x=G+q>>>0,G=_,_=y,y=w,w=q+O>>>0}u=u+w>>>0,o=o+y>>>0,c=c+_>>>0,l=l+G>>>0,f=f+x>>>0,d=d+k>>>0,p=p+A>>>0,m=m+U>>>0};for(let b=0;b<e;b++)h(t,b*64);for(let b=0;b<s.length;b+=64)h(i,b);return[u,o,c,l,f,d,p,m].map(b=>b.toString(16).padStart(8,"0")).join("")}function uf(r){return tf[r]}async function rs(r){return typeof crypto<"u"&&crypto.subtle?of(await crypto.subtle.digest("SHA-256",r)):af(r)}async function _r(r,n){let t=uf(r);if(!t)return;let e=await rs(n);if(e!==t)throw console.error(`[int\xE9grit\xE9] manifeste inattendu pour ${r}
+  attendu : ${t}
+  obtenu  : ${e}`),new Error("Ce mod\xE8le ne correspond pas \xE0 celui que Brimkern publie : son manifeste a une empreinte diff\xE9rente de celle attendue. Chargement refus\xE9. Si tu viens de t\xE9l\xE9verser une nouvelle version, relance `npm run brik:digest`.")}async function ln(r,n,t){if(!n)return;let e=await rs(t);if(e!==n.toLowerCase())throw new Error(`BRIK: int\xE9grit\xE9 du shard ${r} compromise (SHA-256 attendu ${n.slice(0,12)}\u2026, obtenu ${e.slice(0,12)}\u2026)`)}async function ns(r,n){let t=0;for(let e of[...r.shards].sort((a,s)=>a.id-s.id)){if(t+e.byteLength>n.byteLength)throw new Error(`BRIK: section de donn\xE9es tronqu\xE9e au shard ${e.id} (${n.byteLength} < ${t+e.byteLength})`);await ln(e.id,e.sha256,n.subarray(t,t+e.byteLength)),t+=e.byteLength}}var tf,rf,of,as=V(()=>{"use strict";tf={"https://huggingface.co/romainkh14/LFM2.5-230M_BRIK/resolve/main/lfm25-230m-q4.brik":"aca6214b45c294c1d4c51c46aa23acc22cc53cb95a6894c62d2bd0570ca12afe","https://huggingface.co/romainkh14/Qwen2.5-0.5B-Instruct_BRIK/resolve/main/qwen2.5-0.5b-instruct-mixed.brik":"315d2a1cc17b64b029eb24e9668e5c959fd151ae926c9758bddc6a8193e52f6d","https://huggingface.co/romainkh14/Qwen3-0.6B-Shop-ENFR_BRIK/resolve/main/qwen3-0.6b-shop-enfr-q4.brik":"f45dc8b089e66d8a3ed53902a788aa2c86bc26f1fa286a32bee426c07a264272","https://huggingface.co/romainkh14/Qwen3-4B_BRIK/resolve/main/qwen3-4b-q4.brik":"23f9c0cc66ec21056e656bdaa5cbfda2e93673718ea3ab0dfad19c6e7f583f7d","https://huggingface.co/romainkh14/RWKV-7-G1-0.1B_BRIK/resolve/main/rwkv7-g1-0.1b-q4.brik":"bb8d211e1f95af415b7dca8b0b074c236ebe9d0844f1f372c11eecbcf15fb372","https://huggingface.co/romainkh14/RWKV-7-G1a-0.4B_BRIK/resolve/main/rwkv7-g1a-0.4b-q4.brik":"47e67144bb9dcd41918f3117aa6ee21420ff94f93289c338d8331620d3153b10","https://huggingface.co/romainkh14/brimkern-image-BRIK/resolve/main/sd-turbo-clip-mixed.brik":"b873aaad23ca70d4e29c0350d124fd6ee0a18470aaf59719f14c9eb9f227b3ac","https://huggingface.co/romainkh14/brimkern-image-BRIK/resolve/main/sd-turbo-clip-q8.brik":"b3e05c74f8f0327e878787100224983a454e4228d2ae008902875a6256fb2bae","https://huggingface.co/romainkh14/brimkern-image-BRIK/resolve/main/sd-turbo-unet-q8.brik":"ca3a5c21512542656a8a736c88f67d37a482cacbf499a080c9bf32ca36bf6b0f","https://huggingface.co/romainkh14/brimkern-image-BRIK/resolve/main/sdxs-unet-light.brik":"42f7c0e82971a558d56548edec947b1ed7d9c0e509d634b51fc29429177e7654","https://huggingface.co/romainkh14/brimkern-ltx-BRIK/resolve/1d1881d2dd873eb809acf357f65d9dee4a5e67ad/ltx-t5-light.brik":"9805a6e78a811a2e1b73763ea26d8d030cecc97bab52ef0eb8534f3656b83654","https://huggingface.co/romainkh14/brimkern-ltx-BRIK/resolve/1d1881d2dd873eb809acf357f65d9dee4a5e67ad/ltx-transformer-light.brik":"4de043f5f4402ab776955da5feb24c94e8ba204c7298c8626e9fd1c3f60015e3","https://huggingface.co/romainkh14/brimkern-ltx-BRIK/resolve/1d1881d2dd873eb809acf357f65d9dee4a5e67ad/ltx-vae-decoder-q8-v2.brik":"61581c9124ad7200dc31737da7de453bb3986c886cc317d6a4e60441426973da","https://huggingface.co/romainkh14/brimkern-video-BRIK/resolve/main/video-clip-q8.brik":"e81ca57426716237dce2853703c70172a829f78704b7df77c9ee980534c82a76","https://huggingface.co/romainkh14/brimkern-video-BRIK/resolve/main/video-motion-1step-q8.brik":"68ed19de02fc8380ab49d03b623664f9b77d2dc20b4174117ed12b17515fcf4c","https://huggingface.co/romainkh14/brimkern-video-BRIK/resolve/main/video-motion-2step-q8.brik":"33200f99849dcc116e06432550561cbad4118d831bf3dbe8fadab7ff692c0fe1","https://huggingface.co/romainkh14/brimkern-video-BRIK/resolve/main/video-motion-q8.brik":"e976e13a5bc0858b8277eefed59cc0d77239b5a30ecae68d483e24eb983ae481","https://huggingface.co/romainkh14/brimkern-video-BRIK/resolve/main/video-unet-q8.brik":"d112b2884afcd038cdbd90bb62ce6b248b404852fb9ce20003b8585927a362b9"},rf=new Uint32Array([1116352408,1899447441,3049323471,3921009573,961987163,1508970993,2453635748,2870763221,3624381080,310598401,607225278,1426881987,1925078388,2162078206,2614888103,3248222580,3835390401,4022224774,264347078,604807628,770255983,1249150122,1555081692,1996064986,2554220882,2821834349,2952996808,3210313671,3336571891,3584528711,113926993,338241895,666307205,773529912,1294757372,1396182291,1695183700,1986661051,2177026350,2456956037,2730485921,2820302411,3259730800,3345764771,3516065817,3600352804,4094571909,275423344,430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,1955562222,2024104815,2227730452,2361852424,2428436474,2756734187,3204031479,3329325298]);of=r=>[...new Uint8Array(r)].map(n=>n.toString(16).padStart(2,"0")).join("")});function Ar(r){let n=lf.exec(r);return n&&cf.has(n[2])?`${n[1]}main/${r.slice(n[0].length)}`:r}var cf,lf,is=V(()=>{"use strict";cf=new Set(["067b946cf014b7c697f3654f621d577a3e3afd1c","0a9035302dea19872c96076896304552890a73c2","1f2362bff662708edca4836deda762da0c046dd0","23749fefcc72300e3a2ad315e1317431b06b590a","260dffbddaba1f7edb30f823118247e477fc8877","361004151d4f4f6b446dc5e6d46fbf4422a80d5f","855f67caed130e1befc571b52bd181be2e858883","86b3536ed1ca0dcb4716745642db4e6804bf3d32","91cad51170dc346986eccefdc2dd33a9da36ead9","9217f5db79a29953eb74d5343926648285ec7e67","9cc28b17e86fa2415fcb070f8ee5ec27c965aa61","c90975dbd40c0c7b275fefaae758c3415c906238","d342b33b2ce2f54e9a24cd062bcc9ff37326c4db","ebb2015119c907b064c512bf053e945850b5875f","f86cb2c1fa58255f8052cc32aeede1b7482d4361"]),lf=/^(https:\/\/huggingface\.co\/[^/]+\/[^/]+\/resolve\/)([0-9a-f]{40})\//});function Gr(r,n,t){let e=Ar(r);return`${e}${e.includes("?")?"&":"?"}__brik=${n}-${t}`}async function Pr(){try{return await caches.open(ff)}catch{return null}}async function df(r,n,t){let e=await Pr();e&&await e.delete(Gr(r,n,n+t-1)).catch(()=>{})}async function ze(r,n,t,e){if(!Number.isSafeInteger(n)||n<0||!Number.isSafeInteger(t)||t<=0)throw new Error(`range fetch invalide : offset=${n} length=${t}`);let a=n+t-1,s=await Pr(),i=Gr(r,n,a);if(s){let o=await s.match(i);if(o){let c=new Uint8Array(await o.arrayBuffer());if(c.byteLength===t)return{bytes:c,ranged:!0};await s.delete(i).catch(()=>{})}}let u;for(let o=0;o<4;o++)try{let c=await fetch(r,{headers:{Range:`bytes=${n}-${a}`},signal:e});if(!c.ok&&c.status!==206)throw new Error(`range fetch ${n}-${a} \xE9chou\xE9 : HTTP ${c.status}`);let l=c.status===206,f=c.headers.get("Content-Length"),d=f?parseInt(f,10):0,p=new Uint8Array(await c.arrayBuffer());if(d>0&&p.byteLength!==d)throw new Error(`range fetch ${n}-${a} tronqu\xE9 : re\xE7u ${p.byteLength} o sur ${d} annonc\xE9s`);let m=l?p:p.subarray(n,n+t);if(s&&l&&m.byteLength===t)try{await s.put(i,new Response(m,{headers:{"Content-Length":String(m.byteLength)}}))}catch(g){us(g)}return{bytes:m,ranged:l}}catch(c){if(e?.aborted)throw c;u=c,o<3&&await new Promise(l=>setTimeout(l,500*2**o))}throw u instanceof Error?u:new Error(String(u))}function us(r){ss||(ss=!0,console.warn("[cache] \xE9criture refus\xE9e (quota plein ? navigation priv\xE9e ?) : les t\xE9l\xE9chargements de mod\xE8les ne seront PAS r\xE9utilisables \xE0 la prochaine visite. Lib\xE9rez de l'espace via le panneau Stockage.",r))}async function pn(r){let n=Ar(r);try{let s=await(await caches.open(fn)).match(n);if(s)return new Uint8Array(await s.arrayBuffer())}catch{}let t=await fetch(r);if(!t.ok)throw new Error(`HTTP ${t.status}`);let e=new Uint8Array(await t.arrayBuffer());try{await(await caches.open(fn)).put(n,new Response(e.slice(),{headers:{"Content-Length":String(e.byteLength)}}))}catch(a){us(a)}return e}function mn(r,n,t){return pf({bytes:async(a,s)=>(await ze(r,n+a,s)).bytes},t,(a,s)=>df(r,n+a,s))}function pf(r,n,t){let e=new Map;if(n&&n.some(a=>a.sha256)){let a=un(n);for(let s of n)s.sha256&&a[s.id]!==void 0&&e.set(a[s.id],s)}return e.size===0?r:{...r,bytes:async(a,s)=>{let i=await r.bytes(a,s),u=e.get(a);if(u&&u.sha256&&(s===u.byteLength||yr(s)===u.byteLength)){let o=s===u.byteLength?i:(()=>{let c=new Uint8Array(u.byteLength);return c.set(i),c})();try{await ln(u.id,u.sha256,o)}catch(c){throw await t?.(a,s),c}}return i}}}function mf(r){return{bytes:async(n,t)=>r.subarray(n,n+t)}}async function cs(r){let n=await ze(r,0,12);if(!n.ranged){let i=await pn(r);await _r(r,dn(i));let{manifest:u,data:o}=Zi(i);return await ns(u,o),os(u,mf(o))}let t=Lt(n.bytes),e=await ze(r,0,12+t);await _r(r,dn(e.bytes));let{manifest:a,dataStart:s}=xr(e.bytes);return os(a,mn(r,s,a.shards))}function dn(r){let n=Lt(r);if(12+n>r.byteLength)throw new Error("BRIK: manifeste tronqu\xE9");return r.subarray(12,12+n)}function os(r,n){if(r.model?.uiArch==="image")throw new Error("Ce fichier est un BRIK image (UNet/CLIP) : il se charge via la tuile de g\xE9n\xE9ration d'image, pas comme un LLM.");return{source:n,manifest:cn(r),tokenizerId:r.tokenizer?.id,tokenizer:r.tokenizer,uiArch:r.model?.uiArch,modelName:r.model.name,stopTokenIds:r.chat?.stopTokenIds}}async function Ur(r,n){return await gf(r)||!(await ze(r,0,12,n)).ranged?null:{manifest:await ls(r,n),source:mn(r,0)}}async function gf(r){try{return!!await(await caches.open(fn)).match(Ar(r))}catch{return!1}}async function ls(r,n){let t=mn(r,0),e;for(let a=8*1024*1024;a<=128*1024*1024;a*=2)try{let s=await t.bytes(0,a);return await vr(new Blob([s.slice()]))}catch(s){if(n?.aborted)throw s;e=s}throw e instanceof Error?e:new Error("en-t\xEAte GGUF illisible par plages")}async function hf(r,n){let t=await Pr();if(!t)return null;let e=await ze(r,0,12,n);if(!e.ranged)return null;let a=Lt(e.bytes),s=await ze(r,0,12+a,n);await _r(r,dn(s.bytes));let{manifest:i,dataStart:u}=xr(s.bytes);return{cache:t,ranges:fs(cn(i),u)}}function fs(r,n){let t=new Map,e=[];for(let[a,s]of Object.entries(r.tensors)){let i=a.match(/^blk\.(\d+)\./);if(i){let u=t.get(i[1]);u||t.set(i[1],u=[]),u.push(s)}else if(Ei.has(a))for(let u of Li(s))e.push({off:n+u.off,len:u.len});else e.push({off:n+s.offset,len:s.bytes})}for(let a of t.values()){let s=yt(a);if(s)e.push({off:n+s.start,len:s.end-s.start});else for(let i of a)e.push({off:n+i.offset,len:i.bytes})}return e}async function bf(r,n){let t=await Pr();return!t||!(await ze(r,0,12,n)).ranged?null:{cache:t,ranges:fs(await ls(r,n),0)}}async function ds(r,n,t){return ps(r,await hf(r,t),n,t)}async function gn(r,n,t){return ps(r,await bf(r,t),n,t)}async function ps(r,n,t,e){if(!n)return"unstorable";let{cache:a,ranges:s}=n;s.sort((m,g)=>m.off-g.off);let i=s.reduce((m,g)=>m+g.len,0),u=await Promise.all(s.map(m=>a.match(Gr(r,m.off,m.off+m.len-1)))),o=0,c=[];s.forEach((m,g)=>{u[g]?o+=m.len:c.push(m)}),t?.({doneBytes:o,totalBytes:i});let l=0,f=!1,d=null,p=async()=>{for(;!f&&d===null;){let m=l++;if(m>=c.length)return;let g=c[m];if(e?.aborted)return;try{await ze(r,g.off,g.len,e)}catch(h){d=h;return}if(!await a.match(Gr(r,g.off,g.off+g.len-1))){f=!0;return}o+=g.len,t?.({doneBytes:o,totalBytes:i})}};if(await Promise.all(Array.from({length:Math.min(4,c.length)},p)),e?.aborted)return"aborted";if(d!==null)throw d instanceof Error?d:new Error(String(d));return f?"unstorable":"done"}var ff,ss,fn,hn=V(()=>{"use strict";"use client";kt();on();es();ts();as();is();kr();ff="brik-range-v1";ss=!1;fn="brimkern-model-cache"});function ms(r,n){return vf.find(t=>t.match(r,n))?.url??null}async function gs(r,n,t){let e=await Ur(t);if(!e)throw new Error("drafter DSpark : lecture par plages indisponible");let a=new hr(r,e.source,e.manifest,n);try{await a.prewarmGpu()}catch(s){throw a.unload(),s}return new br(n,a,r)}var vf,hs=V(()=>{"use strict";zi();Ii();hn();vf=[{match:(r,n)=>r.arch==="lfm2"&&r.config.blockCount===16&&r.config.d===2048&&/lfm2\.5-1\.2b-instruct/i.test(n),url:"https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-DSpark-GGUF/resolve/9235d674d3bbda8a775ca42a4275d11a8c0ab008/LFM2.5-1.2B-Instruct-DSpark-Q4_K_M.gguf"}]});function bs(r){let n=r.metadata;if(String(n["tokenizer.ggml.model"]??"")!=="gemma4")return null;let t=n["tokenizer.ggml.tokens"],e=n["tokenizer.ggml.merges"];if(!Array.isArray(t)||!Array.isArray(e))return null;let a=n["tokenizer.ggml.token_type"]??[],s=l=>Number.isFinite(Number(l))&&l!==void 0?Number(l):null,i=s(n["tokenizer.ggml.bos_token_id"]),u=s(n["tokenizer.ggml.eos_token_id"]),o=new bn(t,a,e,i,!0),c=a.flatMap((l,f)=>l===3?[f]:[]);return{tokenizer:o,bosId:i,eosId:u,controlIds:c}}var bn,vs=V(()=>{"use strict";bn=class{constructor(n,t,e,a,s){this.bosId=a;this.addBos=s;this.vocab=new Map;this.ranks=new Map;this.byteIds=new Int32Array(256).fill(-1);this.cache=new Map;this.pieces=n,this.types=t;for(let u=0;u<n.length;u++)this.vocab.set(n[u],u);e.forEach((u,o)=>{let c=u.indexOf(" ",1);c>0&&this.ranks.set(u.slice(0,c)+"\0"+u.slice(c+1),o)});for(let u=0;u<256;u++){let o=this.vocab.get(`<0x${u.toString(16).toUpperCase().padStart(2,"0")}>`);o!==void 0&&(this.byteIds[u]=o)}let i=n.filter((u,o)=>t[o]===3||t[o]===4).sort((u,o)=>o.length-u.length).map(u=>u.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"));this.specialRe=i.length?new RegExp(i.join("|"),"g"):null}encode(n){let t=[];this.addBos&&this.bosId!=null&&t.push(this.bosId);let e=0;if(this.specialRe){this.specialRe.lastIndex=0;for(let a=this.specialRe.exec(n);a;a=this.specialRe.exec(n))a.index>e&&this.encodeSegment(n.slice(e,a.index),t),t.push(this.vocab.get(a[0])),e=a.index+a[0].length}return e<n.length&&this.encodeSegment(n.slice(e),t),t}encodeSegment(n,t){let e=n.replace(/ /g,"\u2581");for(let a of e.match(/[^\n]+|\n+/g)??[]){let s=this.cache.get(a);if(s){t.push(...s);continue}let i=this.encodeWord(a);this.cache.size<2e4&&this.cache.set(a,i),t.push(...i)}}encodeWord(n){if(n[0]===`
+`){let a=this.vocab.get(n);if(a!==void 0)return[a]}let t=Array.from(n);for(;t.length>1;){let a=-1,s=1/0;for(let i=0;i<t.length-1;i++){let u=this.ranks.get(t[i]+"\0"+t[i+1]);u!==void 0&&u<s&&(s=u,a=i)}if(a<0)break;t.splice(a,2,t[a]+t[a+1])}let e=[];for(let a of t){let s=this.vocab.get(a);if(s!==void 0){e.push(s);continue}for(let i of new TextEncoder().encode(a))this.byteIds[i]>=0&&e.push(this.byteIds[i])}return e}decode(n){let t=[],e=new TextEncoder;for(let a of n){let s=this.types[a]??1;if(s===3)continue;let i=this.pieces[a];if(i!==void 0){if(s===6){t.push(parseInt(i.slice(3,5),16));continue}for(let u of e.encode(s===4?i:i.replace(/▁/g," ")))t.push(u)}}return new TextDecoder("utf-8",{ignoreBOM:!0}).decode(new Uint8Array(t))}}});function wf(r){r=r.replace(/<(\/?)ifm\|think(?:_fast|_faster)?>/g,"<$1think>");let n=r.indexOf("<think>");if(n===-1)return r;let t=r.indexOf("</think>",n);return(t===-1?r.slice(0,n):r.slice(0,n)+r.slice(t+8)).trim()}function vn(r,n){if(!yf.has(n))return r;let t=r.length-1;return t<0||r[t].role!=="user"||/\/no_think\s*$/.test(r[t].content)?r:[...r.slice(0,t),{...r[t],content:`${r[t].content} /no_think`}]}function wn(r){let n=r.replace(/<(\/?)ifm\|think(?:_fast|_faster)?>/g,"<$1think>").replace(/<think>[\s\S]*?<\/think>/g,""),t=n.indexOf("<think>");t!==-1&&(n=n.slice(0,t));let e=n.lastIndexOf("</think>");return e!==-1&&(n=n.slice(e+8)),n.replace(/^\s+/,"")}function ys(r){return r==="lfm3"}function yn(r,n,t){r=r.map(a=>a.role==="assistant"?{...a,content:wf(a.content)}:a);let e="";if(n==="deepseek"){e+="<\uFF5Cbegin\u2581of\u2581sentence\uFF5C>",t.trim()&&(e+=t);for(let a of r)a.role==="user"?e+=`<\uFF5CUser\uFF5C>${a.content}`:a.role==="assistant"&&(e+=`<\uFF5CAssistant\uFF5C>${a.content}<\uFF5Cend\u2581of\u2581sentence\uFF5C>`);return e+="<\uFF5CAssistant\uFF5C>",e}if(n==="k2h"){let a=!0;return t.trim()&&(e+=`<|ifm|im_start|>system
+${t.trim()}<|ifm|im_end|>`),r.forEach((s,i)=>{let u=s.content;s.role==="user"&&i===r.length-1&&/\s*\/no_think\s*$/.test(u)&&(u=u.replace(/\s*\/no_think\s*$/,""),a=!1),e+=`<|ifm|im_start|>${s.role}
+${u}<|ifm|im_end|>`}),e+=`<|ifm|im_start|>assistant
+<ifm|think>
+${a?"":`</ifm|think>
+`}`,e}if(n==="lfm3"){let a=!0;return e+="<|startoftext|>",t.trim()&&(e+=`<|im_start|>system
+${t}<|im_end|>
+`),r.forEach((s,i)=>{let u=s.content;s.role==="user"&&i===r.length-1&&/\s*\/no_think\s*$/.test(u)&&(u=u.replace(/\s*\/no_think\s*$/,""),a=!1),e+=`<|im_start|>${s.role}
+${s.role==="assistant"?"<think></think>":""}${u}<|im_end|>
+`}),e+=`<|im_start|>assistant
+${a?"<think>":"<think></think>"}`,e}if(n==="spark"){let a="<\uFF5Cstart\u2581of\u2581sentence\uFF5C>",s="<\uFF5Cend\u2581of\u2581sentence\uFF5C>",i=!0;return e+=`${a}<|System|>
+you are a helpful assistant.${t.trim()?`
+
+${t.trim()}`:""}${s}`,r.forEach((u,o)=>{let c=u.content;u.role==="user"&&o===r.length-1&&/\s*\/no_think\s*$/.test(c)&&(c=c.replace(/\s*\/no_think\s*$/,""),i=!1),u.role==="user"?e+=`${a}<|User|>${c}${s}`:u.role==="assistant"&&(e+=`${a}<|Bot|></think>${c}${s}`)}),e+=`${a}<|Bot|>${i?"<think>":"</think>"}`,e}if(n==="rwkv7"){t.trim()&&(e+=`System: ${t.trim()}
+
+`);for(let a of r)a.role==="user"?e+=`User: ${a.content.trim()}
+
+`:a.role==="assistant"&&(e+=`Assistant: ${a.content.trim()}
+
+`);return e+="Assistant:",e}if(n==="qwen"||n==="qwen3"||n==="qwen35"||n==="lfm2"||n==="smollm3"||n==="minicpm"){let a=!0;(n==="qwen35"||n==="minicpm")&&r.length&&r[r.length-1].role==="user"&&/\s*\/no_think\s*$/.test(r[r.length-1].content)&&(a=!1,r=[...r.slice(0,-1),{...r[r.length-1],content:r[r.length-1].content.replace(/\s*\/no_think\s*$/,"")}]),n==="minicpm"&&(e+="<s>"),t.trim()&&(e+=`<|im_start|>system
+${t}<|im_end|>
+`);for(let s of r)e+=`<|im_start|>${s.role}
+${s.content}<|im_end|>
+`;e+=`<|im_start|>assistant
+`,n==="qwen35"?e+=a?`<think>
+`:`<think>
+
+</think>
+
+`:n==="minicpm"&&!a&&(e+=`<think>
+
+</think>
+
+`)}else if(n==="llama3"){e+="<|begin_of_text|>",t.trim()&&(e+=`<|start_header_id|>system<|end_header_id|>
+
+${t}<|eot_id|>`);for(let a of r)e+=`<|start_header_id|>${a.role}<|end_header_id|>
+
+${a.content}<|eot_id|>`;e+=`<|start_header_id|>assistant<|end_header_id|>
+
+`}else if(n==="mistral3"){e+="<s>",t.trim()&&(e+=`[SYSTEM_PROMPT]${t}[/SYSTEM_PROMPT]`);for(let a of r)a.role==="user"?e+=`[INST]${a.content}[/INST]`:a.role==="assistant"&&(e+=`${a.content}</s>`)}else if(n==="gemma4"){t.trim()&&(e+=`<|turn>system
+${t.trim()}<turn|>
+`);for(let a of r)e+=`<|turn>${a.role==="assistant"?"model":"user"}
+${a.content.trim()}<turn|>
+`;e+=`<|turn>model
+`}else if(n==="gemma"||n==="gemma3"){t.trim()&&(e+=`<start_of_turn>model
+${t}<end_of_turn>
+`);for(let a of r)e+=`<start_of_turn>${a.role==="assistant"?"model":"user"}
+${a.content}<end_of_turn>
+`;e+=`<start_of_turn>model
+`}return e}function ks(r){let n=new Set;for(let t of["tokenizer.ggml.eos_token_id","tokenizer.ggml.eot_token_id","tokenizer.ggml.eom_token_id"]){let e=r?.[t],a=typeof e=="number"?e:Number(e);Number.isFinite(a)&&a>=0&&n.add(a)}return[...n]}var ws,yf,xs=V(()=>{"use strict";ws=["<\uFF5Cend\u2581of\u2581sentence\uFF5C>","<\uFF5CAssistant\uFF5C>","<\uFF5CUser\uFF5C>","<\uFF5Cbegin\u2581of\u2581sentence\uFF5C>","<\uFF5Cstart\u2581of\u2581sentence\uFF5C>","<|ifm|im_end|>","<|ifm|im_start|>","<|im_end|>","<|im_start|>","<|eot_id|>","<|begin_of_text|>","<|start_header_id|>","<|end_header_id|>","</s>","<s>","<end_of_turn>","<start_of_turn>","[INST]","[/INST]","[SYSTEM_PROMPT]","</model>","</assistant>","</user>","<|assistant|>","<|user|>",`
+User:`];yf=new Set(["qwen3","qwen35","spark","k2h","minicpm","lfm3"])});function kf(){let r=[];for(let s=33;s<=126;s++)r.push(s);for(let s=161;s<=172;s++)r.push(s);for(let s=174;s<=255;s++)r.push(s);let n=r.slice(),t=0;for(let s=0;s<256;s++)r.includes(s)||(r.push(s),n.push(256+t),t++);let e=new Array(256),a=new Map;for(let s=0;s<r.length;s++)e[r[s]]=String.fromCodePoint(n[s]),a.set(String.fromCodePoint(n[s]),r[s]);return{enc:e,dec:a}}var _s,dt,kn=V(()=>{"use strict";_s="'(?:[sdmt]|ll|ve|re)| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+",dt=class r{constructor(n){this.vocab=new Map;this.idToTok=new Map;this.ranks=new Map;this.added=[];this.specialIds=new Set;this.addedRe=null;this.bosIds=[];this.cache=new Map;let t=typeof n=="string"?JSON.parse(n):n;if(t?.model?.type!=="BPE")throw new Error(`BpeTokenizer : model.type ${t?.model?.type} non couvert (BPE uniquement)`);({enc:this.byteEnc,dec:this.byteDec}=kf());for(let[u,o]of Object.entries(t.model.vocab))this.vocab.set(u,o),this.idToTok.set(o,u);(t.model.merges??[]).forEach((u,o)=>this.ranks.set(Array.isArray(u)?`${u[0]} ${u[1]}`:u,o));for(let u of t.added_tokens??[])this.added.push(u),this.vocab.set(u.content,u.id),this.idToTok.set(u.id,u.content),u.special&&this.specialIds.add(u.id);if(this.added.length){let u=this.added.map(o=>o.content.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")).sort((o,c)=>c.length-o.length);this.addedRe=new RegExp(`(${u.join("|")})`,"g")}let a=r.findSplitPattern(t.pre_tokenizer)??_s;this.splitRe=new RegExp(a,"gu");let s=u=>{if(!u)return null;if(u.type==="TemplateProcessing")return u.single;if(u.type==="Sequence")for(let o of u.processors??[]){let c=s(o);if(c)return c}return null},i=s(t.post_processor);if(Array.isArray(i))for(let u of i)if(u.SpecialToken){let o=this.vocab.get(u.SpecialToken.id);o!==void 0&&this.bosIds.push(o)}else break}static findSplitPattern(n){if(!n)return null;if(n.type==="Split"&&n.pattern?.Regex)return n.pattern.Regex;if(n.type==="ByteLevel"&&n.use_regex!==!1)return _s;if(n.type==="Sequence")for(let t of n.pretokenizers??[]){let e=r.findSplitPattern(t);if(e)return e}return null}bpe(n){let t=this.cache.get(n);if(t)return t;let e=Array.from(n);for(;e.length>1;){let s=-1,i=1/0;for(let u=0;u<e.length-1;u++){let o=this.ranks.get(`${e[u]} ${e[u+1]}`);o!==void 0&&o<i&&(i=o,s=u)}if(s<0)break;e=[...e.slice(0,s),e[s]+e[s+1],...e.slice(s+2)]}let a=[];for(let s of e){let i=this.vocab.get(s);if(i!==void 0)a.push(i);else for(let u of s){let o=this.vocab.get(u);o!==void 0&&a.push(o)}}return this.cache.set(n,a),a}encodeChunk(n){let t=[];for(let e of n.match(this.splitRe)??[]){let a=new TextEncoder().encode(e),s="";for(let i of a)s+=this.byteEnc[i];t.push(...this.bpe(s))}return t}encode(n){let t=[...this.bosIds];if(this.addedRe)for(let e of n.split(this.addedRe)){if(!e)continue;let a=this.vocab.get(e);a!==void 0&&this.added.some(s=>s.content===e)?t.push(a):t.push(...this.encodeChunk(e))}else t.push(...this.encodeChunk(n));return t}decode(n){let t=[];for(let e of n){if(this.specialIds.has(e))continue;let a=this.idToTok.get(e);if(a!==void 0)for(let s of a){let i=this.byteDec.get(s);if(i!==void 0)t.push(i);else for(let u of new TextEncoder().encode(s))t.push(u)}}return new TextDecoder("utf-8",{fatal:!1}).decode(new Uint8Array(t))}}});function Ps(r){let n=r.metadata,t=String(n["tokenizer.ggml.model"]??""),e=n["tokenizer.ggml.tokens"],a=n["tokenizer.ggml.merges"];if(!Array.isArray(e)||!e.length||!Array.isArray(a)||!a.length||t!=="gpt2"&&t!=="llama")return null;let s=String(n["tokenizer.ggml.pre"]??"gpt2"),i=n["tokenizer.ggml.token_type"]??[],u=Gs(n["tokenizer.ggml.bos_token_id"]),o=Gs(n["tokenizer.ggml.eos_token_id"]),c=n["tokenizer.ggml.add_bos_token"]===!0,l={},f=[],d=[];for(let m=0;m<e.length;m++){let g=e[m],h=i[m]??1;h===3||h===4?(f.push({id:m,content:g,special:h===3}),h===3&&d.push(m)):l[g]=m}let p={version:"1.0",added_tokens:f,pre_tokenizer:{type:"Split",pattern:{Regex:As[s]??As.gpt2}},post_processor:c&&u!=null?{type:"TemplateProcessing",single:[{SpecialToken:{id:e[u],type_id:0}},{Sequence:{id:"A",type_id:0}}]}:void 0,model:{type:"BPE",vocab:l,merges:a}};try{return{tokenizer:new dt(p),nVocab:e.length,pre:s,bosId:u,eosId:o,controlIds:d}}catch(m){return console.warn("[gguf-tok] vocabulaire non consommable par BpeTokenizer. Repli sur le tokenizer HF :",m),null}}function Gs(r){let n=Number(r);return Number.isFinite(n)?n:null}var As,Us=V(()=>{"use strict";kn();As={"llama-bpe":"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",qwen2:"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",gpt2:"'(?:[sdmt]|ll|ve|re)| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+",lfm2:"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",spark2_5:"\\p{N}|[\u4E00-\u9FA5\u3040-\u309F\u30A0-\u30FF]+|[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\p{L}\\p{P}\\p{S}\\p{N}]?(?:(?![\u4E00-\u9FA5\u3040-\u309F\u30A0-\u30FF])[\\p{L}\\p{M}])+| ?(?:(?![\u4E00-\u9FA5\u3040-\u309F\u30A0-\u30FF])[\\p{P}\\p{S}])+|[\\r\\n]|\\s+(?![^\\s\\p{N}\u4E00-\u9FA5\u3040-\u309F\u30A0-\u30FF])|\\s+|[^\\s\\p{L}\\p{M}\\p{P}\\p{S}\\p{N}]+","k2-horizon":"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?(?:\\p{L}|\\p{M}|\\u200C|\\u200D)+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",qwen35:"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}});function pt(r,n,t={}){let{temperature:e=.7,topK:a=40,topP:s=.9,rng:i=Math.random}=t;if(!e||e<=0)return r[0];let u=a&&a>0?Math.min(a,r.length):r.length,o=1/e,c=n[0],l=new Float64Array(u),f=0;for(let g=0;g<u;g++){let h=Math.exp((n[g]-c)*o);l[g]=h,f+=h}for(let g=0;g<u;g++)l[g]/=f;let d=u;if(s&&s<1){let g=0;for(let h=0;h<u;h++)if(g+=l[h],g>=s){d=h+1;break}}let p=0;for(let g=0;g<d;g++)p+=l[g];let m=i()*p;for(let g=0;g<d;g++)if(m-=l[g],m<=0)return r[g];return r[d-1]}var qs=V(()=>{"use strict"});function Fs(r,n){if(r==="llama"){if(n&&n>=1e5)return Bs.llama;if(n&&n<1e5){console.warn(`[brimkern] GGUF arch="llama" avec un vocab de ${n} \u2192 famille Llama 2 / Mistral / TinyLlama : pas de tokenizer par d\xE9faut pour celle-ci, la s\xE9lection actuelle est conserv\xE9e (une r\xE9ponse incoh\xE9rente = mauvais tokenizer).`);return}return}return Bs[r]}var Ss,xf,_f,nt,_t,Af,Gf,bg,xn,vg,wg,Bs,Ms=V(()=>{"use strict";Ss="https://huggingface.co/romainkh14/Qwen3-0.6B-Shop-ENFR_BRIK/resolve/main/qwen3-0.6b-shop-enfr-q4.brik",xf="https://huggingface.co/madebyollin/taesd/resolve/614f76814bbe30edbe2e627ace1c2234c81a2c0e",_f=`${xf}/taesd_decoder.safetensors`,nt="https://huggingface.co/romainkh14/brimkern-image-BRIK/resolve/main",_t="https://huggingface.co/romainkh14/brimkern-video-BRIK/resolve/main",Af={4:`${_t}/video-motion-q8.brik`,2:`${_t}/video-motion-2step-q8.brik`,1:`${_t}/video-motion-1step-q8.brik`},Gf=1,bg={unet:`${_t}/video-unet-q8.brik`,motion:Af[Gf],clip:`${_t}/video-clip-q8.brik`,taesd:_f,rife:`${_t}/rife-4.26-f16.safetensors`},xn="https://huggingface.co/romainkh14/brimkern-ltx-BRIK/resolve/1d1881d2dd873eb809acf357f65d9dee4a5e67ad",vg={t5:`${xn}/ltx-t5-light.brik`,transformer:`${xn}/ltx-transformer-light.brik`,decoder:`${xn}/ltx-vae-decoder-q8-v2.brik`},wg={sdturbo:{unet:`${nt}/sd-turbo-unet-q8.brik`,clip:`${nt}/sd-turbo-clip-q8.brik`},sdxs:{unet:`${nt}/sdxs-unet-light.brik`,clip:`${nt}/sd-turbo-clip-mixed.brik`},realvisxl:{unet:`${nt}/realvisxl-unet-mixed.brik`,clip:`${nt}/realvisxl-clip2-q8.brik`,clip1:`${nt}/realvisxl-clip1-q8.brik`,vae:`${nt}/realvisxl-vae-q8.brik`}},Bs={gemma:{archType:"gemma",tokenizerId:"Xenova/gemma-tokenizer"},gemma2:{archType:"gemma",tokenizerId:"Xenova/gemma-tokenizer"},gemma3:{archType:"gemma3",tokenizerId:"unsloth/gemma-3-270m-it"},gemma4:{archType:"gemma4",tokenizerId:"google/gemma-4-E4B-it"},smollm3:{archType:"smollm3",tokenizerId:"HuggingFaceTB/SmolLM3-3B"},qwen3:{archType:"qwen3",tokenizerId:"Qwen/Qwen3-0.6B"},qwen35:{archType:"qwen35",tokenizerId:"Qwen/Qwen2.5-Coder-3B-Instruct"},qwen3_5:{archType:"qwen35",tokenizerId:"Qwen/Qwen2.5-Coder-3B-Instruct"},lfm3:{archType:"lfm3",tokenizerId:"LiquidAI/LFM3-1.7B"},lfm2:{archType:"lfm2",tokenizerId:"LiquidAI/LFM2.5-1.2B-Instruct"},mistral3:{archType:"mistral3",tokenizerId:"unsloth/Ministral-3-3B-Instruct-2512"},llama:{archType:"llama3",tokenizerId:"unsloth/Llama-3.2-1B-Instruct"}}});function Os(r){let n=r.arch||"";if(n==="lfm3")return"lfm3";if(n==="lfm2"||r.config?.lfm2)return"lfm2";if(n==="rwkv7"||r.config?.rwkv)return"rwkv7";if(n==="qwen2"||n.includes("qwen2"))return"qwen";if(n==="qwen35"||n==="qwen3_5"||n==="qwen35moe")return"qwen35";if(n==="qwen3"||n.includes("qwen3"))return"qwen3";if(n==="smollm3"||n.includes("smollm"))return"smollm3";if(n==="mistral3"||n.includes("mistral"))return"mistral3";if(n==="gemma4")return"gemma4";if(n==="spark2_5")return"spark";if(n==="k2-horizon")return"k2h";if(n==="gemma3")return"gemma3";if(n==="gemma"||n==="gemma2")return"gemma";if(n==="deepseek")return"deepseek";if(n==="llama"){let t=r.metadata?.["tokenizer.chat_template"];if(typeof t=="string"&&t.includes("<|im_start|>"))return"minicpm";let e=r.tensors?.["token_embd.weight"],a=r.config?.d,s=e&&a?e.nElems/a:null;return s&&s<1e5?"llama2":"llama3"}return"qwen"}async function qf(r,n){let t=new le;if(!await t.init())throw Object.assign(new Error("WebGPU is not available in this browser."),{code:"no-webgpu"});t.onLost=b=>{console.warn("[brimkern] device GPU perdu ("+(b?.reason||"unknown")+"): rechargement au prochain appel"),Xe.delete(r)},await t.selfValidate();let e=await ze(r,0,12).catch(()=>null);if((e?.bytes&&e.bytes.length>=4?String.fromCharCode(...e.bytes.subarray(0,4)):"")==="GGUF"||r.toLowerCase().includes(".gguf")){let b=!1;await gn(r,F=>{F.doneBytes<F.totalBytes&&(b=!0),b&&n("download",{loaded:F.doneBytes,total:F.totalBytes})}).catch(F=>{console.warn("[gguf] pr\xE9chargement par plages indisponible :",F)});let v=await Ur(r).catch(F=>(console.warn("[gguf] streaming par plages \xE9chou\xE9, repli complet :",F),null)),w,y;if(v)w=v.manifest,y=v.source;else{let F=await pn(r);w=await vr(new Blob([F.buffer])),y={bytes:async(q,B)=>F.subarray(q,q+B)}}let _=Os(w);n("tokenizer");let G=_==="gemma4"?bs(w):Ps(w),x,k=ks(w.metadata);if(G)x=G.tokenizer,G.eosId!=null&&k.push(G.eosId),G.controlIds?.length&&k.push(...G.controlIds);else{console.warn("[brimkern] tokenizer GGUF non-BPE : repli transformers.js (CDN)");let F=await import(qr),q=w.tensors?.["token_embd.weight"],B=q&&w.config?.d?q.nElems/w.config.d:null,M=Fs(String(w.arch||""),B),O=w.metadata?.["tokenizer.ggml.id"]||"",T=_==="llama3"?"unsloth/Llama-3.2-1B-Instruct":"Qwen/Qwen2.5-Coder-0.5B-Instruct",D=M?.tokenizerId||(Rt(O)?O:T);if(!Rt(D))throw new Error(`[brimkern] identifiant de tokenizer refus\xE9 : "${D}"`);let C=await F.AutoTokenizer.from_pretrained(D);x={encode:H=>Array.from(C(H).input_ids.data,$=>Number($)),decode:H=>C.decode(H,{skip_special_tokens:!0})}}_==="gemma3"&&k.push(106,1),_==="gemma4"&&k.push(106,1,50),_==="lfm2"&&k.push(7,2,8,10,12),_==="gemma"&&k.push(107,1);let A=_==="gemma4"?new fr(t,y,w):_==="qwen35"?new mr(t,y,w):_==="lfm3"||_==="lfm2"?new xt(t,y,w):_==="spark"?new dr(t,y,w):_==="k2h"?new pr(t,y,w):new _e(t,y,w);n("gpu"),await A.prewarmGpu((F,q)=>{n("gpu",{loaded:F,total:q})});let U=decodeURIComponent(r.split(/[?#]/)[0].split("/").pop()||""),P=A instanceof xt?ms(w,U):null;return{core:new At(t,A,x,_,k,P),engine:t}}let i=await cs(r),u=i.manifest,o=u?.config?.lfm2?"lfm2":u?.config?.rwkv?"rwkv7":"transformer";if(o==="transformer"){if(e?.ranged){let G=!1;await ds(r,x=>{x.doneBytes<x.totalBytes&&(G=!0),G&&n("download",{loaded:x.doneBytes,total:x.totalBytes})}).catch(x=>{console.warn("[brik] pr\xE9chargement par plages indisponible :",x)})}n("tokenizer");let b;if(i.tokenizer?.json)try{let G=new dt(i.tokenizer.json);b={encode:x=>G.encode(x),decode:x=>G.decode(x)}}catch(G){console.warn("[brimkern] tokenizer.json non couvert par le BPE bundl\xE9 : repli transformers.js (CDN)",G);let x=await import(qr),k=new x.PreTrainedTokenizer(JSON.parse(i.tokenizer.json),JSON.parse(i.tokenizer.config));b={encode:A=>Array.from(k(A).input_ids.data,U=>Number(U)),decode:A=>k.decode(A,{skip_special_tokens:!0})}}else{let G=await import(qr),x=i.tokenizerId||"Qwen/Qwen2.5-0.5B-Instruct";if(!Rt(x))throw new Error(`[brimkern] identifiant de tokenizer refus\xE9 : "${x}"`);let k=await G.AutoTokenizer.from_pretrained(x);b={encode:A=>Array.from(k(A).input_ids.data,U=>Number(U)),decode:A=>k.decode(A,{skip_special_tokens:!0})}}let v=new _e(t,i.source,u);n("gpu"),await v.prewarmGpu((G,x)=>{n("gpu",{loaded:G,total:x})});let w=Os(u),y=i.stopTokenIds?.length?i.stopTokenIds:[151645,151643];return{core:new At(t,v,b,w,y),engine:t}}let c=u.tensors["token_embd.weight"],l={arch:{...u.config,arch:o,vocab:c?c.nElems/u.config.d:0},tensors:Object.fromEntries(Object.entries(u.tensors).map(([b,v])=>[b,{dtype:Uf[v.type]??v.type,shape:v.shape,nElems:v.nElems,shard:0,offset:v.offset,byteLength:v.bytes}])),shards:[{id:0,file:"",byteLength:0}],chat:o==="lfm2"?{template:"chatml",stopTokenIds:[7,2,8,10,12]}:{template:"rwkv",stopTokenIds:[0]}},f=Object.values(u.tensors).reduce((b,v)=>b+v.bytes,0),d=0,p=nn(u.tensors,i.source),m=async b=>{let v=u.tensors[b];if(!v)throw new Error(`tenseur absent : ${b}`);let w=await p(b);return d+=v.bytes,n("download",{loaded:d,total:f}),w};if(n("tokenizer"),o==="rwkv7"){let b=i.tokenizer?.json?JSON.parse(i.tokenizer.json):null;if(!b?.tokens)throw new Error("RWKV .brik without its embedded World vocab (rebuild the BRIK).");let v=new Tt(t,l,m);return n("gpu"),await v.load(b.tokens),{core:v,engine:t}}let g;try{let b=new dt(i.tokenizer.json);g={encode:v=>b.encode(v),decode:v=>b.decode(v)}}catch(b){console.warn("[brimkern] tokenizer.json non couvert par le BPE bundl\xE9 : repli transformers.js (CDN)",b);let v=await import(qr),w=new v.PreTrainedTokenizer(JSON.parse(i.tokenizer.json),JSON.parse(i.tokenizer.config));g={encode:y=>Array.from(w(y).input_ids.data,_=>Number(_)),decode:y=>w.decode(y,{skip_special_tokens:!0})}}let h=new or(t,l,m);return n("gpu"),await h.load(g),{core:h,engine:t}}function Kt(r){if(!r)return Br["qwen3-0.6b-shop"];if(r.startsWith("https://")||/^http:\/\/(localhost|127\.0\.0\.1)[:/]/.test(r))return r;if(Br[r])return Br[r];let n=/^http:\/\//.test(r)?"plain http is only allowed for localhost (use https)":/^file:\/\//.test(r)?"file:// URLs are not supported (serve the file over http://localhost)":`unknown model key (known: ${Object.keys(Br).join(", ")})`;throw new Error(`[brimkern] model "${r}" cannot be loaded: ${n}`)}async function Rs(r,n){let{core:t}=await Dt(r);return t instanceof At&&await t.ensureDspark(n)!==null}function Dt(r,n){let t=Xe.get(r);if(!t){let e={status:"init",state:"loading",listeners:new Set,promise:null};e.promise=qf(r,(a,s)=>{e.status=a,e.progress=s,e.listeners.forEach(i=>i(a,s))}).then(a=>(e.state="ready",a)).catch(a=>{throw e.state="error",Xe.delete(r),a}),Xe.set(r,e),t=e}return n&&(t.state!=="ready"&&n(t.status,t.progress),t.listeners.add(n),t.promise.finally(()=>t.listeners.delete(n)).catch(()=>{})),t.promise}async function Cs(r,n){let t=await Dt(r,n);return t.engine.lost?(Xe.delete(r),(await Dt(r,n)).core):t.core}async function _n(r,n){let t=await Cs(r);try{return await n(t)}catch(e){let a=Xe.get(r);if(!(!a||await a.promise.then(i=>i.engine.lost).catch(()=>!0)))throw e;return console.warn("[brimkern] g\xE9n\xE9ration interrompue par une perte de device : nouvelle tentative"),Xe.delete(r),n(await Cs(r))}}function Es(r,n){let t=r.replace(/<\|[a-z_]+\|>/g,"");if(t=t.replace(/\s*-{2,}\s*(?:E(?:N(?:D(?:\s*O(?:F(?:\s*N(?:O(?:T(?:E(?:S)?)?)?)?)?)?)?)?)?|N(?:O(?:T(?:E(?:S)?)?)?)?)\s*-*\s*$/i,""),n){let e=t.replace(/^\s*(hello|hi|hey|bonjour|salut)\s*[!,.]\s*/i,"");e.trim()&&(t=e)}return t.trimEnd()}function Ls(r){let n=-1;for(let t of ws){let e=r.indexOf(t);e!==-1&&(n===-1||e<n)&&(n=e)}return n===-1?{text:r,hit:!1}:{text:r.slice(0,n),hit:!0}}function Ds(r,n,t){if(t||!ys(n))return{text:r,hit:!1};let e=r.indexOf("</think>");return e===-1?{text:r,hit:!1}:{text:r.slice(0,e),hit:!0}}async function An(r,n,t,e,a,s,i,u=[],o=1.3,c=!1,l=!1){let f=r.arch||(r instanceof Tt?"rwkv7":"lfm2"),d=[...u,...n.slice(-Ts)],p=yn(c?d:vn(d,f),f,t),m=u.some(w=>w.role==="assistant")||n.some(w=>w.role==="assistant"),g="",h=!1,b=r.residentAvailable?.()?r.generateResident.bind(r):r.generate.bind(r),v={sample:a>0,temperature:a,topK:40,repeatPenalty:o,speculative:l};return await b(p,e,w=>{let y=Ls(w),_=Ds(y.text,f,c);(y.hit||_.hit)&&(h=!0),g=Es(c?_.text:wn(_.text),m),s?.(g)},()=>h||!!i?.(),v),g}async function Ks(r,n,t,e,a=1.3,s=!1){let i=r;if(!(r instanceof At)||!i.batchAvailable()||n.length<2){let c=[];for(let l of n)c.push(await An(r,l.history,l.system,t,e,void 0,void 0,l.pinned??[],a,s));return c}let u=n.map(c=>{let l=[...c.pinned??[],...c.history.slice(-Ts)];return yn(s?l:vn(l,i.arch),i.arch,c.system)});return(await i.generateBatch(u,t,{sample:e>0,temperature:e,topK:40,repeatPenalty:a})).map((c,l)=>{let f=Ds(Ls(c).text,i.arch,s).text;return Es(s?f:wn(f),n[l].history.some(d=>d.role==="assistant"))})}var At,Pf,qr,Br,Uf,Ts,Xe,Gn=V(()=>{"use strict";Ie();Ci();Ri();tt();ji();Wi();Hi();Ni();$i();hs();vs();hn();kt();xs();kn();Us();qs();on();kr();Ms();At=class{constructor(n,t,e,a,s,i=null){this.engine=n;this.model=t;this.tok=e;this.drafterUrl=i;this.dsparkLoad=null;this.dspark=null;this.lastSpecStats=null;this.arch=a,this.stops=new Set(s||[])}ensureDspark(n){let t=this.drafterUrl;if(!t||!this.engine.dsparkOk||!(this.model instanceof xt))return Promise.resolve(null);let e=this.model;return this.dsparkLoad??(this.dsparkLoad=(async()=>{try{await gn(t,s=>{s.doneBytes<s.totalBytes&&n?.("download",{loaded:s.doneBytes,total:s.totalBytes})}).catch(()=>{});let a=await gs(this.engine,e,t);return e.unloaded?(a.unload(),null):(e.dspark=a,this.dspark=a,console.info("[brimkern] drafter DSpark pr\xEAt : d\xE9codage sp\xE9culatif actif"),a)}catch(a){return console.warn("[brimkern] drafter DSpark indisponible, d\xE9codage jeton par jeton :",a),null}})()),this.dsparkLoad}residentAvailable(){return!0}reset(){this.model.reset()}unload(){this.model.unload()}async generate(n,t,e,a,s){return this.generateResident(n,t,e,a,s)}async generateResident(n,t,e,a,s){let i="sdk-gen",u=s?.repeatPenalty??(s?.sample?1.3:1),o=s?.temperature??.55,c=s?.topK??40,l=64;if(s?.speculative&&this.dspark)return this.generateDspark(this.dspark,n,t,e,a,{sid:i,penalty:u,temp:o,topK:c,sample:s.sample!==!1,window:l});let f=this.model;if(typeof f.speculativeReady=="function"&&f.speculativeReady())return this.generateSpeculative(f,n,t,e,a,{sid:i,penalty:u,temp:o,topK:c,sample:s?.sample!==!1,window:l});this.model.reset();let d=this.tok.encode(n);if(!d.length)return"";let p=256,m=0,g=0;for(let y=0;y<d.length;y+=p){if(a?.())return"";let _=d.slice(y,y+p);if(y+p>=d.length){let x=await this.model.topKKV(_,m,i,d.slice(-l),u);g=pt(x.ids,x.vals,{temperature:s?.sample===!1?0:o,topK:c})}else await this.model.topKKV(_,m,i,[],1);m+=_.length}if(!Number.isInteger(g)||g<0||this.stops.has(g))return"";let h=[g],b=[...d.slice(-l),g].slice(-l),v=new Map;for(let y of b)v.set(y,(v.get(y)??0)+1);let w=y=>{if(b.push(y),v.set(y,(v.get(y)??0)+1),b.length>l){let _=b.shift(),G=v.get(_)-1;G===0?v.delete(_):v.set(_,G)}};e&&e(this.tok.decode(h));for(let y=1;y<t&&!a?.();y++){let _=d.length+y-1,G=await this.model.topKKV([g],_,i,[...v.keys()],u);if(!G.ids||!G.ids.length)break;let x=pt(G.ids,G.vals,{temperature:s?.sample===!1?0:o,topK:c});if(!Number.isInteger(x)||x<0||this.stops.has(x))break;g=x,h.push(g),w(g),e&&e(this.tok.decode(h))}return this.tok.decode(h)}batchAvailable(){return this.model.batchAvailable===!0&&typeof this.model.topKBatch=="function"}async generateBatch(n,t,e,a){if(!this.batchAvailable()||n.length<2){let p=[];for(let m=0;m<n.length;m++)p.push(await this.generateResident(n[m],t,g=>a?.(m,g),void 0,e));return p}let s=this.engine,i=this.model,u=e?.repeatPenalty??(e?.sample?1.3:1),o=e?.sample===!1?0:e?.temperature??.55,c=e?.topK??40,l=64,f=256,d=[];try{this.model.reset();for(let p=0;p<n.length;p++){let m=`batch-${p}`;s.useKvContext(m);let g=this.tok.encode(n[p]),h=null;for(let w=0;w<g.length;w+=f){let y=g.slice(w,w+f),_=w+f>=g.length;h=await this.model.topKKV(y,w,m,_?g.slice(-l):[],_?u:1)}let b=h?pt(h.ids,h.vals,{temperature:o,topK:c}):-1,v=!g.length||!Number.isInteger(b)||b<0||this.stops.has(b);d.push({i:p,ctx:m,pos:g.length,last:b,out:v?[]:[b],win:[...g.slice(-l),b].slice(-l),done:v}),v||a?.(p,this.tok.decode([b]))}for(let p=1;p<t;p++){let m=d.filter(h=>!h.done);if(!m.length)break;let g=await i.topKBatch(m.map(h=>h.last),m.map(h=>h.ctx),m.map(h=>h.pos),m.map(h=>[...new Set(h.win)]),u);m.forEach((h,b)=>{h.pos++;let v=pt(g[b].ids,g[b].vals,{temperature:o,topK:c});if(!Number.isInteger(v)||v<0||this.stops.has(v)){h.done=!0;return}h.out.push(v),h.last=v,h.win.push(v),h.win.length>l&&h.win.shift(),a?.(h.i,this.tok.decode(h.out))})}}finally{s.dropKvContexts()}return d.map(p=>this.tok.decode(p.out))}async generateDspark(n,t,e,a,s,i){this.model.reset();let u=this.tok.encode(t);if(!u.length)return"";let o=v=>pt(v.ids,v.vals,{temperature:i.sample?i.temp:0,topK:i.topK}),c=Math.max(64,i.topK),l=256,f=null;for(let v=0;v<u.length;v+=l){if(s?.())return"";let w=v+l>=u.length;f=await n.prefill(u.slice(v,v+l),v,i.sid,w,w?u.slice(-i.window):[],w?i.penalty:1,c)}let d=o(f);if(!Number.isInteger(d)||d<0||this.stops.has(d))return"";let p=[d],m=[...u.slice(-i.window),d];a?.(this.tok.decode(p));let g={...n.stats},h=d,b=u.length;try{e:for(;p.length<e&&!s?.();){let v=await n.step(h,b,i.sid,{B:Pf,K:c,penalty:i.penalty,window:m.slice(-i.window),W:i.window,pick:y=>o(y)}),w=0;for(let y of v){if(w++,!Number.isInteger(y)||y<0||this.stops.has(y)){n.keep(w);break e}if(p.push(y),m.push(y),a?.(this.tok.decode(p)),p.length>=e||s?.()){n.keep(w);break e}}n.keep(w),m.length>4*i.window&&(m=m.slice(-i.window)),b+=w,h=p[p.length-1]}}finally{n.finish()}return this.lastSpecStats={drafts:n.stats.drafted-g.drafted,accepted:n.stats.accepted-g.accepted},this.tok.decode(p)}async generateSpeculative(n,t,e,a,s,i){this.model.reset();let u=this.tok.encode(t);if(!u.length)return"";let o=w=>pt(w.ids,w.vals,{temperature:i.sample?i.temp:0,topK:i.topK}),c=256,l=null;for(let w=0;w<u.length;w+=c){if(s?.())return"";let y=u.slice(w,w+c),_=w+c>=u.length;l=await n.specPrefill(y,w,i.sid,_?u.slice(-i.window):[],_?i.penalty:1)}let f=o(l);if(!Number.isInteger(f)||f<0||this.stops.has(f))return"";let d=[f],p=[...u.slice(-i.window),f].slice(-i.window),m=new Map;for(let w of p)m.set(w,(m.get(w)??0)+1);let g=w=>{if(d.push(w),p.push(w),m.set(w,(m.get(w)??0)+1),p.length>i.window){let y=p.shift(),_=m.get(y)-1;_===0?m.delete(y):m.set(y,_)}a?.(this.tok.decode(d))};a?.(this.tok.decode(d));let h=u.length,b=await n.specDraft([f],h,"last"),v={drafts:0,accepted:0};for(;d.length<e&&!s?.();){let w=[...m.keys()],y=m.has(b)?w:[...w,b],[_,G]=await n.specVerify(f,b,h,i.sid,w,y,i.penalty);v.drafts++;let x=o(_);if(!Number.isInteger(x)||x<0||this.stops.has(x))break;if(x===b){if(v.accepted++,g(b),d.length>=e||s?.())break;let k=o(G);if(!Number.isInteger(k)||k<0||this.stops.has(k))break;g(k),b=await n.specDraft([x,k],h+1,"verify"),f=k,h+=2}else n.specRollback(),g(x),b=await n.specDraft([x],h+1,"verify0"),f=x,h+=1}return this.lastSpecStats=v,this.tok.decode(d)}},Pf=5,qr="https://esm.sh/@huggingface/transformers@4.2.0",Br={"qwen3-0.6b-shop":Ss,"lfm2.5-230m":"https://huggingface.co/romainkh14/LFM2.5-230M_BRIK/resolve/main/lfm25-230m-q4.brik","qwen-0.5b":"https://huggingface.co/romainkh14/Qwen2.5-0.5B-Instruct_BRIK/resolve/main/qwen2.5-0.5b-instruct-mixed.brik","coder-0.5b":"https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf","coder-1.5b":"https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/f86cb2c1fa58255f8052cc32aeede1b7482d4361/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf","lfm2.5-1.2b":"https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/resolve/8ed288026e23958ad9dfa92d53ed773a8eee7125/LFM2.5-1.2B-Instruct-Q4_K_M.gguf","rwkv-0.4b":"https://huggingface.co/romainkh14/RWKV-7-G1a-0.4B_BRIK/resolve/main/rwkv7-g1a-0.4b-q4.brik","rwkv-0.1b":"https://huggingface.co/romainkh14/RWKV-7-G1-0.1B_BRIK/resolve/main/rwkv7-g1-0.1b-q4.brik"},Uf={F16:"f16",F32:"f32",Q4W:"q4",Q8W:"q8",Q3W:"q3"},Ts=12;Xe=new Map});var js={};Ze(js,{LocalBackend:()=>jt});var jt,Pn=V(()=>{"use strict";Gn();jt=class{constructor(){this.kind="main"}async preload(n,t,e){await Dt(n,t),e?.speculative&&await Rs(n,t)}state(n){return Xe.get(n)?.state}turn(n,t,e){return _n(n.url,a=>An(a,n.history,n.system,n.maxTokens,n.temperature,t,()=>!!e?.aborted,n.pinned,n.repeatPenalty,n.reasoning,n.speculative))}turnBatch(n){let t=n[0];return _n(t.url,e=>Ks(e,n,t.maxTokens,t.temperature,t.repeatPenalty,t.reasoning))}dispose(){}}});function Bf(){try{if(typeof document>"u")return"";let r=document.currentScript;if(r?.src)return new URL(r.src,document.baseURI).href}catch{}return""}function Hs(r){Ws=r}function Ns(){return Ws||Sf}var Sf,Ws,Un=V(()=>{"use strict";Sf=Bf(),Ws=""});var $s={};Ze($s,{WorkerBackend:()=>qn});var qn,zs=V(()=>{"use strict";Un();qn=class{constructor(){this.kind="worker";this.seq=0;this.pending=new Map;this.states=new Map;if(typeof Worker>"u")throw new Error("Worker indisponible");let n=Ns();if(!n)throw new Error("URL du script introuvable (import ESM ?) : passez workerUrl");let t=(()=>{try{return location.search}catch{return""}})(),e=`self.__brimkernSearch=${JSON.stringify(t)};importScripts(${JSON.stringify(n)});`,a=new Blob([e],{type:"text/javascript"});this.url=URL.createObjectURL(a),this.worker=new Worker(this.url);let s,i;this.hello=new Promise((u,o)=>{s=u,i=o}),this.worker.onerror=u=>i(new Error(`worker: ${u.message||"\xE9chec de chargement"}`)),this.worker.onmessage=u=>{let o=u.data;if(o.type==="hello"){s();return}let c=this.pending.get(o.id);if(c){if(o.type==="progress"){c.onProgress?.(o.status,o.progress);return}if(o.type==="token"){c.onToken?.(o.text);return}this.pending.delete(o.id),o.type==="error"?c.reject(new Error(o.message)):o.type==="state"?c.resolve(o.state):c.resolve(o.text??"")}}}ready(){return this.hello}send(n,t={}){let e=++this.seq,a=new Promise((s,i)=>{this.pending.set(e,{resolve:s,reject:i,...t}),this.worker.postMessage({...n,id:e})});return{id:e,done:a}}async preload(n,t,e){await this.hello,this.states.get(n)!=="ready"&&this.states.set(n,"loading");try{await this.send({type:"preload",url:n,speculative:e?.speculative},{onProgress:t}).done,this.states.set(n,"ready")}catch(a){throw this.states.set(n,"error"),a}}state(n){return this.states.get(n)}async turn(n,t,e){await this.hello;let{id:a,done:s}=this.send({type:"turn",req:n},{onToken:t}),i=()=>this.worker.postMessage({type:"stop",id:a});e?.aborted?i():e?.addEventListener("abort",i,{once:!0});try{let u=await s;return this.states.set(n.url,"ready"),u}finally{e?.removeEventListener("abort",i)}}dispose(){this.worker.terminate(),URL.revokeObjectURL(this.url);for(let n of this.pending.values())n.reject(new Error("worker arr\xEAt\xE9"));this.pending.clear()}}});var Rf={};var Bn,Fr,gt,eo=V(()=>{"use strict";Pn();Bn=new jt,Fr=new Set,gt=r=>self.postMessage(r);self.onmessage=async r=>{let n=r.data;if(n.type==="stop"){Fr.add(n.id);return}if(n.type==="state"){gt({type:"state",id:n.id,state:Bn.state(n.url)});return}try{if(n.type==="preload"){await Bn.preload(n.url,(t,e)=>gt({type:"progress",id:n.id,status:t,progress:e}),{speculative:n.speculative}),gt({type:"done",id:n.id});return}if(n.type==="turn"){let t=new AbortController,e=new Proxy(t.signal,{get:(c,l)=>l==="aborted"?Fr.has(n.id):Reflect.get(c,l)}),a=16,s=0,i=null,u=()=>{i!==null&&(gt({type:"token",id:n.id,text:i}),i=null,s=Date.now())},o=await Bn.turn(n.req,c=>{i=c,Date.now()-s>=a&&u()},e);u(),gt({type:"done",id:n.id,text:o}),Fr.delete(n.id);return}}catch(t){Fr.delete(n.id),gt({type:"error",id:n.id,message:t instanceof Error?t.message:String(t)})}};gt({type:"hello"})});var oo=new Set(["avec","pour","dans","les","des","une","est","sur","par","que","qui","quoi","comment","pourquoi","quand","vous","nous","votre","notre","mais","plus","tout","tous","cette","sont","avez","puis","faire","fait","fais","font","the","and","for","with","what","who","how","why","when","about","your","our","you","are","can","does","did","this","that","from","have","je","tu","il","elle","on","ils","elles","du","de","la","le","un","en","au","aux","ce","ces","cet","se","sa","son","ses","mon","ma","mes","ton","ta","tes","me","te","ne","pas","si","ou","et","ni","car","donc","or","to","in","at","it","is","be","as","an","by","do","no","so","my","he","we","us","me","am","was","were","been","quel","quelle","quels","quelles","which","where","bonjour","salut","hello","merci"]),zt=new Map,uo=2e4;function Rr(r){let n=zt.get(r);if(n!==void 0)return n;let t=co(r);return zt.size>=uo&&zt.clear(),zt.set(r,t),t}function co(r){let n=r.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"");return n.length<=3||(n=n.replace(/(?:ments?|ements?|eront|erait|aient|antes?|ances?|euses?|ables?|tions?|sions?|eaux|eurs?|euse|ique|iques|istes?|ings?|ness|able|ible|less|full?)$/,""),n.length>3&&(n=n.replace(/(?:er|ir|ez|ent|ais|ait|ant|ees?|es?|ed|ly|s)$/,""))),n}function Pt(r){let n=(r.toLowerCase().match(/[\p{L}\p{N}]+/gu)??[]).filter(t=>oo.has(t)?!1:/\d/.test(t)?!0:t.length>=2);return[...new Set(n)]}function jn(r,n=600){let t=[];return r.forEach((e,a)=>{let s=(e.title||"").trim(),i=(e.text||"").split(/\n\s*\n+/).map(c=>c.trim()).filter(Boolean),u="",o=()=>{u.trim()&&t.push({title:s,text:u.trim(),doc:a}),u=""};for(let c of i){if(c.length>n*1.6){o();let l=c.split(/(?<=[.!?])\s+/),f="";for(let d of l)f&&(f+" "+d).length>n?(t.push({title:s,text:f.trim(),doc:a}),f=d):f=f?`${f} ${d}`:d;f.trim()&&t.push({title:s,text:f.trim(),doc:a});continue}u&&(u+`
+
+`+c).length>n&&o(),u=u?`${u}
+
+${c}`:c}o()}),t}var Dn=new WeakMap;function Kn(r){let n=new Set;for(let t of r)t.length>=4&&n.add(t.slice(0,4));return n}function lo(r){let n=Dn.get(r);if(n)return n;let t=`${r.title} ${r.text}`.toLowerCase(),e=r.title.toLowerCase(),a=new Set(Pt(t).map(Rr)),s=new Set(Pt(e).map(Rr)),i={hay:t,titre:e,docStems:a,titreStems:s,docPrefix4:Kn(a),titrePrefix4:Kn(s)};return Dn.set(r,i),i}function fo(r,n,t){if(!r.length)return 0;let e=lo(n),a=0,s=0;for(let i of r){let u=t.get(i)??1;s+=u;let o=Rr(i),c=o.length>=4?o.slice(0,4):null;if(e.hay.includes(i)||e.docStems.has(o)||c!==null&&e.docPrefix4.has(c)){let f=e.titre.includes(i)||e.titreStems.has(o)||c!==null&&e.titrePrefix4.has(c);a+=u*(f?2.2:1)}}return s?a/s:0}function po(r){let n=new Map;for(let a of r)for(let s of Pt(`${a.title} ${a.text}`))n.set(s,(n.get(s)??0)+1);let t=new Map,e=Math.max(1,r.length);for(let[a,s]of n)t.set(a,Math.log(1+e/s));return t}function Wn(r,n,t=1200,e=3,a=.22,s=.5){let i=Pt(r);if(!i.length||!n.length)return[];let u=po(n),o=n.map(m=>({c:m,s:fo(i,m,u)})).filter(m=>m.s>=a).sort((m,g)=>g.s-m.s),c=o.length?o[0].s*s:0,l=o.filter(m=>m.s>=c),f=[],d=new Set,p=t;for(let{c:m,s:g}of l)f.length>=e||m.text.length>p||d.has(m.doc)||(f.push({chunk:m,score:g}),d.add(m.doc),p-=m.text.length);for(let{c:m,s:g}of l){if(f.length>=e)break;f.some(h=>h.chunk===m)||m.text.length>p||(f.push({chunk:m,score:g}),p-=m.text.length)}return f}function Er(r){if(Pt(r).length<2)return!1;let n=r.trim().toLowerCase();return/\?\s*$/.test(n)?!0:/^(?:who|what|when|where|why|how|which|whose|is|are|was|were|do|does|did|can|could|will|would|should|may|have|has|qui|que|quoi|quand|où|pourquoi|comment|combien|quel|quelles?|quels|est|sont|était|avez|peux|pouvez|puis|vous|y a-t-il|est-ce)\b/.test(n)}function Lr(r,n=!1){let t=r.trim();return t?n?/pas cette information|n[’']ai pas (?:cette|ces|d[’']information)|ne (?:sais|dispose) pas|pas en mesure de (?:vous )?(?:aider|répondre|renseigner|fournir)|ne peux pas (?:vous )?(?:aider|fournir|renseigner|répondre)/i.test(t):/do not have (?:that|this|any) information|don[’']t have (?:that|this|any) information|no information (?:about|on)|(?:can[’']t|cannot|not able to|unable to) (?:assist|provide|answer|access|help you with that)/i.test(t):!1}function mo(r){let n=r.trim().toLowerCase().replace(/[!?.,;:\-_]/g,"").trim();return/^(hi|hello|hey|greetings|good\s+(morning|afternoon|evening|day)|bonjour|salut|coucou|bonsoir|how\s+are\s+you|how\s+are\s+you\s+doing|ça\s+va|ca\s+va|comment\s+vas?-tu|comment\s+allez-vous|who\s+are\s+you|qui\s+es-tu|merci|thanks|thank\s+you|what\s+can\s+you\s+do|que\s+peux-tu\s+faire)$/i.test(n)}function Qt(r,n,t=!1){if(n&&mo(n))return"";if(!r.length)return n&&!Er(n)?t?`
+
+Ce message n\u2019appelle aucune fiche : r\xE9ponds en une phrase courte et aimable.`:`
+
+This message needs no reference note: reply in one short, friendly sentence.`:t?`
+
+Aucune fiche de r\xE9f\xE9rence ne correspond \xE0 cette question. Dis que tu n\u2019as pas cette information : ne devine pas.`:`
+
+No reference note matches this question. Say that you do not have this information: do not guess.`;let e=r.map((s,i)=>`[${i+1}]${s.title?` ${s.title}`:""}
+${s.text}`).join(`
+
+`);return`
+
+${t?"R\xE9ponds UNIQUEMENT \xE0 partir des fiches ci-dessous, en fran\xE7ais. Reprends leurs chiffres exactement. Si la r\xE9ponse n\u2019y est pas, dis que tu n\u2019as pas cette information : n\u2019invente jamais pour combler.":"Answer using ONLY the reference notes below. Copy their figures exactly. If the answer is not in them, say you do not have that information: never fill the gap with what you assume."}
+
+--- NOTES ---
+${e}
+--- END OF NOTES ---`}function Hn(r){let n=Array.isArray(r)?r:[r],t=[];for(let e of n)typeof e=="string"&&e.trim()?t.push({text:e}):e&&typeof e=="object"&&typeof e.text=="string"&&e.text.trim()&&t.push({title:e.title,text:e.text});return t}function go(r){let n=r.replace(/×/g,"*").replace(/÷/g,"/").replace(/,/g,".").replace(/[\s  ]/g,"").replace(/=+$/,"");if(!n||n.length>200)return null;let t=0,e=()=>n[t],a=()=>{let f=/^\d+(\.\d+)?/.exec(n.slice(t));return f?(t+=f[0].length,parseFloat(f[0])):null},s=()=>{if(e()==="("){t++;let f=c();return f===null||e()!==")"?null:(t++,f)}return a()},i=()=>{if(e()==="-"){t++;let f=i();return f===null?null:-f}return s()},u=()=>{let f=i();if(f===null)return null;if(e()==="^"){t++;let d=u();return d===null?null:Math.pow(f,d)}return f},o=()=>{let f=u();for(;f!==null&&(e()==="*"||e()==="/"||e()==="%");){let d=n[t++],p=u();if(p===null)return null;f=d==="*"?f*p:d==="/"?f/p:f%p}return f},c=()=>{let f=o();for(;f!==null&&(e()==="+"||e()==="-");){let d=n[t++],p=o();if(p===null)return null;f=d==="+"?f+p:f-p}return f},l=c();return t===n.length&&l!==null&&Number.isFinite(l)?l:null}function Nn(r,n=3){let t=[],e=new Set,a=/[\d(][\d\s  .,+\-*/×÷%^()]*[\d)]\s*=?/g;for(let s of r.matchAll(a)){let i=s[0].trim();if(t.length>=n)break;if(e.has(i)||/\d{1,2}[/.]\d{1,2}[/.]\d{2,4}/.test(i)||/\d+:\d+/.test(r.slice(Math.max(0,s.index-1),s.index+i.length+1)))continue;let u=(i.match(/[+\-*/×÷%^]/g)||[]).length,o=/[*×÷%^(]/.test(i)||/=$/.test(i)||u>=2;if(u===0||!o)continue;let c=go(i);if(c===null)continue;let l=i.replace(/=+$/,"").trim();/[+\-*/×÷%^]/.test(l)&&(e.add(i),t.push({expr:l,value:c}))}return t}function $n(r){let n=Math.round(r*1e9)/1e9;return Number.isInteger(n),String(n)}function It(r){return new Date().toLocaleDateString(r==="fr"?"fr-FR":"en-US",{weekday:"long",year:"numeric",month:"long",day:"numeric"})}var ho=1e4,bo=600;function Ut(r){if(!Array.isArray(r))return[];let n=[];for(let t of r){if(t==="calc"||t==="date"){n.push(t);continue}let e=t;if(e&&typeof e=="object"&&typeof e.name=="string"&&e.name.trim()&&typeof e.run=="function"&&(e.match instanceof RegExp||typeof e.match=="function")){n.push(e);continue}console.warn("[brimkern] outil ignor\xE9 (attendu : 'calc', 'date', ou { name, match, run }) :",t)}return n}var zn=r=>r.includes("date");function Qn(r){return r?`
+(Date du jour : ${It("fr")}.)`:`
+(Today's date: ${It("en")}.)`}var vo=/\b(?:today|tonight|what\s+day|which\s+day|what\s+date|what\s+year|what\s+month|current\s+(?:date|day|year)|aujourd(?:'|’)hui|quel\s+jour|quelle\s+date|quelle\s+ann[ée]e|quel\s+mois|on\s+est\s+quel)\b/i,wo=(r,n)=>new Promise((t,e)=>{let a=setTimeout(()=>e(new Error(`outil sans r\xE9ponse apr\xE8s ${n} ms`)),n);r.then(s=>{clearTimeout(a),t(s)},s=>{clearTimeout(a),e(s)})});async function Dr(r,n,t){let e=[];for(let a of r){if(a==="date"){vo.test(n)&&e.push({name:"date",result:It(t?"fr":"en")});continue}if(a==="calc"){let s=Nn(n);s.length&&e.push({name:t?"calculatrice":"calculator",result:s.map(i=>`${i.expr} = ${$n(i.value)}`).join(" ; ")});continue}try{if(!(a.match instanceof RegExp?a.match.test(n):a.match(n)))continue;let i=await wo(Promise.resolve(a.run(n)),ho),u=String(i??"").replace(/\s+/g," ").trim().slice(0,bo);u&&e.push({name:a.name.replace(/\s+/g," ").trim().slice(0,40),result:u})}catch(s){console.error(`[brimkern] outil \xAB ${a.name} \xBB a \xE9chou\xE9 :`,s)}}return e}function qt(r,n){if(!r.length)return"";let t=r.map(e=>n?`${e.name} : ${e.result}`:`${e.name}: ${e.result}`).join(" \xB7 ");return n?`[R\xE9sultats d\u2019outils locaux. Exacts, utilise-les tels quels : ${t}]`:`[Local tool results. Exact values, use them as-is: ${t}]`}Gn();async function Qs(r){let{LocalBackend:n}=await Promise.resolve().then(()=>(Pn(),js));if(r!==!0)return new n;try{let{WorkerBackend:t}=await Promise.resolve().then(()=>(zs(),$s)),e=new t;return await e.ready(),e}catch(t){return console.warn("[brimkern] Web Worker indisponible : inf\xE9rence sur le thread principal",t),new n}}Un();var Ff=`
+Answer briefly and honestly. If you do not know something, say so: never invent facts or details.
+You have no tools and no internet access: never emit tool calls, reply in plain text only.`,Mf=`
+Answer briefly and honestly. If you do not know something, say so: never invent facts or details.
+Bracketed tool results in the message are exact facts: use them as-is. Never emit tool calls yourself, reply in plain text only.`;function mt(r){return r.lang?r.lang==="fr":r.system?/[àâäéèêëîïôöùûüç]|\b(?:bonjour|salut|vous|tu|réponds|conseiller|boutique|aide|aidez|client|magasin)\b/i.test(r.system):!!(typeof document<"u"&&/^fr\b/i.test(document.documentElement.lang||"")||typeof navigator<"u"&&/^fr\b/i.test(navigator.language||""))}function Wt(r){let n=Ut(r.tools),t=zn(n)?Qn(mt(r)):"",e=(r.system||"You are a helpful assistant.")+(n.length?Mf:Ff)+t,a=l=>l.flatMap(f=>[{role:"user",content:f.user},{role:"assistant",content:f.assistant}]),s=n.length?Of(mt(r)):[];if(!r.knowledge)return{system:()=>e,userTurn:(l,f)=>({text:f?`${l}
+
+${f}`:l,sources:[],conversationnel:!1}),pinned:a([...s,...r.examples||[]])};let i=jn(Hn(r.knowledge)),u=r.knowledgeBudget??1200,o=mt(r),c=o?e+`
+
+Le message utilisateur peut inclure des fiches de r\xE9f\xE9rence entre des balises ---. Dans ce cas, r\xE9ponds uniquement \xE0 partir de ces fiches en citant fid\xE8lement leurs informations dans la langue de la question. Si aucune note ne correspond, indique poliment que tu n\u2019as pas cette information.`:e+`
+
+The user message may include reference notes between --- markers. When it does, answer from those notes and quote their figures exactly. When it says no note matches, say you do not have that information.`;return{system:()=>c,userTurn:(l,f)=>{let d=Wn(l,i,u);if(f&&!d.length)return{text:`${l}
+
+${f}`,sources:[],conversationnel:!1};let p=Qt(d.map(g=>g.chunk),l,o).trim(),m=g=>f?`${g}
+
+${f}`:g;return{text:p?`${m(p)}
+
+Question: ${l}`:m(l),sources:p?d.map(({chunk:g,score:h})=>({title:g.title,text:g.text,score:h,doc:g.doc})):[],conversationnel:!d.length&&!Er(l)}},pinned:a([...Cf(o),...s,...r.examples||[]])}}function Of(r=!1){let n=(t,e)=>`${t}
+
+${qt(e,r)}`;return r?[{user:n("Combien font 45*3 ?",[{name:"calculatrice",result:"45*3 = 135"}]),assistant:"45*3 = 135."},{user:n("Il vous en reste en rayon ?",[{name:"rayon",result:"3 exemplaires en rayon"}]),assistant:"Oui \u2014 il en reste 3 exemplaires en rayon."}]:[{user:n("What is 45*3?",[{name:"calculator",result:"45*3 = 135"}]),assistant:"45*3 = 135."},{user:n("Do you still have some on the shelf?",[{name:"shelf",result:"3 items on the shelf"}]),assistant:"Yes \u2014 3 items are on the shelf."}]}function Cf(r=!1){let n=(a,s)=>({title:a,text:s,doc:0}),t=(a,s)=>`${Qt(a,void 0,r).trim()}
+
+Question: ${s}`,e=(a,s)=>`${Qt(a,s,r).trim()}
+
+Question: ${s}`;return r?[{user:"Bonjour !",assistant:"Bonjour ! Comment puis-je vous aider ?"},{user:t([n("Guide des tailles",`Tableau des correspondances :
+- Pointure EU 38 : 24,0 cm (US 6,5)
+- Pointure EU 39 : 24,5 cm (US 7,0)
+- Pointure EU 41 : 26,0 cm (US 8,0)`)],"Je fais du 41, quelle taille en cm ?"),assistant:"La pointure 41 correspond \xE0 26,0 cm."},{user:t([n("Retours","Les retours sont gratuits sous 14 jours. Le remboursement est effectu\xE9 sous 3 jours ouvr\xE9s.")],"Combien de temps pour retourner un article ?"),assistant:"Vous disposez de 14 jours pour retourner un article."},{user:t([],"Qui a gagn\xE9 la Coupe du Monde 1998 ?"),assistant:"Je n\u2019ai pas cette information dans mes fiches."},{user:e([],"Tu es un robot ?"),assistant:"Je suis un assistant automatique, oui. Comment puis-je vous aider ?"}]:[{user:"Hello!",assistant:"Hello! How can I help you today?"},{user:t([n("Size guide",`Size conversions:
+- Size EU 38: 24.0 cm (US 6.5)
+- Size EU 39: 24.5 cm (US 7.0)
+- Size EU 41: 26.0 cm (US 8.0)`)],"I wear a 41, what is that in cm?"),assistant:"A size 41 is 26.0 cm."},{user:t([n("Returns","Returns are free within 14 days. Refunds are issued within 3 working days.")],"How long do I have to return an item?"),assistant:"You have 14 days to return an item."},{user:t([],"Who won the 1998 World Cup?"),assistant:"I do not have that information in my notes."},{user:e([],"Are you a robot?"),assistant:"I am an automated assistant, yes. How can I help?"}]}function Is(r){let n=r.trim(),t=n.match(/```(?:json)?\s*([\s\S]*?)```/i),e=t?t[1].trim():n,a=e.search(/[\[{]/);if(a===-1)return null;let s=e[a],i=s==="{"?"}":"]",u=0,o=!1,c=!1;for(let l=a;l<e.length;l++){let f=e[l];if(o){if(c){c=!1;continue}if(f==="\\"){c=!0;continue}f==='"'&&(o=!1);continue}if(f==='"'){o=!0;continue}if(f===s)u++;else if(f===i&&(u--,u===0))return e.slice(a,l+1)}return null}function Sr(r,n,t="$"){let e=[];if(n.enum&&!n.enum.some(a=>Object.is(a,r)))return e.push(`${t}: expected one of ${JSON.stringify(n.enum)}, got ${JSON.stringify(r)}`),e;if(n.type&&!(n.type==="null"&&r===null||n.type==="boolean"&&typeof r=="boolean"||n.type==="string"&&typeof r=="string"||n.type==="number"&&typeof r=="number"&&Number.isFinite(r)||n.type==="integer"&&typeof r=="number"&&Number.isInteger(r)||n.type==="array"&&Array.isArray(r)||n.type==="object"&&typeof r=="object"&&r!==null&&!Array.isArray(r)))return e.push(`${t}: expected ${n.type}, got ${r===null?"null":Array.isArray(r)?"array":typeof r}`),e;if(n.type==="object"&&r&&typeof r=="object"&&!Array.isArray(r)){let a=r;for(let s of n.required??[])(!(s in a)||a[s]===void 0)&&e.push(`${t}.${s}: missing required field`);if(n.properties)for(let[s,i]of Object.entries(n.properties))s in a&&a[s]!==void 0&&e.push(...Sr(a[s],i,`${t}.${s}`))}return n.type==="array"&&Array.isArray(r)&&n.items&&r.forEach((a,s)=>e.push(...Sr(a,n.items,`${t}[${s}]`))),e}function Vs(r,n,t="en"){let e=JSON.stringify(r),a=t==="fr"?`R\xE9ponds UNIQUEMENT par un JSON valide respectant strictement ce sch\xE9ma (aucun texte avant ni apr\xE8s, aucun bloc markdown) :
+${e}`:`Reply ONLY with valid JSON strictly matching this schema (no text before or after, no markdown fences):
+${e}`;return n?`${n.trim()}
+
+${a}`:a}async function Ys(r,n,t,e={}){let a=Math.max(1,(e.retries??1)+1),s="",i="";for(let u=1;u<=a;u++){let o=u===1?n:e.lang==="fr"?`Ta r\xE9ponse pr\xE9c\xE9dente n'\xE9tait pas valide (${i}). Corrige et rends UNIQUEMENT le JSON valide.`:`Your previous reply was invalid (${i}). Fix it and return ONLY valid JSON.`;s=await r(o);let c=Is(s);if(!c){i="no JSON object or array found";continue}try{let l=JSON.parse(c),f=Sr(l,t);if(f.length===0)return{data:l,raw:s,attempts:u};i=f.join("; ")}catch(l){i=String(l?.message||"invalid JSON syntax")}}throw new Error(`Brimkern.generateJson failed after ${a} attempt(s): ${i}`)}function Tf(r){return typeof r=="string"?r:Array.isArray(r)?r.map(n=>n?.type==="text"&&typeof n.text=="string"?n.text:"").join(""):""}function Xs(r){let n=[],t=[];for(let a of r){let s=Tf(a.content);a.role==="system"?s.trim()&&n.push(s.trim()):(a.role==="user"||a.role==="assistant")&&t.push({role:a.role,content:s})}let e=t.length&&t[t.length-1].role==="user"?t.pop().content:"";return{system:n.length?n.join(`
+
+`):void 0,history:t,lastUser:e}}function Js(r,n={}){function t(e){let{system:a,history:s,lastUser:i}=Xs(e.messages||[]),u=e.model||n.model||"qwen3-0.6b-shop",o=r({...n,model:u,system:a??n.system,history:s,maxTokens:e.max_tokens??n.maxTokens,temperature:e.temperature??n.temperature}),c=`chatcmpl-bk-${Date.now().toString(36)}`,l=Math.floor(Date.now()/1e3);return e.stream?{async*[Symbol.asyncIterator](){let f=[],d=null,p=!1,m=null,g="",h=!1,b=v=>{f.push(v),d?.(),d=null};for(o.ask(i,{signal:e.signal,onToken:v=>{let w=v.slice(g.length);if(g=v,!w)return;let y={id:c,object:"chat.completion.chunk",created:l,model:u,choices:[{index:0,delta:h?{content:w}:{role:"assistant",content:w},finish_reason:null}]};h=!0,b(y)}}).then(()=>{b({id:c,object:"chat.completion.chunk",created:l,model:u,choices:[{index:0,delta:{},finish_reason:"stop"}]}),p=!0,d?.()}).catch(v=>{m=v,p=!0,d?.()}).finally(()=>o.destroy());!p||f.length>0;)f.length>0?yield f.shift():await new Promise(v=>{d=v});if(m)throw m}}:o.ask(i,{signal:e.signal}).then(f=>({id:c,object:"chat.completion",created:l,model:u,choices:[{index:0,message:{role:"assistant",content:f},finish_reason:"stop"}]})).finally(()=>o.destroy())}return{chat:{completions:{create:t}}}}function Zs(r,n={}){let t=n.model||"qwen3-0.6b-shop";function e(a){let s=a.filter(i=>i.role==="system"||i.role==="user"||i.role==="assistant").map(i=>({role:i.role,content:i.content}));return Xs(s)}return{specificationVersion:"v1",provider:"brimkern",modelId:t,defaultObjectGenerationMode:"json",async doGenerate(a){let{system:s,history:i,lastUser:u}=e(a.prompt||[]),o=r({...n,model:t,system:s??n.system,history:i,maxTokens:a.maxTokens??n.maxTokens,temperature:a.temperature??n.temperature});try{return{text:await o.ask(u,{signal:a.abortSignal}),finishReason:"stop",usage:{promptTokens:NaN,completionTokens:NaN},rawCall:{rawPrompt:u,rawSettings:{model:t}}}}finally{o.destroy()}},async doStream(a){let{system:s,history:i,lastUser:u}=e(a.prompt||[]),o=r({...n,model:t,system:s??n.system,history:i,maxTokens:a.maxTokens??n.maxTokens,temperature:a.temperature??n.temperature}),c="";return{stream:new ReadableStream({start(f){o.ask(u,{signal:a.abortSignal,onToken:d=>{let p=d.slice(c.length);c=d,p&&f.enqueue({type:"text-delta",textDelta:p})}}).then(()=>{f.enqueue({type:"finish",finishReason:"stop",usage:{promptTokens:NaN,completionTokens:NaN}}),f.close()}).catch(d=>{f.enqueue({type:"error",error:d}),f.close()}).finally(()=>o.destroy())}}),rawCall:{rawPrompt:u,rawSettings:{model:t}}}}}}var Ef=typeof self<"u"&&typeof self.importScripts=="function"&&typeof document>"u";Ef&&Promise.resolve().then(()=>(eo(),Rf));var Or=null,Fn=null,Sn;function Gt(){return Or||(Or=Qs(Sn).then(r=>(Fn=r,r))),Or}var Lf=()=>Fn?.kind??"pending";function Mn(r){if(r.workerUrl&&Hs(r.workerUrl),r.worker!==void 0){if(Or&&Sn!==r.worker){console.warn("[brimkern] option `worker` ignor\xE9e : le backend est d\xE9j\xE0 d\xE9marr\xE9 et partag\xE9 par la page.");return}Sn=r.worker}}function ro(){let r=new Map;return{on(n,t){let e=r.get(n);return e||r.set(n,e=new Set),e.add(t),()=>{e.delete(t)}},emit(n,...t){let e=r.get(n);if(e)for(let a of[...e])try{a(...t)}catch(s){console.error("[brimkern] \xE9couteur `"+n+"` a lev\xE9 :",s)}},clear(){r.clear()}}}function Ht(r){if(!Array.isArray(r))return[];let n=[];for(let t of r){let e=t?.role,a=t?.content;(e==="user"||e==="assistant")&&typeof a=="string"&&a.trim()&&n.push({role:e,content:a})}return n}var no={en:{ouvrir:"Open the chat",fermer:"Close",placeholder:"Type a message\u2026",note:"Local AI \u2014 runs on your GPU, nothing is sent anywhere.",erreur:"Error: ",vide:"Sorry, I can only answer in plain text here: could you rephrase?",aide:"I\u2019m here to help \u2014 what would you like to know?",mo:"MB",sources:"Sources:",phases:{init:"Starting up\u2026",download:"downloading the model\u2026",tokenizer:"tokenizer\u2026",gpu:"weights to the GPU\u2026"},erreurs:{"no-webgpu":"This browser does not support WebGPU: the local assistant cannot run here."}},fr:{ouvrir:"Ouvrir le chat",fermer:"Fermer",placeholder:"\xC9cris un message\u2026",note:"IA locale \u2014 tourne sur votre GPU, aucune donn\xE9e envoy\xE9e.",erreur:"Erreur : ",vide:"D\xE9sol\xE9, je ne peux r\xE9pondre qu\u2019en texte simple ici : pouvez-vous reformuler ?",aide:"Je suis l\xE0 pour vous aider \u2014 que voulez-vous savoir ?",mo:"Mo",sources:"Sources :",phases:{init:"initialisation\u2026",download:"t\xE9l\xE9chargement du mod\xE8le\u2026",tokenizer:"tokenizer\u2026",gpu:"poids sur le GPU\u2026"},erreurs:{"no-webgpu":"Ce navigateur ne prend pas en charge WebGPU : l\u2019assistant local ne peut pas tourner ici."}}};function Df(r,n){if(!n)return r;let t=a=>typeof a=="string"&&!!a.trim(),e={...r.phases};if(n.phases&&typeof n.phases=="object")for(let[a,s]of Object.entries(n.phases))t(s)&&(e[a]=s);return{...r,...t(n.open)?{ouvrir:n.open}:null,...t(n.close)?{fermer:n.close}:null,...t(n.placeholder)?{placeholder:n.placeholder}:null,...t(n.note)?{note:n.note}:null,...t(n.error)?{erreur:n.error}:null,...t(n.empty)?{vide:n.empty}:null,...t(n.help)?{aide:n.help}:null,...t(n.sources)?{sources:n.sources}:null,...t(n.mb)?{mo:n.mb}:null,phases:e}}var Kf=(r,n)=>r.phases[n]??n,to=(r,n)=>n?.code&&r.erreurs[n.code]||n?.message||String(n);function Nt(r={}){Mn(r);let n=Kt(r.model),t=r.maxTokens||220,e=r.knowledge,a=Wt(r),s=mt(r),i=Ht(r.history),u=[],o=ro(),c=!1,l=!1,f=!1,d=()=>r.temperature??(e?.25:.55),p=Ut(r.tools),m=g=>{if(c)throw new Error(`brimkern: ${g} impossible pendant une g\xE9n\xE9ration`)};return{async ask(g,h={}){if(l)throw new Error("session d\xE9truite");if(c)throw new Error("g\xE9n\xE9ration d\xE9j\xE0 en cours sur cette session");c=!0,i.push({role:"user",content:g}),o.emit("message",{role:"user",content:g});try{let b=await Dr(p,g,s);for(let A of b)o.emit("tool",A);let{text:v,sources:w,conversationnel:y}=a.userTurn(g,qt(b,s));u=w,h.onSources?.(w);let _=[...i.slice(0,-1),{role:"user",content:v}],G=await Gt();await G.preload(n,(A,U)=>o.emit("progress",A,U),{speculative:r.speculative}),f||(f=!0,o.emit("ready"));let x={url:n,history:_,system:a.system(g),maxTokens:t,temperature:d(),pinned:a.pinned,repeatPenalty:r.repeatPenalty,reasoning:r.reasoning,speculative:r.speculative},k=await G.turn(x,h.onToken,h.signal);return h.signal?.aborted?(i.pop(),""):(y&&Lr(k,s)&&(k=no[s?"fr":"en"].aide),i.push({role:"assistant",content:k}),o.emit("message",{role:"assistant",content:k,sources:w}),k)}catch(b){throw i.pop(),o.emit("error",b instanceof Error?b:new Error(String(b))),b}finally{c=!1}},async askBatch(g,h={}){if(l)throw new Error("session d\xE9truite");if(c)throw new Error("g\xE9n\xE9ration d\xE9j\xE0 en cours sur cette session");if(!g.length)return[];c=!0;try{let b=await Gt();await b.preload(n,(y,_)=>o.emit("progress",y,_),{speculative:r.speculative}),f||(f=!0,o.emit("ready"));let v=g.map(y=>({url:n,history:[{role:"user",content:a.userTurn(y,"").text}],system:a.system(y),maxTokens:h.maxTokens??t,temperature:d(),pinned:a.pinned,repeatPenalty:r.repeatPenalty,reasoning:r.reasoning,speculative:r.speculative}));if(b.turnBatch)return await b.turnBatch(v);let w=[];for(let y of v)w.push(await b.turn(y));return w}catch(b){throw o.emit("error",b instanceof Error?b:new Error(String(b))),b}finally{c=!1}},reset(){i=[],u=[]},destroy(){l=!0,i=[],u=[],o.clear()},get history(){return i.slice()},get lastSources(){return u.slice()},setHistory(g){m("setHistory"),i=Ht(g)},setKnowledge(g){m("setKnowledge"),e=g,a=Wt({...r,knowledge:g}),u=[]},on:o.on}}function jf(){if(document.getElementById("bk-style"))return;let r=document.createElement("style");r.id="bk-style",r.textContent=`
+  .bk-fab{position:fixed;right:20px;bottom:20px;width:56px;height:56px;border-radius:16px;background:var(--bk-accent);color:#fff;border:none;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,.25);font-size:24px;z-index:2147483000;display:flex;align-items:center;justify-content:center;transition:transform .15s}
+  .bk-fab:hover{transform:translateY(-2px)}
+  .bk-panel{position:fixed;right:20px;bottom:88px;width:360px;max-width:calc(100vw - 40px);height:520px;max-height:calc(100vh - 120px);background:var(--bk-bg,#f2efe8);border:1px solid var(--bk-border,#e0dccf);border-radius:16px;box-shadow:0 12px 40px rgba(0,0,0,.28);z-index:2147483000;display:none;flex-direction:column;overflow:hidden;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;color:var(--bk-text,#1a1a1a)}
+  .bk-panel.bk-open{display:flex}
+  .bk-hd{padding:12px 14px;background:var(--bk-surface,#fff);border-bottom:1px solid var(--bk-border2,#ece8dd);display:flex;align-items:center;gap:8px;font-weight:700;font-size:14px}
+  .bk-hd .bk-dot{width:8px;height:8px;border-radius:50%;background:var(--bk-accent)}
+  .bk-hd .bk-x{margin-left:auto;background:none;border:none;cursor:pointer;color:var(--bk-muted,#8b887f);font-size:18px;line-height:1}
+  .bk-msgs{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:10px}
+  .bk-m{max-width:82%;padding:8px 12px;border-radius:12px;font-size:14px;line-height:1.45;white-space:pre-wrap;word-wrap:break-word}
+  .bk-m.bk-u{align-self:flex-end;background:var(--bk-accent);color:#fff;border-bottom-right-radius:4px}
+  .bk-m.bk-a{align-self:flex-start;background:var(--bk-surface,#fff);border:1px solid var(--bk-border2,#ece8dd);border-bottom-left-radius:4px}
+  .bk-src{align-self:flex-start;max-width:82%;margin-top:-6px;font-size:10.5px;line-height:1.4;color:var(--bk-muted,#8b887f)}
+  .bk-src b{font-weight:600;color:var(--bk-muted2,#6f6c64)}
+  .bk-foot{padding:10px;border-top:1px solid var(--bk-border2,#ece8dd);background:var(--bk-surface,#fff);display:flex;gap:8px}
+  .bk-in{flex:1;border:1px solid var(--bk-border,#e0dccf);border-radius:10px;padding:9px 11px;font-size:14px;font-family:inherit;background:var(--bk-surface,#fff);color:var(--bk-text,#1a1a1a);resize:none;outline:none}
+  .bk-in:focus{border-color:var(--bk-accent)}
+  .bk-send{background:var(--bk-accent);color:#fff;border:none;border-radius:10px;padding:0 14px;cursor:pointer;font-size:14px}
+  .bk-send:disabled{opacity:.5;cursor:default}
+  .bk-note{font-size:10.5px;color:var(--bk-muted,#8b887f);text-align:center;padding:4px 8px 8px}
+  `,document.head.appendChild(r)}function Wf(r){if(!r)return"#c72c1e";if(/^#[0-9a-fA-F]{3,8}$/.test(r))return r;try{if(typeof CSS<"u"&&CSS.supports("color",r)&&!/[{};()]/.test(r))return r}catch{}return"#c72c1e"}function Hf(r,n){let t=r.knowledge,e=Wt(r),a=mt(r),s=Df(no[a?"fr":"en"],r.labels),i=Wf(r.accent),u=r.title||"Assistant",o=r.maxTokens||220,c=Ut(r.tools);jf();let l=document.createElement("button");l.className="bk-fab",l.setAttribute("aria-label",s.ouvrir),l.textContent="\u{1F4AC}";let f=document.createElement("div");if(f.className="bk-panel",l.style.setProperty("--bk-accent",i),f.style.setProperty("--bk-accent",i),r.position==="bottom-left")for(let C of[l,f])C.style.left="20px",C.style.right="auto";let d=(C,H,$)=>typeof C=="number"&&Number.isFinite(C)?Math.min($,Math.max(H,Math.round(C))):null,p=d(r.width,300,480),m=d(r.height,380,720);p&&(f.style.width=`${p}px`),m&&(f.style.height=`${m}px`);let g={"--bk-bg":"#211f1c","--bk-surface":"#2c2a26","--bk-border":"#413e38","--bk-border2":"#3a3733","--bk-text":"#f0eee8","--bk-muted":"#a29e93","--bk-muted2":"#c6c2b8"},h=C=>{for(let H of[l,f])for(let[$,ne]of Object.entries(g))C?H.style.setProperty($,ne):H.style.removeProperty($)},b=null,v=null;r.theme==="dark"?h(!0):r.theme==="auto"&&typeof matchMedia=="function"&&(b=matchMedia("(prefers-color-scheme: dark)"),h(b.matches),v=C=>h(C.matches),b.addEventListener("change",v)),f.innerHTML=`
+    <div class="bk-hd"><span class="bk-dot"></span><span>${Mr(u)}</span><button class="bk-x" aria-label="${Mr(s.fermer)}">\xD7</button></div>
+    <div class="bk-msgs"></div>
+    <div class="bk-foot"><textarea class="bk-in" rows="1" placeholder="${Mr(s.placeholder)}"></textarea><button class="bk-send">\u2191</button></div>
+    <div class="bk-note">${Mr(s.note)}</div>`,document.body.appendChild(l),document.body.appendChild(f);let w=f.querySelector(".bk-msgs"),y=f.querySelector(".bk-in"),_=f.querySelector(".bk-send"),G=f.querySelector(".bk-x"),x=Ht(r.history),k=!1,A=!1,U=!1,P=new AbortController,S=(C,H)=>{let $=document.createElement("div");return $.className=`bk-m ${C==="user"?"bk-u":"bk-a"}`,$.textContent=H,w.appendChild($),w.scrollTop=w.scrollHeight,$},F=C=>{if(!r.showSources||!C.length)return;let H=document.createElement("div");H.className="bk-src";let $=document.createElement("b");$.textContent=`${s.sources} `,H.appendChild($),H.appendChild(document.createTextNode(C.map((ne,ae)=>`[${ae+1}] ${ne.title||ne.text.slice(0,40).replace(/\s+/g," ").trim()+"\u2026"}`).join(" \xB7 "))),w.appendChild(H),w.scrollTop=w.scrollHeight},q=()=>{w.textContent="";for(let C of x)S(C.role,C.content)};x.length?q():r.greeting&&(x.push({role:"assistant",content:r.greeting}),S("assistant",r.greeting));let B=Kt(r.model),M=()=>{if(!A){A=!0;let C=S("assistant",s.phases.init);C.classList.add("bk-status"),Gt().then(H=>H.preload(B,($,ne)=>{n.emit("progress",$,ne);let ae=Kf(s,$);C.textContent=ne?.total?`${ae} ${Math.round(ne.loaded/1048576)} / ${Math.round(ne.total/1048576)} ${s.mo}`:ae},{speculative:r.speculative})).then(()=>{C.remove(),n.emit("ready")}).catch(H=>{C.textContent=s.erreur+to(s,H),A=!1,n.emit("error",H instanceof Error?H:new Error(String(H)))})}return Gt()},O=async C=>{k=!0,_.disabled=!0,x.push({role:"user",content:C}),S("user",C),n.emit("message",{role:"user",content:C});let H=S("assistant","\u2026");try{await M();let $=await Dr(c,C,a);for(let R of $)n.emit("tool",R);let{text:ne,sources:ae,conversationnel:ie}=e.userTurn(C,qt($,a)),ue=[...x.slice(0,-1),{role:"user",content:ne}],j={url:B,history:ue,system:e.system(C),maxTokens:o,temperature:t?.25:.55,pinned:e.pinned,speculative:r.speculative},Q=await(await Gt()).turn(j,R=>{H.textContent=R||"\u2026",w.scrollTop=w.scrollHeight},P.signal);return U?"":(Q?ie&&Lr(Q,a)&&(Q=s.aide):Q=s.vide,H.textContent=Q,x.push({role:"assistant",content:Q}),F(ae),n.emit("message",{role:"assistant",content:Q,sources:ae}),Q)}catch($){throw H.textContent=s.erreur+to(s,$),n.emit("error",$ instanceof Error?$:new Error(String($))),$}finally{k=!1,_.disabled=!1,U||y.focus()}},T=()=>{let C=y.value.trim();!C||k||U||(y.value="",O(C).catch(()=>{}))},D=C=>{U||f.classList.contains("bk-open")!==C&&(f.classList.toggle("bk-open",C),C&&(y.focus(),M()),n.emit(C?"open":"close"))};return l.onclick=()=>D(!f.classList.contains("bk-open")),G.onclick=()=>D(!1),_.onclick=T,y.onkeydown=C=>{C.key==="Enter"&&!C.shiftKey&&(C.preventDefault(),T())},{open:()=>D(!0),close:()=>D(!1),toggle:()=>D(!f.classList.contains("bk-open")),ask(C){if(U)return Promise.reject(new Error("brimkern: widget d\xE9mont\xE9"));let H=String(C??"").trim();return H?k?Promise.reject(new Error("g\xE9n\xE9ration d\xE9j\xE0 en cours sur ce widget")):(D(!0),O(H)):Promise.reject(new Error("brimkern: ask() attend une question non vide"))},destroy(){U||(U=!0,P.abort(),b&&v&&b.removeEventListener("change",v),l.onclick=null,G.onclick=null,_.onclick=null,y.onkeydown=null,l.remove(),f.remove(),x=[])},setKnowledge(C){t=C,e=Wt({...r,knowledge:C})},setHistory(C){if(k)throw new Error("brimkern: setHistory impossible pendant une g\xE9n\xE9ration");x=Ht(C),q()},history:()=>x.slice(),el:f}}function Mr(r){return r.replace(/[&<>"']/g,n=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[n])}var Nf=(r={})=>{let n=ro(),t=null,e=!1,a=!1,s=[],i=o=>{t?o(t):!e&&!a&&s.push(o)},u=()=>{if(!(a||t)){t=Hf(r,n);for(let o of s.splice(0))o(t)}};return typeof window>"u"||typeof document>"u"?(e=!0,console.warn("[brimkern] embed() ignor\xE9 : aucun DOM (rendu serveur ?). Appelez-le dans un effet client.")):(Mn(r),document.body?u():window.addEventListener("DOMContentLoaded",u,{once:!0})),{open:()=>i(o=>o.open()),close:()=>i(o=>o.close()),toggle:()=>i(o=>o.toggle()),ask(o){return e?Promise.reject(new Error("brimkern: ask() sans DOM (rendu serveur ?)")):a?Promise.reject(new Error("brimkern: widget d\xE9mont\xE9")):new Promise((c,l)=>i(f=>f.ask(o).then(c,l)))},destroy(){a=!0,s.length=0,t?.destroy(),t=null,n.clear()},setKnowledge:o=>i(c=>c.setKnowledge(o)),setHistory:o=>i(c=>c.setHistory(o)),get history(){return t?t.history():Ht(r.history)},get el(){return t?t.el:null},on:n.on}};var $f=async r=>{if(typeof r!="object"||r===null||typeof r.prompt!="string"||!r.schema)throw new TypeError("Brimkern.generateJson expects { prompt: string, schema: JsonSchema, ... }.");let n=r.lang??(mt(r)?"fr":"en"),t=Nt({...r,system:Vs(r.schema,r.system,n),temperature:r.temperature??0,repeatPenalty:r.repeatPenalty??1});try{return await Ys(e=>t.ask(e,{signal:r.signal}),r.prompt,r.schema,{retries:r.retries,lang:n})}finally{t.destroy()}},zf=(r={})=>Js(Nt,r),Qf=(r={})=>Zs(Nt,r),If=async r=>{if(typeof r!="object"||r===null||typeof r.prompt!="string")throw new TypeError(`Brimkern.generate expects a single object: generate({ prompt: "\u2026", model?, system? }). Received ${typeof r}${typeof r=="object"&&r?" without a `prompt` string":""}.`);return Nt(r).ask(r.prompt,{onToken:r.onToken,signal:r.signal,onSources:r.onSources})},Vf=(r={})=>(Mn(r),typeof navigator<"u"&&"gpu"in navigator?Gt().then(n=>n.preload(Kt(r.model),r.onProgress,{speculative:r.speculative})).then(()=>!0).catch(()=>!1):Promise.resolve(!1)),Yf=r=>{if(typeof navigator>"u"||!("gpu"in navigator))return"unavailable";let n;try{n=Kt(r)}catch{return"error"}return Fn?.state(n)??"idle"};typeof window<"u"&&(window.Brimkern={embed:Nf,createSession:Nt,generate:If,generateJson:$f,createOpenAICompatible:zf,createLanguageModel:Qf,preload:Vf,status:Yf,runtime:Lf});})();

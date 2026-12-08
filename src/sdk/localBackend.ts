@@ -6,14 +6,15 @@
 // pourquoi il ne marche pas. C'est aussi ce que fait tourner le worker LUI-MÊME, de l'autre côté
 // de la frontière (cf. engineWorker.ts) : une seule implémentation d'inférence, jamais deux.
 
-import { getModel, models, withDeviceRetry, runTurn, runTurnBatch, type LoadProgress } from './engineCore';
-import type { EngineBackend, ModelState, TurnRequest } from './backend';
+import { getModel, models, withDeviceRetry, runTurn, runTurnBatch, ensureSpeculative, type LoadProgress } from './engineCore';
+import type { EngineBackend, ModelState, PreloadOptions, TurnRequest } from './backend';
 
 export class LocalBackend implements EngineBackend {
 	readonly kind = 'main' as const;
 
-	async preload(url: string, onProgress?: (s: string, p?: LoadProgress) => void): Promise<void> {
+	async preload(url: string, onProgress?: (s: string, p?: LoadProgress) => void, opts?: PreloadOptions): Promise<void> {
 		await getModel(url, onProgress);
+		if (opts?.speculative) await ensureSpeculative(url, onProgress);
 	}
 
 	state(url: string): ModelState | undefined {
@@ -22,7 +23,7 @@ export class LocalBackend implements EngineBackend {
 
 	turn(req: TurnRequest, onToken?: (t: string) => void, signal?: AbortSignal): Promise<string> {
 		return withDeviceRetry(req.url, (core) =>
-			runTurn(core, req.history, req.system, req.maxTokens, req.temperature, onToken, () => !!signal?.aborted, req.pinned, req.repeatPenalty, req.reasoning));
+			runTurn(core, req.history, req.system, req.maxTokens, req.temperature, onToken, () => !!signal?.aborted, req.pinned, req.repeatPenalty, req.reasoning, req.speculative));
 	}
 
 	turnBatch(reqs: TurnRequest[]): Promise<string[]> {

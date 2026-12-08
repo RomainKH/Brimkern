@@ -33,13 +33,20 @@ export interface TurnRequest {
 	repeatPenalty?: number;
 	// Réflexion native gardée (true) ou coupée et masquée (défaut) — cf. SessionConfig.reasoning.
 	reasoning?: boolean;
+	// Décodage spéculatif DSpark si le modèle a un drafter monté — cf. SessionConfig.speculative.
+	speculative?: boolean;
+}
+
+/** Options de chargement. `speculative` : monte AUSSI le drafter DSpark du modèle s'il en a un. */
+export interface PreloadOptions {
+	speculative?: boolean;
 }
 
 export type ModelState = 'loading' | 'ready' | 'error';
 
 export interface EngineBackend {
 	/** Charge moteur + poids (idempotent, un seul chargement par URL). */
-	preload(url: string, onProgress?: (status: string, p?: LoadProgress) => void): Promise<void>;
+	preload(url: string, onProgress?: (status: string, p?: LoadProgress) => void, opts?: PreloadOptions): Promise<void>;
 	/** État connu SANS déclencher de chargement (`undefined` = jamais demandé). */
 	state(url: string): ModelState | undefined;
 	/** Un tour complet. `onToken` reçoit le texte CUMULÉ nettoyé, comme l'API publique le promet. */
