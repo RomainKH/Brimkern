@@ -212,20 +212,24 @@ def terminal_value(board):
     return None
 
 
-def mcts(net, board, nodes, batch=8, c_puct=1.5, fpu=0.2, contempt=0.0, mate_discount=0.0, deadline=None):
+def mcts(net, board, nodes, batch=8, c_puct=1.5, fpu=0.2, contempt=0.0, mate_discount=0.0, deadline=None, root=None):
     # deadline (time.perf_counter) : la recherche s'arrête là même si `nodes` n'est pas atteint — sous une
     # pendule, le CPU d'une e2-micro varie de ×8 d'un coup à l'autre (crédits de rafale), un budget de
     # nœuds seul y faisait déborder 1 coup sur 10 (ROADMAP § 31, 2026-12-07). Sans deadline : inchangé.
     # contempt : une nulle dans l'arbre vaut −contempt pour le camp qui cherche (et +contempt pour
     # l'adversaire) — le moteur évite les simplifications et les répétitions, il joue pour gagner.
+    # root : un sous-arbre déjà cherché POUR CETTE POSITION (réutilisation d'un coup à l'autre, uci.py
+    # --reuse) ; `nodes` est alors le TOTAL de visites visé, celles déjà là comprises — un sous-arbre
+    # assez gros rend le coup sans chercher, comme un humain qui avait prévu la réponse.
     root_turn = board.turn
-    root = Node(1.0)
-    (moves, pr, _), = net.evaluate([board])
-    root.moves, root.children = moves, [Node(float(x)) for x in pr]
-    root.N = 1
-    done = 0
+    if root is None or root.children is None:
+        root = Node(1.0)
+        (moves, pr, _), = net.evaluate([board])
+        root.moves, root.children = moves, [Node(float(x)) for x in pr]
+        root.N = 1
+    done = start = root.N - 1
     while done < nodes:
-        if deadline is not None and done and time.perf_counter() >= deadline:
+        if deadline is not None and done > start and time.perf_counter() >= deadline:
             break
         pending = []
         for _ in range(min(batch, nodes - done)):
@@ -325,14 +329,18 @@ def make_opponent(spec, sf_time=0.1):
     raise ValueError(f"adversaire inconnu : {spec}")
 
 
-def model_move(net, board, nodes, contempt=0.0, think=1, think_q=0.2, think_share=0.5, deadline=None, think_deadline=None, stats=None):
+def model_move(net, board, nodes, contempt=0.0, think=1, think_q=0.2, think_share=0.5, deadline=None, think_deadline=None, stats=None,
+               root=None, keep=False):
     """think > 1 : RÉFLÉCHIR PLUS dans les moments critiques — quand la recherche dit « je suis mieux »
     (Q du coup choisi ≥ think_q) mais hésite (ce coup a < think_share des visites), elle est refaite
     avec think × nodes. Mesure (gen 6, 7 coups où Kern 0 a jeté un avantage contre Leela, Stockfish
     prof. 12) : 200 nœuds en sauve 1/7, 800 nœuds 6/7 ; la règle en repère 5/7.
     deadline / think_deadline (pendule, cf. uci.py) bornent la recherche et sa reprise ; une reprise
     coupée avant d'avoir dépassé la première recherche ne la remplace pas. stats["nodes"] : nœuds
-    réellement cherchés (la vitesse mesurée par uci.py)."""
+    NEUFS réellement cherchés (la vitesse mesurée par uci.py).
+    keep (uci.py --reuse) : root = sous-arbre gardé du coup d'avant (ou None) ; la reprise des moments
+    critiques PROLONGE le même arbre au lieu de repartir de zéro ; stats["root"] = l'arbre final, d'où
+    uci.py garde le sous-arbre du coup joué. Sans keep : comportement d'origine (boucle, échelle)."""
     if net.endgame:
         m = mate_in_1(board)
         if m is None and len(board.piece_map()) <= 10:
@@ -343,18 +351,28 @@ def model_move(net, board, nodes, contempt=0.0, think=1, think_q=0.2, think_shar
         (moves, pr, _), = net.evaluate([board])
         return moves[int(np.argmax(pr))]
     md = 0.002 if net.endgame else 0.0
-    mv, root = mcts(net, board, nodes, contempt=contempt, mate_discount=md, deadline=deadline)
-    searched = root.N - 1
+    n0 = root.N if (keep and root is not None and root.children is not None) else 1
+    mv, root = mcts(net, board, nodes, contempt=contempt, mate_discount=md, deadline=deadline, root=root if keep else None)
+    searched = root.N - n0
+    if stats is not None:
+        stats["reused"] = n0 - 1
     if think > 1:
         best = max(root.children, key=lambda c: c.N)
         total = sum(c.N for c in root.children)
         if best.N and best.W / best.N >= think_q and best.N < think_share * total:
-            mv2, root2 = mcts(net, board, nodes * think, contempt=contempt, mate_discount=md, deadline=think_deadline)
-            searched += root2.N - 1
-            if think_deadline is None or root2.N > root.N:
-                mv = mv2
+            if keep:
+                n1 = root.N
+                mv, root = mcts(net, board, nodes * think, contempt=contempt, mate_discount=md, deadline=think_deadline, root=root)
+                searched += root.N - n1
+            else:
+                mv2, root2 = mcts(net, board, nodes * think, contempt=contempt, mate_discount=md, deadline=think_deadline)
+                searched += root2.N - 1
+                if think_deadline is None or root2.N > root.N:
+                    mv = mv2
     if stats is not None:
         stats["nodes"] = searched
+        if keep:
+            stats["root"] = root
     return mv
 
 

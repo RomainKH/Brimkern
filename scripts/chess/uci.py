@@ -12,6 +12,11 @@ au démarrage puis remesurée à chaque coup × temps alloué (1/30 du temps res
 × 0,8, bornée par l'option Nodes.
 Sous une pendule, la recherche s'arrête aussi à l'échéance du temps alloué (le CPU du robot varie de ×8) ;
 `stop` reste ignoré.
+Réutilisation de l'arbre (par défaut ; --no-reuse = l'ancien moteur, bras témoin) : l'arbre survit d'un
+coup à l'autre. Si l'adversaire joue une réponse que la recherche avait explorée, on repart de son
+sous-arbre, et le budget de nœuds compte ce qui y est déjà : un coup prévu part vite, le temps gagné
+revient à la pendule ; la reprise des moments critiques prolonge l'arbre au lieu de repartir de zéro.
+Mesuré (uci-match.py, 15+0,15, 402 parties, SPRT [0, 30] accepté) : +37 Elo [+3, +72] (ROADMAP § 31).
 """
 import argparse
 import os
@@ -52,12 +57,16 @@ def main():
     ap.add_argument("--loops", type=int, help="boucles du bloc (Nano : 4) ; par défaut celles du checkpoint")
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--name", default="Kern 0")
+    ap.add_argument("--reuse", dest="reuse", action="store_true", default=True, help="garder le sous-arbre du coup joué (défaut)")
+    ap.add_argument("--no-reuse", dest="reuse", action="store_false", help="repartir d'un arbre neuf à chaque coup (bras témoin)")
     a = ap.parse_args()
     net = Net(a.weights, loops=a.loops, threads=a.threads, aggression=1.0)
     t = time.perf_counter()
     model_move(net, chess.Board(), 64, 0.2)  # vitesse mesurée sur une vraie recherche
     speed = 64 / (time.perf_counter() - t)
     board, max_nodes = chess.Board(), 800
+    # Sous-arbre du coup qu'on vient de jouer, et la partie (position de départ + coups) où il vaut.
+    tree, tree_key = None, None
 
     def out(line):
         sys.stdout.write(line + "\n")
@@ -79,6 +88,7 @@ def main():
             max_nodes = max(1, int(tok[4]))
         elif cmd == "ucinewgame":
             board = chess.Board()
+            tree, tree_key = None, None
         elif cmd == "position":
             moves_at = tok.index("moves") if "moves" in tok else len(tok)
             board = chess.Board() if tok[1] == "startpos" else chess.Board(" ".join(tok[2:moves_at]))
@@ -100,11 +110,23 @@ def main():
                 deadline = t + secs
                 think_deadline = t + max(secs, min(3 * secs, 0.1 * left)) if left is not None else deadline
             stats = {}
+            reuse_root = None
+            if a.reuse and tree is not None and tree.children is not None:
+                ms = board.move_stack
+                if (board.root().fen(), ms[:-1]) == tree_key and ms and ms[-1] in tree.moves:
+                    reuse_root = tree.children[tree.moves.index(ms[-1])]
+            tree, tree_key = None, None
             mv = model_move(net, board, n, 0.2, think=4 if n * 4 <= max_nodes else 1,
-                            deadline=deadline, think_deadline=think_deadline, stats=stats)
+                            deadline=deadline, think_deadline=think_deadline, stats=stats,
+                            root=reuse_root, keep=a.reuse)
+            r = stats.get("root")
+            if r is not None and r.children is not None and mv in r.moves:
+                tree, tree_key = r.children[r.moves.index(mv)], (board.root().fen(), list(board.move_stack) + [mv])
             dt = time.perf_counter() - t
             done = stats.get("nodes", 0)  # 0 : mat trouvé sans recherche — ne gonfle pas la vitesse
             out(f"info nodes {done} time {int(dt * 1000)} nps {int(done / max(dt, 1e-6))}")
+            if a.reuse:
+                out(f"info string reused {stats.get('reused', 0)}")
             if done >= 64:  # la vitesse réelle (machine chargée, gros arbres) remplace peu à peu celle du démarrage
                 speed = 0.5 * speed + 0.5 * done / max(dt, 1e-6)
             out(f"bestmove {mv.uci()}")
