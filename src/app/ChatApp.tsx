@@ -1676,6 +1676,8 @@ function App() {
         runInfo: runInfoLabel(activeModel, weightPrec, kvQuantOn, flags.gpuTopkOn, pastLen, promptTokens.length, webNote, t),
         signal: activeAbortController.signal, t, show,
         update: (content, truncated, timings) => setMessages(prev => prev.map(m => m.id === assistantMsgId ? { ...m, content, truncated, timings } : m)),
+        // DSpark : posé sur le modèle quand son drafter a fini de charger (useModelEngine).
+        spec: (activeModel as { dspark?: import('@/lib/webgpu/dsparkSpec').DsparkSpec | null }).dspark ?? null,
       });
 
       // Funnel : le « wow » a eu lieu — une première réponse complète cette session.

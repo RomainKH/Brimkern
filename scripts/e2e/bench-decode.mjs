@@ -15,6 +15,10 @@
 //   --model=<id>     id de dépôt HF, ou une query complète « model=…&file=… » pour imposer un fichier
 //   --shots=<n>      générations par bras (défaut 3 ; monter à 4-6 si la variance domine)
 //   --think=<niv>    off|low|medium|high sur un modèle « thinking » (défaut : ne touche à rien)
+//   --question=<t>   la question posée à chaque tir (défaut : une explication courte sur WebGPU)
+//   --ready=<texte>  bras « après » seulement : attendre une ligne de console contenant ce texte
+//                    avant le premier tir — pour ce qui se charge APRÈS le modèle (drafter DSpark :
+//                    --ready='drafter prêt'), sinon les premiers tirs mesurent l'ancien chemin
 //
 // ⚠️ Lire la variance AVANT de conclure : sur un petit modèle les tirs s'étalent facilement de ±15 %,
 // et un écart de 2 % entre les bras ne veut alors rien dire. Le banc affiche tous les tirs pour ça.
@@ -31,6 +35,8 @@ const FLAG = arg('flag', '');
 const MODEL = arg('model', 'Qwen/Qwen3-0.6B-GGUF');
 const SHOTS = Number(arg('shots', 3));
 const THINK = arg('think', '');
+const READY = arg('ready', '');
+const QUESTION_ARG = arg('question', '');
 if (!FLAG) { console.error('manque --flag=<nom du kill-switch> (ex. --flag=rmsvec)'); process.exit(2); }
 // --long=1 : prompt d'environ 500 tokens au lieu d'une phrase. INDISPENSABLE pour juger un
 // kill-switch qui touche le PREFILL — l'attention y croît en O(n²) quand le reste croît en O(n),
@@ -48,7 +54,7 @@ const PAVE = (
   + 'constraint on most consumer hardware, so the winning optimizations are the ones that read less '
   + 'rather than the ones that compute less. '
 ).repeat(3);
-const QUESTION = LONG
+const QUESTION = QUESTION_ARG ? QUESTION_ARG : LONG
   ? PAVE + '\n\nGiven all of the above, answer in two short sentences: why does prompt length matter?'
   : 'Explain in three sentences why WebGPU matters for the web.';
 
@@ -64,6 +70,9 @@ const page = ctx.pages()[0] ?? await ctx.newPage();
 async function arm(label, extraQuery) {
   const gpuLines = [];
   page.on('console', (m) => { const t = m.text(); if (/COUPÉE|COUPÉ/.test(t) || t.includes(FLAG)) gpuLines.push(t); });
+  let readySeen = !READY || extraQuery !== '';
+  const onReady = (m) => { if (m.text().includes(READY)) readySeen = true; };
+  if (!readySeen) page.on('console', onReady);
   // MODEL peut être un id de dépôt OU une query complète (« model=…&file=… ») quand il faut
   // imposer le fichier — sur un dépôt qui publie plusieurs quantifications, laisser le résolveur
   // choisir ferait comparer deux bras sur deux fichiers différents.
@@ -94,6 +103,12 @@ async function arm(label, extraQuery) {
     const got = await sel.inputValue();
     if (got !== THINK) { say(`   ✗ réflexion « ${THINK} » non appliquée (lue : ${got}) — bras ${label} abandonné`); return null; }
     say(`   réflexion : ${got}`);
+  }
+  if (!readySeen) {
+    for (let w = 0; w < 300 && !readySeen; w++) await page.waitForTimeout(1000);
+    page.off('console', onReady);
+    if (!readySeen) { say(`   ✗ « ${READY} » absent de la console après 300 s — bras ${label} abandonné`); return null; }
+    say(`   prêt : « ${READY} »`);
   }
   const rates = [];
   for (let i = 0; i < SHOTS; i++) {
@@ -142,7 +157,7 @@ async function arm(label, extraQuery) {
   return out;
 }
 
-console.log(`Modèle ${MODEL} — ${SHOTS} tirs par bras\n`);
+say(`Modèle ${MODEL} — ${SHOTS} tirs par bras — question : ${QUESTION.slice(0, 70)}…\n`);
 // Ordre alterné pour ne pas donner l'avantage thermique au premier bras.
 const off1 = await arm(`AVANT (?${FLAG}=0)`, `&${FLAG}=0`);
 const on1 = await arm('APRÈS (défaut)', '');

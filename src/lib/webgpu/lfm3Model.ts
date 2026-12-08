@@ -24,6 +24,7 @@ import { type WebGpuEngine } from './kernels';
 import { type Manifest } from './ggufParser';
 import { GraphModel, type Gpu } from './graphModel';
 import { GateError } from './gateError';
+import type { DsparkSpec } from './dsparkSpec';
 
 interface Lfm3Layer {
 	attnNorm: Gpu; postAttnNorm?: Gpu; ffnNorm: Gpu; postFfnNorm?: Gpu;
@@ -51,6 +52,11 @@ export class Lfm3Model extends GraphModel<null> {
 	private readonly l3: LfmProfile;
 	protected readonly isLfm2: boolean;
 	private hook: VerifyHook | null = null;
+	/** Décodage spéculatif DSpark, posé après le chargement quand un drafter existe pour ce modèle
+	 *  (dsparkAttach.ts) ; le chat s'en sert s'il est là. Libéré avec le modèle. */
+	public dspark: DsparkSpec | null = null;
+	/** Vrai après unload() : un drafter arrivé trop tard se libère au lieu de s'accrocher. */
+	public unloaded = false;
 
 	constructor(engine: WebGpuEngine, file: Blob | File | TensorSource, manifest: Manifest) {
 		super(engine, file, manifest);
@@ -147,6 +153,9 @@ export class Lfm3Model extends GraphModel<null> {
 	}
 
 	public unload(): void {
+		this.unloaded = true;
+		this.dspark?.unload();
+		this.dspark = null;
 		this.resetState();
 		for (const l of this.layers) for (const b of Object.values(l)) if (b) CustomWebModel.destroyWeight(b);
 		this.layers = [];

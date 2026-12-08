@@ -35,6 +35,19 @@ node scripts/e2e/bench-decode.mjs --flag=topkpar --model=romainkh14/LFM2.5-230M_
 BENCHLOG=res.log node scripts/e2e/bench-decode.mjs --flag=gemv   # suivre l'avancement en direct
 ```
 
+Ce qui se charge APRÈS le modèle (le drafter DSpark) se mesure avec `--ready` : le bras « après »
+attend cette ligne de console avant son premier tir, sinon il mesure l'ancien chemin. `--question`
+change la question posée — l'acceptation d'un drafter dépend du texte (code, prose, recette).
+
+```bash
+node scripts/e2e/bench-decode.mjs --flag=dspark --model=LiquidAI/LFM2.5-1.2B-Instruct-GGUF --shots=5 \
+  --ready='drafter prêt' --question='Write a Python function is_prime(n) that returns True if n is prime.'
+```
+
+⚠️ Un autre travail GPU sur la machine (la boucle d'apprentissage des échecs) arrive par rafales et
+touche les bras inégalement : le 2026-12-08, le bras témoin est passé de 62 à 43 t/s d'une passe à
+l'autre. Plus de passes, ou machine au calme.
+
 ⚠️ **Lire la variance avant de conclure.** Le banc affiche chaque tir, pas seulement la médiane :
 sur un petit modèle ils s'étalent facilement de ±15 %, et un écart de 2 % entre les bras ne veut
 alors rien dire. C'est ce qui a évité de publier un faux gain pour `top_k` le 2026-08-15.

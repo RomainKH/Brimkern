@@ -19,6 +19,7 @@ import { PREC_LABEL } from '@/lib/modelCatalog';
 import { detectCalcs, formatCalc } from '@/lib/localTools';
 import type { ArchType } from '@/lib/presets';
 import { sampleNextToken, sampleFromTopK } from '@/lib/webgpu/sampling';
+import type { DsparkSpec } from '@/lib/webgpu/dsparkSpec';
 import type { Message } from './types';
 import type { useModelEngine } from './useModelEngine';
 
@@ -268,14 +269,31 @@ export interface ReplyArgs {
   t: T;
   show: (content: string) => void;
   update: (content: string, truncated: boolean, timings: Timings) => void;
+  /** Décodage spéculatif DSpark du modèle, s'il a son drafter (Lfm3Model.dspark). */
+  spec?: DsparkSpec | null;
 }
 
 // Prefill tuilé puis décodage jusqu'à la fin de tour, au plafond, à l'arrêt ou à la boucle. Lève
 // une AbortError si l'arrêt tombe pendant le prefill, une Error sur des logits invalides. Se termine
 // par un `update` complet (texte final + statistiques définitives).
 export async function generateReply(a: ReplyArgs): Promise<void> {
-  const { activeModel, activeTokenizer, modelArchType, stopIds, reflectionLevel, maxTokens, promptTokens, sessionId, fed, pastLen, gpuTopkOn, runInfo, t, show } = a;
+  const { activeModel, activeTokenizer, modelArchType, stopIds, reflectionLevel, maxTokens, promptTokens, sessionId, fed, gpuTopkOn, t, show } = a;
   const { q35Direct, isReasoning, thinkBudget, thinkPrefix } = a.turn;
+  // DSpark (ROADMAP § 34.8) : quand le modèle a son drafter, chaque tour de la boucle rend plusieurs
+  // jetons au lieu d'un. Pas pour un modèle à réflexion (son budget force des jetons hors tirage).
+  // Le KV du drafter doit couvrir TOUT le contexte : une session qu'il n'a pas suivie depuis le début
+  // (drafter arrivé en cours de conversation) se relit donc une fois en entier.
+  const spec = a.spec && !isReasoning ? a.spec : null;
+  let pastLen = a.pastLen;
+  if (spec && !spec.canContinue(sessionId, pastLen)) {
+    console.log(`[dspark] session suivie sans le drafter : relecture complète (${promptTokens.length} tokens) au lieu du préfixe ${pastLen}`);
+    pastLen = 0;
+    fed.length = 0;
+  }
+  const runInfo = spec ? `${a.runInfo} · DSpark` : a.runInfo;
+  const stats0 = spec ? { ...spec.stats } : null;
+  const SPEC_K = 64; // candidats par ligne, comme topKKV
+  const SPEC_DRAFTS = 5; // brouillons par tour : le meilleur réglage mesuré (§ 34.8, llama.cpp et nous)
   // Texte du tour tel que l'affichage et l'historique le voient : préfixé du « <think> » que le
   // gabarit a ouvert (cf. thinkPrefix). La queue brute de détection d'arrêt (tailRaw) n'en a pas besoin.
   const decodeTurn = async (ids: number[]): Promise<string> => thinkPrefix + await activeTokenizer.decode(ids, { skip_special_tokens: true });
@@ -314,7 +332,11 @@ export async function generateReply(a: ReplyArgs): Promise<void> {
       const doneToks = Math.min(c + chunk.length, newPromptTokens.length);
       show(t(`⏳ Reading the context: ${doneToks}/${newPromptTokens.length} tokens…`, `⏳ Lecture du contexte : ${doneToks}/${newPromptTokens.length} tokens…`));
     }
-    if (gpuTopkOn) {
+    if (spec) {
+      // même tirage que topKKV, mais la tranche est aussi injectée dans le KV du drafter
+      const row = await spec.prefill(chunk, feedPos, sessionId, isLast, recentIds(promptTokens), SAMPLING.repetitionPenalty, SPEC_K);
+      if (isLast && row) currentToken = sampleFromTopK(row.ids, row.vals, SAMPLING);
+    } else if (gpuTopkOn) {
       const pre = await activeModel.topKKV(chunk, feedPos, sessionId, recentIds(promptTokens), SAMPLING.repetitionPenalty);
       if (isLast) currentToken = sampleFromTopK(pre.ids, pre.vals, SAMPLING);
     } else {
@@ -391,130 +413,153 @@ export async function generateReply(a: ReplyArgs): Promise<void> {
   // de son budget de réflexion thinkBudget + son budget complet de réponse maxTokens.
   const maxTotalTokens = Math.min(4096, (thinkBudget || 0) + maxTokens + 512);
 
-  while (generatedTokens.length < maxTotalTokens) {
+  // DSpark : jetons du dernier tour réellement gardés — un arrêt au milieu d'un tour (fin de tour,
+  // plafond, boucle) rembobine l'état de conv sur eux seuls, pour que `fed` dise vrai au tour suivant.
+  let kept = 0;
+  decode: while (generatedTokens.length < maxTotalTokens) {
     if (a.signal.aborted) break;
 
     // Single token forward step utilizing the KV cache → GPU-side top-K (forward + softcap +
     // repetition penalty + selection in ONE submit, 512-byte readback), then CPU sampling over
     // the candidates — same math as the old full-logits path (?gputopk=0 falls back to it).
+    // DSpark : un tour rend 1 à 6 jetons, chacun tiré par la cible elle-même (tirer puis comparer
+    // au brouillon est exact) ; chacun passe ensuite par le même traitement qu'un jeton seul.
     const pos = promptTokens.length + stepCount - 1;
-    let nextToken: number;
-    if (gpuTopkOn) {
+    let batch: number[];
+    if (spec) {
+      batch = await spec.step(currentToken, pos, sessionId, {
+        B: SPEC_DRAFTS, K: SPEC_K, penalty: SAMPLING.repetitionPenalty, window: penaltyWindow.slice(), W: REPEAT_WINDOW,
+        pick: (row) => sampleFromTopK(row.ids, row.vals, SAMPLING),
+      });
+      kept = 0;
+    } else if (gpuTopkOn) {
       const step = await activeModel.topKKV([currentToken], pos, sessionId, penaltyIds(), SAMPLING.repetitionPenalty);
-      nextToken = sampleFromTopK(step.ids, step.vals, SAMPLING);
+      batch = [sampleFromTopK(step.ids, step.vals, SAMPLING)];
     } else {
-      nextToken = sampleNextToken(await activeModel.logitsKV([currentToken], pos, sessionId), {
+      batch = [sampleNextToken(await activeModel.logitsKV([currentToken], pos, sessionId), {
         ...SAMPLING,
         recentTokens: penaltyWindow.slice(),
-      });
+      })];
     }
-    fed.push(currentToken);
+    for (const nextToken of batch) {
+      kept++;
+      fed.push(currentToken);
 
-    currentToken = nextToken;
-    generatedTokens.push(currentToken);
-    pushPenalty(currentToken);
-    stepCount++;
+      currentToken = nextToken;
+      generatedTokens.push(currentToken);
+      pushPenalty(currentToken);
+      stepCount++;
 
-    // Queue brute (marqueurs de tour non filtrés) pour la détection d'arrêt — coût constant.
-    const tailRaw: string = await activeTokenizer.decode(generatedTokens.slice(-8), { skip_special_tokens: true });
+      // Queue brute (marqueurs de tour non filtrés) pour la détection d'arrêt — coût constant.
+      const tailRaw: string = await activeTokenizer.decode(generatedTokens.slice(-8), { skip_special_tokens: true });
 
-    // Modèles avec réflexion : suivi de la transition pensée -> réponse.
-    if (isReasoning && !thinkClosed) {
-      if (tailRaw.includes('</think>')) {
-        thinkClosed = true;
-        answerStartIndex = generatedTokens.length;
-      } else if (thinkBudget > 0 && generatedTokens.length >= thinkBudget) {
-        // Budget de réflexion atteint sans fermeture spontanée : on force la fermeture </think>
-        const rawText = await decodeTurn(generatedTokens);
-        if (rawText.includes('</think>') || !rawText.includes('<think>')) {
-          thinkClosed = true; // fermé tout seul (ou jamais ouvert) → plus rien à forcer
-          answerStartIndex = generatedTokens.length;
-        } else {
+      // Modèles avec réflexion : suivi de la transition pensée -> réponse.
+      if (isReasoning && !thinkClosed) {
+        if (tailRaw.includes('</think>')) {
           thinkClosed = true;
-          await activeModel.logitsKV([currentToken], promptTokens.length + generatedTokens.length - 1, sessionId);
-          fed.push(currentToken);
-          let closeLogits: Float32Array | null = null;
-          for (const tk of await getCloseThinkIds()) {
-            const p = promptTokens.length + generatedTokens.length;
-            generatedTokens.push(tk);
-            pushPenalty(tk);
-            closeLogits = await activeModel.logitsKV([tk], p, sessionId);
-            fed.push(tk);
+          answerStartIndex = generatedTokens.length;
+        } else if (thinkBudget > 0 && generatedTokens.length >= thinkBudget) {
+          // Budget de réflexion atteint sans fermeture spontanée : on force la fermeture </think>
+          const rawText = await decodeTurn(generatedTokens);
+          if (rawText.includes('</think>') || !rawText.includes('<think>')) {
+            thinkClosed = true; // fermé tout seul (ou jamais ouvert) → plus rien à forcer
+            answerStartIndex = generatedTokens.length;
+          } else {
+            thinkClosed = true;
+            await activeModel.logitsKV([currentToken], promptTokens.length + generatedTokens.length - 1, sessionId);
+            fed.push(currentToken);
+            let closeLogits: Float32Array | null = null;
+            for (const tk of await getCloseThinkIds()) {
+              const p = promptTokens.length + generatedTokens.length;
+              generatedTokens.push(tk);
+              pushPenalty(tk);
+              closeLogits = await activeModel.logitsKV([tk], p, sessionId);
+              fed.push(tk);
+            }
+            currentToken = sampleNextToken(closeLogits!, {
+              ...SAMPLING,
+              recentTokens: penaltyWindow.slice(),
+            });
+            generatedTokens.push(currentToken);
+            pushPenalty(currentToken);
+            stepCount = generatedTokens.length;
+            answerStartIndex = generatedTokens.length;
+            assistantText = stripTurnMarkers(await decodeTurn(generatedTokens));
+            show(assistantText);
+            continue decode;
           }
-          currentToken = sampleNextToken(closeLogits!, {
-            ...SAMPLING,
-            recentTokens: penaltyWindow.slice(),
-          });
-          generatedTokens.push(currentToken);
-          pushPenalty(currentToken);
-          stepCount = generatedTokens.length;
-          answerStartIndex = generatedTokens.length;
-          assistantText = stripTurnMarkers(await decodeTurn(generatedTokens));
-          show(assistantText);
-          continue;
-        }
-      } else if (generatedTokens.length >= 16) {
-        // Si après 16 tokens aucun <think> n'est apparu, le modèle a répondu directement
-        const preview = await decodeTurn(generatedTokens.slice(0, 16));
-        if (!preview.includes('<think>')) {
-          thinkClosed = true;
-          answerStartIndex = 0;
+        } else if (generatedTokens.length >= 16) {
+          // Si après 16 tokens aucun <think> n'est apparu, le modèle a répondu directement
+          const preview = await decodeTurn(generatedTokens.slice(0, 16));
+          if (!preview.includes('<think>')) {
+            thinkClosed = true;
+            answerStartIndex = 0;
+          }
         }
       }
-    }
 
-    // Mode direct de LFM3 : son « </think> » orphelin est une fin de réponse (cf. finDirecteSurThink).
-    if (q35Direct && finDirecteSurThink(modelArchType) && tailRaw.includes('</think>')) {
-      while (generatedTokens.length && (await activeTokenizer.decode(generatedTokens.slice(-8), { skip_special_tokens: true })).includes('</think>')) generatedTokens.pop();
-      stoppedNaturally = true;
-      break;
-    }
-
-    // Check for stop tokens — scan the raw tail (markers can be ~22 chars wide). Les ids
-    // déclarés par le FICHIER passent en premier : la table par architecture s'oublie (cf.
-    // declaredStopIds), le manifeste, lui, est toujours là.
-    if (isStopToken(currentToken, tailRaw.slice(-48), modelArchType, stopIds)) {
-      stoppedNaturally = true;
-      break;
-    }
-
-    // Plafond de réponse : une fois la réflexion fermée, le modèle dispose du budget maxTokens.
-    if (thinkClosed) {
-      const answerTokens = generatedTokens.length - (answerStartIndex >= 0 ? answerStartIndex : 0);
-      if (answerTokens >= maxTokens) {
-        break; // plafond maxTokens atteint
+      // Mode direct de LFM3 : son « </think> » orphelin est une fin de réponse (cf. finDirecteSurThink).
+      if (q35Direct && finDirecteSurThink(modelArchType) && tailRaw.includes('</think>')) {
+        while (generatedTokens.length && (await activeTokenizer.decode(generatedTokens.slice(-8), { skip_special_tokens: true })).includes('</think>')) generatedTokens.pop();
+        stoppedNaturally = true;
+        break decode;
       }
-    }
 
-    // Affichage throttlé (~8 Hz) : décodage complet + re-render seulement à ce rythme.
-    const nowMs = performance.now();
-    if (nowMs - lastUiMs > 120) {
-      lastUiMs = nowMs;
-      assistantText = stripTurnMarkers(await decodeTurn(generatedTokens));
-      pushUi(assistantText);
-    }
+      // Check for stop tokens — scan the raw tail (markers can be ~22 chars wide). Les ids
+      // déclarés par le FICHIER passent en premier : la table par architecture s'oublie (cf.
+      // declaredStopIds), le manifeste, lui, est toujours là.
+      if (isStopToken(currentToken, tailRaw.slice(-48), modelArchType, stopIds)) {
+        stoppedNaturally = true;
+        break decode;
+      }
 
-    // Garde-fou anti-BOUCLE. La pénalité de répétition agit token par token : elle n'empêche pas
-    // un petit modèle de recopier une LIGNE entière indéfiniment. Vu en vrai (2026-08-13) :
-    // « Source : https://fr.wikipedia.org/wiki/Mark_Ruffalo » répétée quinze fois d'affilée après
-    // qu'un extrait web avait été injecté dans le prompt. On coupe dès qu'une même ligne non
-    // triviale sort 3 fois — mieux vaut une réponse courte qu'un mur de copies (et ça économise
-    // des tokens de décodage sur un appareil léger). Vérifié une fois sur 24 tokens, pas à chaque
-    // token : le décodage complet coûte, et une boucle se voit largement dans cette fenêtre.
-    if (generatedTokens.length % 24 === 0) {
-      const soFar = stripTurnMarkers(await decodeTurn(generatedTokens));
-      const lines = soFar.split('\n').map((l) => l.trim()).filter((l) => l.length > 12);
-      if (lines.length >= 3) {
-        const counts = new Map<string, number>();
-        for (const l of lines) counts.set(l, (counts.get(l) ?? 0) + 1);
-        const worst = Math.max(...counts.values());
-        if (worst >= 3) {
-          console.warn(`[chat] boucle détectée (une ligne répétée ${worst}×) : génération coupée`);
-          loopCut = true;
-          break;
+      // Plafond de réponse : une fois la réflexion fermée, le modèle dispose du budget maxTokens.
+      if (thinkClosed) {
+        const answerTokens = generatedTokens.length - (answerStartIndex >= 0 ? answerStartIndex : 0);
+        if (answerTokens >= maxTokens) {
+          break decode; // plafond maxTokens atteint
         }
       }
+
+      // Affichage throttlé (~8 Hz) : décodage complet + re-render seulement à ce rythme.
+      const nowMs = performance.now();
+      if (nowMs - lastUiMs > 120) {
+        lastUiMs = nowMs;
+        assistantText = stripTurnMarkers(await decodeTurn(generatedTokens));
+        pushUi(assistantText);
+      }
+
+      // Garde-fou anti-BOUCLE. La pénalité de répétition agit token par token : elle n'empêche pas
+      // un petit modèle de recopier une LIGNE entière indéfiniment. Vu en vrai (2026-08-13) :
+      // « Source : https://fr.wikipedia.org/wiki/Mark_Ruffalo » répétée quinze fois d'affilée après
+      // qu'un extrait web avait été injecté dans le prompt. On coupe dès qu'une même ligne non
+      // triviale sort 3 fois — mieux vaut une réponse courte qu'un mur de copies (et ça économise
+      // des tokens de décodage sur un appareil léger). Vérifié une fois sur 24 tokens, pas à chaque
+      // token : le décodage complet coûte, et une boucle se voit largement dans cette fenêtre.
+      if (generatedTokens.length % 24 === 0) {
+        const soFar = stripTurnMarkers(await decodeTurn(generatedTokens));
+        const lines = soFar.split('\n').map((l) => l.trim()).filter((l) => l.length > 12);
+        if (lines.length >= 3) {
+          const counts = new Map<string, number>();
+          for (const l of lines) counts.set(l, (counts.get(l) ?? 0) + 1);
+          const worst = Math.max(...counts.values());
+          if (worst >= 3) {
+            console.warn(`[chat] boucle détectée (une ligne répétée ${worst}×) : génération coupée`);
+            loopCut = true;
+            break decode;
+          }
+        }
+      }
+      if (generatedTokens.length >= maxTotalTokens) break decode;
     }
+  }
+
+  if (spec) {
+    spec.keep(kept);
+    spec.finish();
+    const st = spec.stats, s0 = stats0!;
+    const rounds = st.rounds - s0.rounds, drafted = st.drafted - s0.drafted, acc = st.accepted - s0.accepted;
+    if (rounds) console.log(`[dspark] ${rounds} tours · ${acc}/${drafted} brouillons acceptés (${(100 * acc / drafted).toFixed(1)} %) · ${(generatedTokens.length / rounds).toFixed(2)} jetons/tour`);
   }
 
   // Plafond atteint sans que le modèle ait produit sa fin de tour : la réponse est COUPÉE.

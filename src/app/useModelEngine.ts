@@ -557,6 +557,29 @@ export function useModelEngine(deps: ModelEngineDeps) {
       setModelState('ready');
       cachedModelUrls().then(setCachedUrls).catch(() => { /* ignore */ });
 
+      // DSpark (ROADMAP § 34.8) : le drafter de ce modèle, s'il en a un, se charge APRÈS lui et sans
+      // rien bloquer — le chat décode jeton par jeton en attendant, puis passe au spéculatif au tour
+      // suivant. Ordinateur seulement (176 Mo de plus) ; ?dspark=0 coupe le gate dsparkOk : c'est le
+      // bras témoin du banc, et il n'y a alors rien à télécharger.
+      if (!mobileNow && engine.dsparkOk && (manifest.config?.lfm2 || manifest.arch === 'lfm2')) {
+        void (async () => {
+          const { Lfm3Model } = await import('@/lib/webgpu/lfm3Model');
+          if (!(model instanceof Lfm3Model)) return;
+          const { dsparkDrafterUrl, loadDspark } = await import('@/lib/webgpu/dsparkAttach');
+          const url = dsparkDrafterUrl(manifest, modelName);
+          if (!url) return;
+          const t0 = performance.now();
+          try {
+            const spec = await loadDspark(engine, model, url);
+            if (model.unloaded) { spec.unload(); return; }
+            model.dspark = spec;
+            console.log(`[dspark] drafter prêt en ${((performance.now() - t0) / 1000).toFixed(1)} s : décodage spéculatif actif`);
+          } catch (e) {
+            console.warn('[dspark] drafter indisponible, décodage jeton par jeton :', e);
+          }
+        })();
+      }
+
       if (!currentConvId) {
         setMessages((prev) => {
           if (prev.some((m) => m.role === 'user')) return prev;
