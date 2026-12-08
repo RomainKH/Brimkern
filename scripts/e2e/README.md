@@ -266,6 +266,25 @@ Relevé du 2026-12-08 (boucle d'échecs suspendue) : ask() complet code ×1,64, 
 ×1,09, textes identiques. Le temps comprend le prefill du prompt système du SDK : le ratio est plus
 bas que celui du décodage seul.
 
+### `bench-expert-miss.mjs` — ce que coûte un expert absent de la VRAM (cache d'experts MoE)
+
+Pas de build : le banc sert sa propre page (OPFS exige une origine) et travaille dans un worker,
+comme le moteur du SDK. Il écrit un fichier OPFS de 2 Go, puis mesure, à la taille d'un expert de
+coder-max (gate + up Q4_K, down Q6_K = 1,95 Mo en 3 tranches éloignées) : la lecture OPFS synchrone,
+`writeBuffer`, la lecture directe dans un tampon de transit mappé, `File.slice` asynchrone, et
+l'aller-retour GPU → CPU d'un petit relevé (le prix de savoir quels experts une couche veut).
+
+```bash
+node scripts/e2e/bench-expert-miss.mjs
+python3 -I scripts/moe/ssd-cold.py <gros fichier>     # le même motif, SSD froid (F_NOCACHE)
+node scripts/moe/routes.mjs <qwen35moe.gguf> routes.json && node scripts/moe/cache-sim.mjs routes.json
+```
+
+Relevé du 2026-12-08 (ROADMAP § 34.10) : 8 défauts d'une couche en 2,5-4,4 ms (0,3-0,55 ms par
+expert, fichier en cache de pages), aller-retour 0,2 ms, SSD froid 0,68 ms/expert à 8 lectures
+parallèles. ⚠️ Le premier tirage, boucle d'échecs active et swap plein, sortait 1,8× plus lent que
+le second : machine au calme, et deux tirages.
+
 ## Écrire un banc : ce que ces trois-là ont appris
 
 - **Viser le bon dialogue.** Le panneau Stockage ET la confirmation portent tous deux
