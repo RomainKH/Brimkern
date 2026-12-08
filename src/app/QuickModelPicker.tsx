@@ -20,6 +20,19 @@ export interface QuickModelOption {
 
 export const QUICK_MODELS: QuickModelOption[] = [
   {
+    // Avant « lfm2 » : le repli par nom (`includes(m.id)`) prendrait sinon le 230M pour ce modèle.
+    id: 'lfm2.5-1.2b',
+    name: 'LFM2.5 1.2B',
+    shortName: 'LFM2.5 1.2B',
+    sizeBytes: 730_895_168,
+    badge: { en: 'Fast code', fr: 'Code rapide' },
+    desc: { en: 'DSpark drafter: about 2× faster on code', fr: 'Drafter DSpark : environ 2× plus rapide en code' },
+    type: 'gguf',
+    url: 'https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/resolve/8ed288026e23958ad9dfa92d53ed773a8eee7125/LFM2.5-1.2B-Instruct-Q4_K_M.gguf',
+    icon: Zap,
+    desktopOnly: true,
+  },
+  {
     id: 'lfm2',
     name: 'LFM2.5 230M',
     shortName: 'LFM2.5 230M',

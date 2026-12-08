@@ -12,9 +12,11 @@ import { loadGgufStream } from './source';
 
 const DRAFTERS: { match: (m: Manifest, fileName: string) => boolean; url: string }[] = [
 	{
-		// LiquidAI, Q4_K_M, 175,8 Mo. Le Markov du drafter n'est câblé qu'en Q4_K (DsparkDrafter.unsupported).
+		// LiquidAI, Q4_K_M, 175 848 992 octets. Le Markov du drafter n'est câblé qu'en Q4_K
+		// (DsparkDrafter.unsupported). Épinglé à une révision comme tout poids de tiers (modelCatalog.ts) ;
+		// Range + CORS vérifiés le 2026-12-08.
 		match: (m, f) => m.arch === 'lfm2' && m.config.blockCount === 16 && m.config.d === 2048 && /lfm2\.5-1\.2b-instruct/i.test(f),
-		url: 'https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-DSpark-GGUF/resolve/main/LFM2.5-1.2B-Instruct-DSpark-Q4_K_M.gguf',
+		url: 'https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-DSpark-GGUF/resolve/9235d674d3bbda8a775ca42a4275d11a8c0ab008/LFM2.5-1.2B-Instruct-DSpark-Q4_K_M.gguf',
 	},
 ];
 

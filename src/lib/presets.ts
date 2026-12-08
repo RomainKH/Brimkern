@@ -200,6 +200,25 @@ export const PRESET_MODELS: PresetModel[] = [
 		mobile: true,
 	},
 	{
+		// GGUF officiel de Liquid AI (graphe LFM3, profil lfm2). Sur ordinateur, son drafter DSpark
+		// (dsparkAttach.ts, 176 Mo) se monte en tâche de fond : A/B Chrome du 2026-12-08, boucle
+		// d'échecs suspendue, code 69,5 → 133,7 t/s, recette 66,6 → 83,0, prose 67,3 → 68,3 (ROADMAP § 34.8).
+		name: 'LFM2.5 1.2B Instruct (Q4_K_M)',
+		vendor: 'Liquid AI',
+		url: 'https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/resolve/8ed288026e23958ad9dfa92d53ed773a8eee7125/LFM2.5-1.2B-Instruct-Q4_K_M.gguf',
+		size: '731 Mo',
+		sizeBytes: 730_895_168,
+		desc: {
+			en: 'On a computer, a 176 MB DSpark drafter loads alongside it and proposes several tokens per pass; the model checks them, so the output is unchanged. About twice as fast on code.',
+			fr: 'Sur ordinateur, un drafter DSpark de 176 Mo se charge à côté et propose plusieurs jetons par passe ; le modèle les vérifie, la sortie ne change donc pas. Environ deux fois plus rapide en code.'
+		},
+		tokenizer: 'LiquidAI/LFM2.5-1.2B-Instruct',
+		type: 'lfm2',
+		useCase: { en: 'Fast on code', fr: 'Rapide en code' },
+		tags: [{ en: 'DSpark', fr: 'DSpark' }, { en: 'hybrid v2', fr: 'hybride v2' }],
+		mobile: false,
+	},
+	{
 		name: 'Qwen 3 0.6B (Q8_0)',
 		vendor: 'Alibaba',
 		url: 'https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf',
