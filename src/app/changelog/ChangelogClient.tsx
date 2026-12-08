@@ -20,6 +20,24 @@ interface Release {
 
 const RELEASES: Release[] = [
   {
+    date: { en: 'December 8, 2026', fr: '8 décembre 2026' },
+    tagline: {
+      en: 'LFM2 and LFM2.5 GGUFs from the Hub now open in the chat.',
+      fr: 'Les GGUF LFM2 et LFM2.5 du Hub s’ouvrent désormais dans le chat.',
+    },
+    groups: [
+      {
+        title: { en: 'Chat: LFM2 and LFM2.5 as GGUF', fr: 'Chat : LFM2 et LFM2.5 en GGUF' },
+        items: [
+          {
+            en: 'Liquid AI’s LFM2 and LFM2.5 GGUFs (LFM2.5-1.2B-Instruct, for instance) now load in the chat, which used to ask for a conversion to .brik first. They run on the same graph as LFM3. Checked against llama.cpp on the same GGUF: 64/64 identical greedy tokens on a short prompt, and 63/64 forced tokens on a prompt of more than 1,000 tokens, the one difference being a near-tie.',
+            fr: 'Les GGUF LFM2 et LFM2.5 de Liquid AI (LFM2.5-1.2B-Instruct, par exemple) se chargent désormais dans le chat, qui demandait jusqu’ici de les convertir d’abord en .brik. Ils passent par le même graphe que LFM3. Vérifié contre llama.cpp sur le même GGUF : 64/64 jetons gloutons identiques sur un prompt court, et 63/64 jetons forcés sur un prompt de plus de 1 000 jetons, le seul écart étant une quasi-égalité.',
+          },
+        ],
+      },
+    ],
+  },
+  {
     date: { en: 'December 7, 2026', fr: '7 décembre 2026' },
     tagline: {
       en: 'Qwen 3.5, Gemma 4 and LFM3 in the chat, a faster prefill for ternary Bonsai models, SDK 0.8.4 with fixes to reasoning display and the startup GPU self-check, then SDK 0.8.5: decoding that no longer slows down in long conversations.',
