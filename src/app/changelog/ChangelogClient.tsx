@@ -20,6 +20,24 @@ interface Release {
 
 const RELEASES: Release[] = [
   {
+    date: { en: 'December 9, 2026', fr: '9 décembre 2026' },
+    tagline: {
+      en: 'On Lichess, Kern 0 now remembers what it calculated: it answers the replies it foresaw faster, and plays stronger.',
+      fr: 'Sur Lichess, Kern 0 se souvient désormais de ce qu’il a calculé : il répond plus vite aux coups qu’il avait prévus, et joue plus fort.',
+    },
+    groups: [
+      {
+        title: { en: 'Kern 0 on Lichess: it keeps its search tree', fr: 'Kern 0 sur Lichess : il garde son arbre de recherche' },
+        items: [
+          {
+            en: 'Kern 0 used to rebuild its whole search on every move. It now keeps the part of its tree under the move it played: when the opponent answers with a reply it had explored (55% of its moves in 12 recent Lichess games), it starts from there, so a foreseen reply goes out faster and the time saved stays on its clock. Against the previous engine, in timed games (15 s + 0.15 s, about its blitz budget on its server), 402 games: +37 Elo, 95% confidence interval +3 to +72. The model is unchanged (290 KB), and the learning loop still searches from a fresh tree, so its results stay comparable.',
+            fr: 'Kern 0 reconstruisait toute sa recherche à chaque coup. Il garde maintenant la partie de son arbre sous le coup qu’il a joué : quand l’adversaire répond par un coup qu’il avait exploré (55 % de ses coups sur 12 parties Lichess récentes), il repart de là ; une réponse prévue part plus vite et le temps gagné reste à sa pendule. Contre l’ancien moteur, en parties chronométrées (15 s + 0,15 s, à peu près son budget en blitz sur son serveur), 402 parties : +37 Elo, intervalle de confiance à 95 % de +3 à +72. Le modèle ne change pas (290 Ko), et la boucle d’apprentissage cherche toujours depuis un arbre neuf, pour que ses résultats restent comparables.',
+          },
+        ],
+      },
+    ],
+  },
+  {
     date: { en: 'December 8, 2026', fr: '8 décembre 2026' },
     tagline: {
       en: 'LFM2 and LFM2.5 GGUFs open in the chat, LFM2.5 1.2B with a DSpark drafter (about twice as fast on code), SDK 0.8.6 with the same speculative decoding, a live GPU box in the chat, and a storage cleanup that says what it kept.',
