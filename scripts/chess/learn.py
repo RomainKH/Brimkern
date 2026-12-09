@@ -27,6 +27,10 @@ Une génération :
      les générations et des données de base (pour ne pas oublier le reste).
   4. DÉPARTAGER — match candidat contre champion ; le candidat ne remplace le champion que s'il marque
      au moins --gate (55 % par défaut, comme AlphaZero).
+PARTIES LICHESS du robot (--lichess) : avec --lichess-ready, elles arrivent DÉJÀ annotées par
+lichess-annotate.py, qui tourne à côté (mêmes règles d'annotation, dès que la partie est finie) ;
+chaque génération en verse au plus --lichess-max-games, les plus récentes d'abord. L'ancien mode
+(--lichess-pgn/--lichess-pull) les annotait dans la génération, 36 à 83 min de plus par génération.
 Chaque génération est journalisée dans <work>/history.jsonl : c'est la courbe de progression MESURÉE.
 Doux pour la machine : modèle sur 2 fils CPU, Stockfish sur 1 fil, entraînement en arrière-plan
 (taskpolicy -b, mémoire bornée, rapport cyclique — cf. train.py).
@@ -293,6 +297,28 @@ def pgn_dir_games(user, since_ms, pgn_dir, max_games):
     return fens, played, len(rows), last
 
 
+def take_ready(ready_dir, max_games, buf):
+    """Mode --lichess-ready : prend au plus max_games parties DÉJÀ annotées par lichess-annotate.py
+    (<ready_dir>/ready/*.bin + .json), les plus RÉCENTES d'abord (le jeu du champion actuel avant
+    l'arriéré), ajoute leurs enregistrements au tampon et les range dans <ready_dir>/used/.
+    Rend (parties, coups de Kern 0, erreurs, enregistrements)."""
+    ready, used = os.path.join(ready_dir, "ready"), os.path.join(ready_dir, "used")
+    os.makedirs(used, exist_ok=True)
+    stems = sorted((n[:-4] for n in os.listdir(ready) if n.endswith(".bin")), reverse=True)[:max_games]
+    games = moves = mistakes = recs = 0
+    with open(buf, "ab") as out:
+        for stem in stems:
+            meta = json.load(open(os.path.join(ready, stem + ".json")))
+            data = open(os.path.join(ready, stem + ".bin"), "rb").read()
+            if len(data) % 82:
+                raise RuntimeError(f"{stem}.bin : {len(data)} o, pas un multiple de 82")
+            out.write(data)
+            games, moves, mistakes, recs = games + 1, moves + meta["kern_moves"], mistakes + meta["mistakes"], recs + len(data) // 82
+            for ext in (".bin", ".json"):
+                os.replace(os.path.join(ready, stem + ext), os.path.join(used, stem + ext))
+    return games, moves, mistakes, recs
+
+
 def frozen_loss(ckpt, path, n=20000):
     """Jeu FIGÉ (positions de ses propres parties, jamais vues à l'entraînement) : perte moyenne de
     probabilité de gain du coup que le réseau SEUL choisit, d'après les candidats notés par Stockfish.
@@ -416,7 +442,8 @@ def main():
     ap.add_argument("--lichess", help="compte BOT Lichess dont les parties terminées entrent dans la boucle à chaque génération")
     ap.add_argument("--lichess-pgn", help="dossier de PGN du robot (lichess-bot) lu À LA PLACE de l'export public, mort depuis début décembre 2026")
     ap.add_argument("--lichess-pull", help="commande lancée avant de lire --lichess-pgn (rapatrie les nouvelles parties de la VM) ; un échec n'arrête rien")
-    ap.add_argument("--lichess-max-games", type=int, default=30, help="parties Lichess versées au plus par génération (--lichess-pgn), les plus anciennes d'abord")
+    ap.add_argument("--lichess-max-games", type=int, default=30, help="parties Lichess versées au plus par génération (--lichess-pgn : les plus anciennes d'abord ; --lichess-ready : les plus récentes)")
+    ap.add_argument("--lichess-ready", help="dossier de lichess-annotate.py : parties DÉJÀ annotées en tâche de fond (remplace --lichess-pgn/--lichess-pull)")
     ap.add_argument("--think", type=int, default=1, help="moments critiques : recherche refaite avec think × nodes (cf. play.model_move)")
     ap.add_argument("--think-q", type=float, default=0.2)
     ap.add_argument("--think-share", type=float, default=0.5)
@@ -518,7 +545,14 @@ def main():
         if a.pgn and gen == start_gen:
             fens += pgn_positions(a.pgn)
         li_fens = set()
-        if a.lichess:
+        li_added = 0
+        if a.lichess_ready:
+            n_li, li_moves, li_err, li_added = take_ready(a.lichess_ready, a.lichess_max_games, buf)
+            vs_sf.update(lichess_games=n_li, lichess_moves=li_moves, lichess_mistakes=li_err)
+            left = sum(1 for x in os.listdir(os.path.join(a.lichess_ready, "ready")) if x.endswith(".bin"))
+            print(f"[gen {gen}] Lichess : {n_li} parties déjà annotées versées ({li_added} enregistrements, "
+                  f"{li_err} erreurs sur {li_moves} coups de Kern 0) · {left} en attente", flush=True)
+        elif a.lichess:
             try:
                 since = int(open(since_path).read()) if os.path.exists(since_path) else 0
                 if a.lichess_pgn:
@@ -552,6 +586,7 @@ def main():
             held = tail - {x for g in game_fens[:-2] for x in g}
         added, losses = annotate(uniq, a.depth, buf, played, a.mistake, a.mistake_weight,
                                  progress=lambda k: live.set(analysed=k), held=held, held_path=frozen)
+        added += li_added
         buffer_size = os.path.getsize(buf) // 82
         # Statistiques de l'ÉCHELLE sur ses seuls coups (les parties Lichess à part : autres adversaires, autre cadence).
         lad = [l for fen, l in losses.items() if fen not in li_fens]
