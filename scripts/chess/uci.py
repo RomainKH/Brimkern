@@ -59,6 +59,12 @@ def main():
     ap.add_argument("--name", default="Kern 0")
     ap.add_argument("--reuse", dest="reuse", action="store_true", default=True, help="garder le sous-arbre du coup joué (défaut)")
     ap.add_argument("--no-reuse", dest="reuse", action="store_false", help="repartir d'un arbre neuf à chaque coup (bras témoin)")
+    # Reprise ×4 dès que la recherche HÉSITE, quelle que soit l'évaluation (ROADMAP « Moins tomber dans les pièges ») :
+    # 54 % des fautes en position étroite tombaient quand Kern 0 n'était pas mieux, là où l'ancienne règle
+    # (Q ≥ 0,2 et part < 0,5, encore celle de model_move pour la boucle) ne reprenait jamais. Match
+    # chronométré 15+0,15 contre elle : +80 Elo [+19, +146], SPRT [0, 30] accepté en 124 parties.
+    ap.add_argument("--think-q", type=float, default=-1.0, help="reprise ×4 seulement si le Q du coup préféré ≥ cette valeur (−1 : quelle que soit l'évaluation ; ancienne règle : 0.2)")
+    ap.add_argument("--think-share", type=float, default=0.6, help="… et si ce coup a moins de cette part des visites, l'hésitation (ancienne règle : 0.5)")
     a = ap.parse_args()
     net = Net(a.weights, loops=a.loops, threads=a.threads, aggression=1.0)
     t = time.perf_counter()
@@ -117,7 +123,7 @@ def main():
                     reuse_root = tree.children[tree.moves.index(ms[-1])]
             tree, tree_key = None, None
             mv = model_move(net, board, n, 0.2, think=4 if n * 4 <= max_nodes else 1,
-                            deadline=deadline, think_deadline=think_deadline, stats=stats,
+                            think_q=a.think_q, think_share=a.think_share, deadline=deadline, think_deadline=think_deadline, stats=stats,
                             root=reuse_root, keep=a.reuse)
             r = stats.get("root")
             if r is not None and r.children is not None and mv in r.moves:
