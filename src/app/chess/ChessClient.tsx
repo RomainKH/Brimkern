@@ -33,7 +33,7 @@ const VERSIONS: Version[] = [
 		en: 'The lightest: 69,000 parameters, for any machine.', fr: 'Le plus léger : 69 000 paramètres, pour toute machine.' },
 	{ id: 'kern0', name: 'Kern 0', brik: '/models/chess/brimkern-chess-q8.brik', gguf: '/models/chess/brimkern-chess-q8_0.gguf',
 		live: { brik: `${BUCKET}/kern0-q8.brik`, gguf: `${BUCKET}/kern0-q8_0.gguf` },
-		en: 'The one that keeps learning: 244,000 parameters.', fr: 'Celui qui continue d’apprendre : 244 000 paramètres.' },
+		en: 'The one playing on Lichess: 244,000 parameters.', fr: 'Celui qui joue sur Lichess : 244 000 paramètres.' },
 	{ id: 'max', name: 'Kern 0 Max', brik: '/models/chess/kern0-max-q8.brik', gguf: '/models/chess/kern0-max-q8_0.gguf',
 		en: 'The strongest per position examined, and the slowest: 912,000 parameters.', fr: 'Le plus fort par position examinée, et le plus lent : 912 000 paramètres.' },
 ];
