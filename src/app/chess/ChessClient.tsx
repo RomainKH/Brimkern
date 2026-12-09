@@ -406,8 +406,8 @@ export default function ChessClient() {
 					</Link>
 					<div className="docs-header-actions">
 						<Link href={href('/chat')} className="docs-header-link">{t('Chat', 'Chat')}</Link>
-						<Link href={href('/docs')} className="docs-header-link">Docs</Link>
-						<GithubStarsLink className="lp-gh-stars" size={14} />
+						<Link href={href('/docs')} className="docs-header-link docs-header-extra">Docs</Link>
+						<GithubStarsLink className="lp-gh-stars docs-header-extra" size={14} />
 						<button onClick={() => setLocale(fr ? 'en' : 'fr')} aria-label={fr ? 'Switch to English' : 'Passer en français'} className="docs-header-lang">
 							{fr ? 'EN' : 'FR'}
 						</button>

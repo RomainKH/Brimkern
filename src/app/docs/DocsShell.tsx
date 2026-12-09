@@ -249,17 +249,17 @@ export default function DocsShell({ toc = [], children }: { toc?: TocEntry[]; ch
             <span className="docs-brand-badge">docs</span>
           </Link>
           <div className="docs-header-actions">
-            <Link href={href('/agents')} className="docs-header-link">Agents</Link>
-            <Link href={href('/cli')} className="docs-header-link">CLI</Link>
+            <Link href={href('/agents')} className="docs-header-link docs-header-extra">Agents</Link>
+            <Link href={href('/cli')} className="docs-header-link docs-header-extra">CLI</Link>
             <Link href={href('/chat')} className="docs-header-link">{t('Chat', 'Chat')}</Link>
-            <Link href={href('/docs/sdk')} className="docs-header-link">SDK</Link>
-            <GithubStarsLink className="lp-gh-stars" size={14} />
+            <Link href={href('/docs/sdk')} className="docs-header-link docs-header-extra">SDK</Link>
+            <GithubStarsLink className="lp-gh-stars docs-header-extra" size={14} />
             <a
               href="https://x.com/brimkern"
               target="_blank"
               rel="noopener noreferrer"
               aria-label={t('Brimkern on X (@brimkern)', 'Brimkern sur X (@brimkern)')}
-              className="docs-header-link"
+              className="docs-header-link docs-header-extra"
               style={{ display: 'inline-flex', alignItems: 'center', padding: '6px 8px' }}
             >
               <XMark size={14} />

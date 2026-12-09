@@ -251,11 +251,11 @@ export function Composer({
                   ? t('Describe a scene to animate…', 'Décrivez une scène à animer…')
                   : imageMode
                     ? t('Describe an image to generate…', 'Décrivez une image à générer…')
-                    : t('Type your message, ask a question, paste code…', 'Saisissez votre message, posez une question, collez du code…'))
+                    : (isMobile ? t('Type your message…', 'Votre message…') : t('Type your message, ask a question, paste code…', 'Saisissez votre message, posez une question, collez du code…')))
                 : modelState === 'generating'
                   ? (isMobile ? t('Generating… (Enter to queue)', 'Génération… (Entrée pour empiler)') : t('Generating… Type your message to queue it', 'Inférence en cours… Tapez votre message pour le mettre en file'))
                   : modelState === 'idle'
-                    ? t('Ask anything (starts the local model automatically)…', 'Posez votre question (le modèle local démarre automatiquement)…')
+                    ? (isMobile ? t('Ask anything…', 'Posez votre question…') : t('Ask anything (starts the local model automatically)…', 'Posez votre question (le modèle local démarre automatiquement)…'))
                     : (isMobile ? t('Loading model…', 'Chargement du modèle…') : t('Initializing local model…', 'Initialisation du modèle local…'))
             }
             rows={variant === 'hero' ? 3 : 1}

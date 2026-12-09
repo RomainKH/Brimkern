@@ -2325,6 +2325,10 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   max-width: 600px;
 }
 
+.lp-hero-wrap > * {
+  min-width: 0;
+}
+
 .lp-h1 {
   font-family: var(--font-heading);
   font-optical-sizing: auto;
@@ -2440,6 +2444,7 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   padding: 0;
   white-space: nowrap;
   overflow-x: auto;
+  min-width: 0; /* élément flex : sans ça il refuse de rétrécir et ne défile jamais */
   scrollbar-width: none;
   -webkit-overflow-scrolling: touch;
 }
@@ -2987,17 +2992,20 @@ html.dark ::-webkit-scrollbar-thumb:hover {
 }
 
 @media (max-width: 860px) {
+  /* minmax(0, 1fr), pas 1fr : une colonne 1fr ne descend jamais sous le contenu le plus large de
+     ses enfants — la commande curl et le terminal, insécables — et le hero faisait 490 px dans un
+     écran de 390, coupé à droite (le corps masque le débordement horizontal). */
   .lp-hero-wrap {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 36px;
     padding-top: 36px;
   }
   .lp-strengths,
   .lp-sdk {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .lp-figures {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .lp-hero {
     padding-top: 0;
@@ -3023,7 +3031,8 @@ html.dark ::-webkit-scrollbar-thumb:hover {
    doublon était précisément ce qui entassait les boutons. La barre garde la marque, deux liens et
    la langue ; le chemin vers le produit reste unique et évident, comme sur l'accueil anti-rebond. */
 @media (max-width: 560px) {
-  .lp-nav-cta {
+  .lp-nav-cta,
+  .lp-nav-mid {
     display: none;
   }
   .lp-nav {
@@ -3625,6 +3634,15 @@ html.dark ::-webkit-scrollbar-thumb:hover {
 @media (max-width: 1000px) {
   .docs-side { display: none; }
   .docs-chips { display: flex; }
+}
+
+/* En-tête des pages de doc, /kern, /chess sur téléphone : sept actions ne tiennent pas dans 390 px
+   et la langue sortait de l'écran. Il reste le chat et la langue ; le reste vit dans /docs. */
+@media (max-width: 560px) {
+  .docs-header { gap: 12px; }
+  .docs-header-extra { display: none !important; }
+  .docs-header-actions { gap: 4px; flex-shrink: 0; }
+  .docs-header-link { padding: 6px 8px; }
 }
 
 /* ══ LE SCHÉMA DU MÉCANISME ══════════════════════════════════════════════════════════════════════

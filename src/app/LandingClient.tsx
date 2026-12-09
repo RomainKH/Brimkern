@@ -169,10 +169,10 @@ export default function LandingClient() {
             <span>Brimkern</span>
           </Link>
           <nav className="lp-nav-links" aria-label={t('Main', 'Principale')}>
-            <Link href={href('/agents')}>{t('Agents & MCP', 'Agents & MCP')}</Link>
+            <Link href={href('/agents')} className="lp-nav-mid">{t('Agents & MCP', 'Agents & MCP')}</Link>
             <Link href={href('/cli')}>CLI</Link>
             <Link href={href('/docs')}>{t('Docs', 'Doc')}</Link>
-            <Link href={href('/docs/sdk')}>SDK</Link>
+            <Link href={href('/docs/sdk')} className="lp-nav-mid">SDK</Link>
             <Link href={href('/changelog')} className="lp-nav-wide">Changelog</Link>
             <GithubStarsLink />
             <a href="https://x.com/brimkern" target="_blank" rel="noopener noreferrer" aria-label={t('Brimkern on X (@brimkern)', 'Brimkern sur X (@brimkern)')} className="lp-nav-icon">
