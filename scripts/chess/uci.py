@@ -30,25 +30,27 @@ from play import Net, model_move  # noqa: E402
 
 
 def nodes_for(args, board, speed, max_nodes):
-    """Budget de nœuds d'un `go` UCI, et le temps alloué (None sans pendule) : (nœuds, secondes, restant)."""
+    """Budget de nœuds d'un `go` UCI, et le temps alloué (None sans pendule) : (nœuds, secondes, restant, incrément)."""
     kv = {}
     it = iter(args)
     for k in it:
         if k in ("nodes", "movetime", "wtime", "btime", "winc", "binc", "movestogo", "depth"):
             kv[k] = int(next(it, "0"))
-    left = None
+    left = inc = None
     if "nodes" in kv:
-        return max(1, kv["nodes"]), None, None
+        return max(1, kv["nodes"]), None, None, None
     if "movetime" in kv:
         secs = kv["movetime"] / 1000
     elif "wtime" in kv or "btime" in kv:
         side = "w" if board.turn == chess.WHITE else "b"
         left, inc = kv.get(f"{side}time", 0) / 1000, kv.get(f"{side}inc", 0) / 1000
-        secs = left / max(kv.get("movestogo", 30), 1) + 0.75 * inc
+        # Mort subite (sans incrément) : 1/40 du restant au lieu de 1/30 — rien ne rend le temps, et sur Lichess
+        # chaque coup coûte en plus ~0,7 s de transport que le moteur ne voit pas (cf. main, reprise).
+        secs = left / max(kv.get("movestogo", 30 if inc else 40), 1) + 0.75 * inc
         secs = min(secs, left * 0.5)
     else:
-        return max_nodes, None, None
-    return int(max(1, min(max_nodes, speed * secs * 0.8))), secs, left
+        return max_nodes, None, None, None
+    return int(max(1, min(max_nodes, speed * secs * 0.8))), secs, left, inc
 
 
 def main():
@@ -104,7 +106,7 @@ def main():
             if board.is_game_over():
                 out("bestmove 0000")
                 continue
-            n, secs, left = nodes_for(tok[1:], board, speed, max_nodes)
+            n, secs, left, inc = nodes_for(tok[1:], board, speed, max_nodes)
             t = time.perf_counter()
             # Sous une pendule, le TEMPS borne la recherche, pas seulement les nœuds : sur la e2-micro du
             # robot, la vitesse va de 19 à 161 nœuds/s (p10-p90, 7 712 coups) et chute de > 40 % d'un coup
@@ -114,7 +116,15 @@ def main():
             deadline = think_deadline = None
             if secs is not None:
                 deadline = t + secs
-                think_deadline = t + max(secs, min(3 * secs, 0.1 * left)) if left is not None else deadline
+                # Sans incrément, la reprise (3 coups sur 4 depuis 2eca372) est bornée à 2 × l'allocation et 5 % du
+                # restant : à 10 %, la pendule fondait de ~8 % par coup (600+0 du 09/12 perdu au temps au 65e coup,
+                # position tenable).
+                if left is None:
+                    think_deadline = deadline
+                elif not inc:
+                    think_deadline = t + max(secs, min(2 * secs, 0.05 * left))
+                else:
+                    think_deadline = t + max(secs, min(3 * secs, 0.1 * left))
             stats = {}
             reuse_root = None
             if a.reuse and tree is not None and tree.children is not None:

@@ -39,7 +39,7 @@ from play import elo_from_score  # noqa: E402
 
 def play_pair(job):
     """Deux parties sur la même ouverture : A Blancs puis A Noirs. Rend une liste de dicts."""
-    cmd_a, cmd_b, line, tc, inc, max_ply, idx, options = job
+    cmd_a, cmd_b, line, tc, inc, max_ply, idx, options, lag, overhead = job
     engines = {"A": chess.engine.SimpleEngine.popen_uci(shlex.split(cmd_a)),
                "B": chess.engine.SimpleEngine.popen_uci(shlex.split(cmd_b))}
     for e in engines.values():
@@ -63,11 +63,11 @@ def play_pair(job):
                     result, why = "1/2-1/2", "plafond"
                     break
                 who = side[board.turn]
-                lim = chess.engine.Limit(white_clock=max(clock[chess.WHITE], 0.01), black_clock=max(clock[chess.BLACK], 0.01),
+                lim = chess.engine.Limit(white_clock=max(clock[chess.WHITE] - overhead, 0.01), black_clock=max(clock[chess.BLACK] - overhead, 0.01),
                                          white_inc=inc, black_inc=inc)
                 t = time.perf_counter()
                 r = engines[who].play(board, lim, game=game, info=chess.engine.INFO_ALL)
-                clock[board.turn] -= time.perf_counter() - t
+                clock[board.turn] -= time.perf_counter() - t + lag
                 if clock[board.turn] < 0:
                     result, why = ("0-1" if board.turn == chess.WHITE else "1-0"), "temps"
                     break
@@ -104,6 +104,8 @@ def main():
     ap.add_argument("--max-ply", type=int, default=300)
     ap.add_argument("--option", action="append", default=[], help="option UCI des deux moteurs, « Nom=valeur » (le robot : Nodes=4000)")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--lag", type=float, default=0.0, help="secondes ajoutées au coût de CHAQUE coup (le transport que paie le robot sur Lichess, ~0,7 s sur la VM, à diviser par l'écart de vitesse VM/Mac ~16)")
+    ap.add_argument("--overhead", type=float, default=0.0, help="secondes retirées des pendules envoyées aux moteurs (move_overhead de lichess-bot : 2 s, même échelle que --lag)")
     ap.add_argument("--log", help="une ligne JSON par partie")
     a = ap.parse_args()
     tc, inc = (float(x) for x in a.tc.split("+"))
@@ -118,7 +120,7 @@ def main():
     opts = {k: int(v) if v.lstrip("-").isdigit() else v for k, v in (o.split("=", 1) for o in a.option)}
     score, played, pairs, wdl, why, verdict, llr = 0.0, 0, [], [0, 0, 0], {}, None, 0.0
     with ProcessPoolExecutor(a.workers) as ex:
-        futs = [ex.submit(play_pair, (a.a, a.b, line, tc, inc, a.max_ply, i, opts)) for i, line in enumerate(lines)]
+        futs = [ex.submit(play_pair, (a.a, a.b, line, tc, inc, a.max_ply, i, opts, a.lag, a.overhead)) for i, line in enumerate(lines)]
         for f in as_completed(futs):
             games = f.result()
             for g in games:
