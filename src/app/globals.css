@@ -3032,15 +3032,167 @@ html.dark ::-webkit-scrollbar-thumb:hover {
    la langue ; le chemin vers le produit reste unique et évident, comme sur l'accueil anti-rebond. */
 @media (max-width: 560px) {
   .lp-nav-cta,
-  .lp-nav-mid {
+  .lp-nav-mid,
+  .lp-hide-narrow {
     display: none;
   }
-  .lp-nav {
-    padding-top: 18px;
+}
+
+/* Les trois cartes de modèles restaient côte à côte jusqu'à 390 px : 60 px de texte par carte, mots
+   coupés (« architectu »), taille et étiquette superposées. Sous 760 px elles s'empilent. */
+@media (max-width: 760px) {
+  .lp-quick-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
   }
+}
+
+/* ── Téléphone : une mise en page à part, pas le bureau rétréci ──────────────────────────────────
+   Relevé à 390 px avant ce bloc : la barre laissait lire le texte qui défilait dessous, les cartes de
+   modèles étaient enfermées dans trois cadres (page, panneau, carte : 74 px de marge de chaque côté),
+   les boutons du hero avaient deux largeurs, et les liens faisaient ~30 px de haut sous le pouce. */
+@media (max-width: 560px) {
+  .lp {
+    padding: 0 18px 56px;
+  }
+
+  /* Barre opaque et pleine largeur : sur un écran étroit, le texte vu au travers se lisait sous la
+     marque. Plus basse aussi : chaque pixel fixe est pris au contenu. */
+  .lp-nav {
+    margin: 0 -18px 8px;
+    padding: 8px 12px 8px 18px;
+    background: var(--ink);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .lp-nav-links {
+    gap: 2px;
+  }
+  /* 44 px de haut par le padding seul : y poser un `display` rallumerait les liens que les règles
+     plus haut cachent (sélecteur plus fort que `.lp-nav-mid`). */
   .lp-nav-links a:not(.lp-nav-cta),
   .lp-nav-lang {
-    padding: 7px 8px;
+    padding: 12px 10px;
+    line-height: 20px;
+  }
+
+  .lp-hero-wrap {
+    padding-top: 20px;
+    gap: 28px;
+  }
+  .lp-h1 {
+    margin-top: 14px;
+  }
+  .lp-lede {
+    font-size: 15.5px;
+  }
+
+  /* Les deux boutons du hero : même largeur, empilés, à la taille du pouce. */
+  .lp-cta-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    margin-top: 22px;
+  }
+  .lp-cta,
+  .lp-cta-row .lp-cta-ghost {
+    justify-content: center;
+    min-height: 48px;
+    padding: 0 14px;
+    text-align: center;
+  }
+  /* En français (« Lancer le chat — Gratuit & local ») le libellé passait sur deux lignes à 360 px. */
+  .lp-cta {
+    font-size: 13.5px;
+  }
+
+  /* La commande curl ne tient pas dans 340 px : elle défile dans sa boîte, et un fondu à droite dit
+     qu'il y a une suite au lieu de la couper net. */
+  .lp-hero-install {
+    display: flex;
+    margin-top: 18px;
+  }
+  .lp-hero-install code {
+    flex: 1;
+    -webkit-mask-image: linear-gradient(to right, #000 82%, transparent);
+    mask-image: linear-gradient(to right, #000 82%, transparent);
+  }
+  .lp-hero-install-copy {
+    min-height: 32px;
+    padding: 0 12px;
+  }
+
+  /* Les cartes de modèles quittent leur panneau : sur téléphone le cadre extérieur ne faisait que
+     manger la largeur. La fiche technique (Arch / Format / Ctx) tombe : la taille et la phrase
+     suffisent pour choisir, le reste se lit dans le chat. */
+  .lp-quick-section {
+    margin-top: 44px;
+  }
+  .lp-quick-container {
+    padding: 0;
+    border: none;
+    background: none;
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .lp-quick-header {
+    margin-bottom: 14px;
+  }
+  .lp-quick-heading {
+    font-size: 22px;
+  }
+  .lp-quick-toggle {
+    min-height: 44px;
+    text-align: left;
+  }
+  .lp-quick-card {
+    padding: 14px 16px;
+  }
+  .lp-quick-card-desc {
+    margin-bottom: 8px;
+  }
+  .lp-quick-specs {
+    display: none;
+  }
+
+  .lp-section {
+    margin-top: 48px;
+  }
+  .lp-section .lp-cta-ghost {
+    min-height: 44px;
+  }
+
+  .lp-ink {
+    padding: 22px 16px;
+  }
+  .lp-sdk {
+    gap: 20px;
+  }
+  .lp-code {
+    font-size: 11.5px;
+    padding: 14px 12px;
+  }
+
+  .lp-figures {
+    gap: 20px 16px;
+    margin-top: 24px;
+  }
+  .lp-figure-value {
+    font-size: 24px;
+  }
+
+  .lp-footer {
+    margin-top: 56px;
+  }
+  .lp-footer-links {
+    gap: 0 4px;
+  }
+  .lp-footer-links a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 40px;
+    padding: 0 8px;
   }
 }
 

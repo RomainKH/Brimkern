@@ -195,7 +195,11 @@ export default function LandingClient() {
             <div className="lp-hero">
               <div className="lp-eyebrow">
                 <span className="lp-quick-kicker">WebGPU</span>
-                <span>{t('100% on-device · Private · Zero server calls', '100 % on-device · Privé · Zéro appel serveur')}</span>
+                {/* La fin tombe sur téléphone : la pastille passait sur deux lignes. */}
+                <span>
+                  {t('100% on-device · Private', '100 % on-device · Privé')}
+                  <span className="lp-hide-narrow">{t(' · Zero server calls', ' · Zéro appel serveur')}</span>
+                </span>
               </div>
               <h1 className="lp-h1">
                 {t('Powerful AI models.', 'Des modèles d’IA puissants.')}<br />
