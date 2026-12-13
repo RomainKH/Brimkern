@@ -529,6 +529,67 @@ export const GEMV_WGSL = {
 			if (tid == 0u && col < d.n) { c[col] = part[0]; }
 		}`,
 
+	// PQ2_0 natif à DEUX lignes (vérification spéculative MTP : y et la proposition en une passe).
+	// Même parcours que matmul_t_pq2_vec : chaque mot de codes déquantifié sert les deux lignes, les
+	// poids ne sont lus qu'une fois. Sans lui, m = 2 partait dans le GEMM tuilé du prefill (tuiles de
+	// 32 lignes, 30 vides) : la passe de vérification coûtait bien plus qu'un token.
+	matmul_t_pq2_vec2: `
+		struct Dims { m: u32, k: u32, n: u32, stride: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> q: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+		var<workgroup> p0: array<f32, 64>;
+		var<workgroup> p1: array<f32, 64>;
+		fn f16d(h: u32) -> f32 {
+			let s = (h >> 15u) & 1u; let e = (h >> 10u) & 0x1Fu; let m = h & 0x3FFu; var v: f32;
+			if (e == 0u) { v = f32(m) * 5.9604645e-8; } else if (e == 31u) { v = 65504.0; }
+			else { v = (1.0 + f32(m) / 1024.0) * pow(2.0, f32(e) - 15.0); }
+			return select(v, -v, s == 1u);
+		}
+		fn word2(b: u32) -> u32 {
+			let i = b >> 2u;
+			if ((b & 3u) == 0u) { return q[i]; }
+			return (q[i] >> 16u) | (q[i + 1u] << 16u);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let col = wid.y * d.stride + wid.x;
+			let tid = lid.x;
+			let nU = d.k / 16u;
+			let kv = d.k / 4u;
+			var acc0 = 0.0; var acc1 = 0.0;
+			if (col < d.n) {
+				let rowBase = col * (d.k / 128u) * 34u;
+				for (var u = tid; u < nU; u = u + 64u) {
+					let base = rowBase + (u >> 3u) * 34u;
+					let dw = q[base >> 2u];
+					let dh = select(dw & 0xFFFFu, dw >> 16u, (base & 2u) != 0u);
+					let w = word2(base + 2u + (u & 7u) * 4u);
+					let aBase = u * 4u;
+					var s0 = 0.0; var sa0 = 0.0; var s1 = 0.0; var sa1 = 0.0;
+					for (var v = 0u; v < 4u; v = v + 1u) {
+						let x = w >> (v * 8u);
+						let qv = vec4<f32>(f32(x & 3u), f32((x >> 2u) & 3u), f32((x >> 4u) & 3u), f32((x >> 6u) & 3u));
+						let a0 = a[aBase + v];
+						let a1 = a[kv + aBase + v];
+						s0 = s0 + dot(a0, qv); sa0 = sa0 + a0.x + a0.y + a0.z + a0.w;
+						s1 = s1 + dot(a1, qv); sa1 = sa1 + a1.x + a1.y + a1.z + a1.w;
+					}
+					let dd = f16d(dh);
+					acc0 = acc0 + dd * (s0 - sa0);
+					acc1 = acc1 + dd * (s1 - sa1);
+				}
+			}
+			p0[tid] = acc0; p1[tid] = acc1;
+			workgroupBarrier();
+			for (var st = 32u; st > 0u; st = st >> 1u) {
+				if (tid < st) { p0[tid] = p0[tid] + p0[tid + st]; p1[tid] = p1[tid] + p1[tid + st]; }
+				workgroupBarrier();
+			}
+			if (tid == 0u && col < d.n) { c[col] = p0[0]; c[d.n + col] = p1[0]; }
+		}`,
+
 
 	// GEMV sur des poids Q6_K NATIFS (210 o / 256 poids : ql[128], qh[64], scales int8[16], d f16).
 	// 210 n'étant pas multiple de 4, tout se lit par octet dans le tableau u32. Unité de travail d'une

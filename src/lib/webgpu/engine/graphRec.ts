@@ -124,6 +124,14 @@ export function recMatmulKq(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[], a:
 		trash.push(dims, out);
 		return out;
 	}
+	if (m === 2 && w.kq === 'PQ2_0' && this.pq2Vec2Ok) {
+		const g = this.gemvGrid(n);
+		const out = this.storage(2 * n * 4);
+		const dims = this.uniform([2, k, n, g.stride]);
+		this.recordPass(enc, 'matmul_t_pq2_vec2', [dims, a, w.buf, out], g.grid);
+		trash.push(dims, out);
+		return out;
+	}
 	if (w.kq === 'PQ2_0' && this.pq2GemmOk && k % 128 === 0) {
 		const out = this.storage(m * n * 4);
 		const dims = this.uniform([m, k, n]);

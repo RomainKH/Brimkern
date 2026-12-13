@@ -267,6 +267,9 @@ export class WebGpuEngine {
 	// Sa version v2 (matmul_t_pq2_shared2, tuile 64×128 de matmul_t_q8_shared2) dès m ≥ 64 : gate
 	// propre, kill-switch ?pq2gemm2=0 → la tuile 32×64 ci-dessus.
 	pq2Gemm2Ok = true;
+	// GEMV PQ2_0 à deux lignes (matmul_t_pq2_vec2, vérification MTP de Bonsai) : gate selfValidate
+	// contre le CPU, repli = le GEMM tuilé (ou l'int8), kill-switch ?pq2vec2=0 (bras témoin).
+	pq2Vec2Ok = true;
 	// Interpolation d'images RIFE (video/rife.ts) : gate posé par selfValidate (chaque brique contre sa
 	// référence CPU), ou forcé par ?rife=0 → clips sans interpolation (16 frames, comme avant).
 	rifeOk = true;
@@ -533,6 +536,10 @@ export class WebGpuEngine {
 			if (urlFlag('pq2gemm2') === '0') {
 				this.pq2Gemm2Ok = false;
 				console.warn('[webgpu] GEMM PQ2_0 v2 COUPÉ par ?pq2gemm2=0 : tuile 32×64 au prefill');
+			}
+			if (urlFlag('pq2vec2') === '0') {
+				this.pq2Vec2Ok = false;
+				console.warn('[webgpu] GEMV PQ2_0 à deux lignes COUPÉ par ?pq2vec2=0 : m = 2 par le GEMM tuilé');
 			}
 			if (urlFlag('pq2head') === '0') {
 				this.pq2HeadOk = false;

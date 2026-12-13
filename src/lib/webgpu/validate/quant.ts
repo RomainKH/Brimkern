@@ -225,6 +225,10 @@ export async function checkPq2(eng: WebGpuEngine, kit: Kit): Promise<boolean> {
 	// tuilé le temps du test, il passerait sur le nouveau chemin sans le dire (règle 2). Le GEMM
 	// tuilé a son propre gate juste après.
 	const pq2GemmWanted = eng.pq2GemmOk;
+	// Idem pour le GEMV à deux lignes : le cas m = 2 du GEMM tuilé passerait par lui. Coupé pendant
+	// les tests natifs et GEMM, testé seul à la fin.
+	const pq2Vec2Wanted = eng.pq2Vec2Ok;
+	eng.pq2Vec2Ok = false;
 	const pq2Case = async (m: number, k: number, n: number, tol: number): Promise<string | null> => {
 		const G = globalThis as any;
 		const relK = (x: Float32Array, y: Float32Array) => { let mx = 0; for (const v of y) mx = Math.max(mx, Math.abs(v)); return x.length === y.length && x.every((v, i) => Math.abs(v - y[i]) <= tol * (mx + 1)); };
@@ -315,6 +319,21 @@ export async function checkPq2(eng: WebGpuEngine, kit: Kit): Promise<boolean> {
 		} catch (e) { bad = String(e); }
 		if (bad) { eng.pq2Gemm2Ok = false; console.error(`[selfValidate] GEMM PQ2_0 v2 KO (${bad}) : tuile 32×64 au prefill.`); }
 		else console.log('[selfValidate] GEMM PQ2_0 v2 OK (tuile 64×128)');
+	}
+	// GEMV PQ2_0 à deux lignes (vérification MTP) : k du 27B (5 120, 6 144, 17 408) et du 4B (2 560),
+	// lignes de 102 o (k = 384 : codes qui commencent à 2 modulo 4), n non multiple de 64 et au-delà
+	// d'une foulée de grille (n = 130).
+	eng.pq2Vec2Ok = pq2Vec2Wanted && eng.pq2NativeOk;
+	if (eng.pq2Vec2Ok) {
+		let bad: string | null = null;
+		try {
+			for (const [m, k, n] of [[2, 5120, 37], [2, 17408, 9], [2, 6144, 13], [2, 384, 67], [2, 2560, 130]]) {
+				bad = await pq2Case(m, k, n, 2e-3);
+				if (bad) break;
+			}
+		} catch (e) { bad = String(e); }
+		if (bad) { eng.pq2Vec2Ok = false; console.error(`[selfValidate] GEMV PQ2_0 à deux lignes KO (${bad}) : m = 2 par le GEMM tuilé.`); }
+		else console.log('[selfValidate] GEMV PQ2_0 à deux lignes OK (vérification MTP)');
 	}
 	return true;
 }
