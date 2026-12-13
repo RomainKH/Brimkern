@@ -229,6 +229,10 @@ export async function checkPq2(eng: WebGpuEngine, kit: Kit): Promise<boolean> {
 	// les tests natifs et GEMM, testé seul à la fin.
 	const pq2Vec2Wanted = eng.pq2Vec2Ok;
 	eng.pq2Vec2Ok = false;
+	// Et pour le GEMV tuilé en registres : les cas m = 1 du gate natif visent matmul_t_pq2_vec (son
+	// repli). Coupé ici, testé seul à la fin.
+	const pq2RtWanted = eng.pq2RtOk;
+	eng.pq2RtOk = false;
 	const pq2Case = async (m: number, k: number, n: number, tol: number): Promise<string | null> => {
 		const G = globalThis as any;
 		const relK = (x: Float32Array, y: Float32Array) => { let mx = 0; for (const v of y) mx = Math.max(mx, Math.abs(v)); return x.length === y.length && x.every((v, i) => Math.abs(v - y[i]) <= tol * (mx + 1)); };
@@ -334,6 +338,23 @@ export async function checkPq2(eng: WebGpuEngine, kit: Kit): Promise<boolean> {
 		} catch (e) { bad = String(e); }
 		if (bad) { eng.pq2Vec2Ok = false; console.error(`[selfValidate] GEMV PQ2_0 à deux lignes KO (${bad}) : m = 2 par le GEMM tuilé.`); }
 		else console.log('[selfValidate] GEMV PQ2_0 à deux lignes OK (vérification MTP)');
+	}
+	// GEMV PQ2_0 tuilé en registres (décodage, 8 lignes par workgroup) : k du 27B (5 120, 6 144,
+	// 17 408) et du 4B (2 560 : 20 blocs, pas un multiple de 8) ; n non multiple de 8 (dernières
+	// lignes du workgroup bornées) ; k = 384 et k = 128 → lignes de 102 et 34 o, qui commencent à 2
+	// modulo 4 une sur deux (deux parités dans un même workgroup) ; k = 128, n = 262 153 → plus de
+	// 32 768 workgroups, grille en deux dimensions (foulée de gemvGrid).
+	eng.pq2RtOk = pq2RtWanted && eng.pq2NativeOk;
+	if (eng.pq2RtOk) {
+		let bad: string | null = null;
+		try {
+			for (const [m, k, n] of [[1, 5120, 37], [1, 17408, 9], [1, 6144, 16], [1, 2560, 130], [1, 384, 67], [1, 128, 262153]]) {
+				bad = await pq2Case(m, k, n, 2e-3);
+				if (bad) break;
+			}
+		} catch (e) { bad = String(e); }
+		if (bad) { eng.pq2RtOk = false; console.error(`[selfValidate] GEMV PQ2_0 tuilé KO (${bad}) : décodage par matmul_t_pq2_vec.`); }
+		else console.log('[selfValidate] GEMV PQ2_0 tuilé OK (décodage, 8 lignes par workgroup)');
 	}
 	return true;
 }

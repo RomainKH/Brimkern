@@ -6,7 +6,7 @@
 // L'import de la classe en valeur (constantes statiques) est circulaire mais ne sert qu'à l'appel.
 
 import { WG } from '../limits';
-import { GEMV_RT_MAX, gemvRtName, gemvRtCols } from '../wgsl/gemv';
+import { GEMV_RT_MAX, gemvRtName, gemvRtCols, pq2RtName, PQ2_RT_COLS } from '../wgsl/gemv';
 import { WebGpuEngine } from '../kernels';
 import type { LayerCfg } from '../kernels';
 
@@ -92,6 +92,15 @@ export function recMatmulQ8(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[], a:
 // le GEMM int8 tuilé — le prefill est borné par le calcul, pas par la lecture des poids, et un
 // GEMM K-quant tuilé propre reste à écrire (ROADMAP).
 export function recMatmulKq(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[], a: GPUAny, w: { kq: 'Q4_K' | 'Q6_K' | 'PQ2_0'; buf: GPUAny }, m: number, k: number, n: number): GPUAny {
+	if (m === 1 && w.kq === 'PQ2_0' && this.pq2RtOk) {
+		// Décodage PQ2_0 : PQ2_RT_COLS lignes par workgroup, activations lues une fois (§ 34.2 ter).
+		const g = this.gemvGrid(Math.ceil(n / PQ2_RT_COLS));
+		const out = this.storage(n * 4);
+		const dims = this.uniform([1, k, n, g.stride]);
+		this.recordPass(enc, pq2RtName(1, PQ2_RT_COLS), [dims, a, w.buf, out], g.grid);
+		trash.push(dims, out);
+		return out;
+	}
 	if (m === 1) {
 		const g = this.gemvGrid(n);
 		const out = this.storage(n * 4);
