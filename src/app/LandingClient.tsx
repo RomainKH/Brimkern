@@ -240,6 +240,8 @@ export default function LandingClient() {
             <p className="lp-hero-install-note">
               <span>macOS & Linux</span>
               <span aria-hidden="true"> · </span>
+              <Link href={`${href('/docs/cli')}#install`}>{t('Windows (beta)', 'Windows (bêta)')}</Link>
+              <span aria-hidden="true"> · </span>
               <Link href={href('/cli')}>{t('CLI guide', 'Guide CLI')}</Link>
               <span aria-hidden="true"> · </span>
               <span>{t('Or open in browser', 'Ou ouvrir dans le navigateur')}</span>

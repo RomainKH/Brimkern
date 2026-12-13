@@ -36,7 +36,7 @@ It reads single-file **GGUFs** directly from the Hugging Face Hub, as well as **
 Run lightweight local models directly from your terminal using WebGPU hardware acceleration:
 
 ```bash
-# Install the CLI
+# Install the CLI (macOS, Linux)
 curl -fsSL https://brimkern.com/install.sh | bash
 
 # Interactive REPL session
@@ -46,8 +46,15 @@ brimkern chat
 cat main.rs | brimkern "Review this code for memory safety"
 ```
 
+On Windows (beta, not yet confirmed on a real graphics card), in PowerShell with Node.js 20+ and git:
+
+```powershell
+irm https://brimkern.com/install.ps1 | iex
+brimkern gpu    # the GPU the engine sees: adapter, shader-f16, subgroups, buffer limits
+```
+
 Features:
-- Fast startup via Google Dawn native engine (or headless Chromium fallback).
+- Fast startup via Google Dawn native engine (or headless Chromium fallback): Metal on macOS, Vulkan on Linux, D3D12 on Windows.
 - Multi-mode support: `/mode [code|plan|review|auto]`.
 - Native reasoning tokens (`/think [off|auto|deep]`).
 - Persistent local range cache in `~/.cache/brimkern/ranges/`.

@@ -201,12 +201,20 @@ export default function CliDocsClient() {
       <CopySnippet text="curl -fsSL https://brimkern.com/install.sh | bash" label={t('Copy the install command', 'Copier la commande d’installation')} />
       <P>
         {t(
-          'Then run brimkern chat in any project folder. The GPU is used directly: Metal on macOS, Vulkan on Linux. The first launch downloads the default model once (2.53 GB); the next launches read it from ~/.cache/brimkern (measured on the 491 MB model: 35.4 s the first time, 3.4 s the second).',
-          'Lancez ensuite brimkern chat dans n’importe quel dossier de projet. Le GPU est utilisé directement : Metal sur macOS, Vulkan sur Linux. Le premier lancement télécharge le modèle par défaut une fois (2,53 Go) ; les suivants le relisent depuis ~/.cache/brimkern (mesuré sur le modèle de 491 Mo : 35,4 s la première fois, 3,4 s la seconde).'
+          'On Windows (beta), in PowerShell, with Node.js 20+ and git (winget install Git.Git OpenJS.NodeJS.LTS): the same steps, into ~\\.brimkern, with a brimkern command added to your PATH. Windows support is new and has not yet been confirmed on a real graphics card; if it fails, the output of brimkern gpu says what the engine sees.',
+          'Sous Windows (bêta), dans PowerShell, avec Node.js 20+ et git (winget install Git.Git OpenJS.NodeJS.LTS) : les mêmes étapes, dans ~\\.brimkern, avec une commande brimkern ajoutée au PATH. La prise en charge de Windows est récente et n’a pas encore été confirmée sur une vraie carte graphique ; si elle échoue, la sortie de brimkern gpu dit ce que le moteur voit.'
+        )}
+      </P>
+      <CopySnippet text="irm https://brimkern.com/install.ps1 | iex" label={t('Copy the Windows install command', 'Copier la commande d’installation Windows')} />
+      <P>
+        {t(
+          'Then run brimkern chat in any project folder. The GPU is used directly: Metal on macOS, Vulkan on Linux, D3D12 on Windows. The first launch downloads the default model once (2.53 GB); the next launches read it from ~/.cache/brimkern (measured on the 491 MB model: 35.4 s the first time, 3.4 s the second).',
+          'Lancez ensuite brimkern chat dans n’importe quel dossier de projet. Le GPU est utilisé directement : Metal sur macOS, Vulkan sur Linux, D3D12 sous Windows. Le premier lancement télécharge le modèle par défaut une fois (2,53 Go) ; les suivants le relisent depuis ~/.cache/brimkern (mesuré sur le modèle de 491 Mo : 35,4 s la première fois, 3,4 s la seconde).'
         )}
       </P>
       <P>
         {t('Uninstall: ', 'Désinstaller : ')}<code>rm -rf ~/.brimkern ~/.local/bin/brimkern</code>
+        {t(' · on Windows: ', ' · sous Windows : ')}<code>Remove-Item -Recurse -Force ~\.brimkern, ~\.local\bin\brimkern.cmd</code>
       </P>
 
       {/* ── LE REPL ───────────────────────────────────────────────────────────────────────── */}
@@ -332,13 +340,15 @@ export default function CliDocsClient() {
       <Param name="--raw" type="flag">{t('Model text only on stdout: no header, timing or colours.', 'Seulement le texte du modèle sur stdout : ni en-tête, ni temps, ni couleurs.')}</Param>
       <Param name="--native · --chromium" type="flag">{t('Forces the in-process Dawn engine, or the headless Chromium one (used automatically for GGUF).', 'Force le moteur Dawn in-process, ou Chromium headless (utilisé automatiquement pour les GGUF).')}</Param>
       <Param name="chat" type="command">{t('Starts the multi-turn REPL.', 'Lance le REPL multi-tours.')}</Param>
+      <Param name="gpu" type="command">{t('Shows the GPU the engine sees: adapter, shader-f16, subgroups, buffer limits. The first thing to send when a machine misbehaves.', 'Affiche le GPU que voit le moteur : adaptateur, shader-f16, subgroups, limites des tampons. La première chose à envoyer quand une machine se comporte mal.')}</Param>
+      <Param name="BRIMKERN_GPU_BACKEND · BRIMKERN_GPU_ADAPTER" type="env">{t('The engine asks for the most powerful GPU, so a desktop’s graphics card wins over the processor’s integrated one. These force a Dawn backend (vulkan, d3d12, metal) or an adapter whose name contains the given text (for example Radeon).', 'Le moteur demande le GPU le plus puissant : la carte graphique d’un PC de bureau passe devant celle intégrée au processeur. Ces variables forcent un backend Dawn (vulkan, d3d12, metal) ou un adaptateur dont le nom contient le texte donné (par exemple Radeon).')}</Param>
 
       {/* ── SOUS LE CAPOT ─────────────────────────────────────────────────────────────────── */}
       <H2 id="engine" n="08">{t('Under the hood', 'Sous le capot')}</H2>
       <div className={s.points}>
         <div className={s.point}>
           <p className={s.pointTitle}>{t('Hand-written WGSL', 'WGSL écrit à la main')}</p>
-          <p className={s.pointText}>{t('The compute shaders of the browser engine, compiled by the platform WebGPU driver: Metal on macOS, Vulkan on Linux.', 'Les compute shaders du moteur navigateur, compilés par le pilote WebGPU de la plateforme : Metal sur macOS, Vulkan sur Linux.')}</p>
+          <p className={s.pointText}>{t('The compute shaders of the browser engine, compiled by the platform WebGPU driver: Metal on macOS, Vulkan on Linux, D3D12 on Windows.', 'Les compute shaders du moteur navigateur, compilés par le pilote WebGPU de la plateforme : Metal sur macOS, Vulkan sur Linux, D3D12 sous Windows.')}</p>
         </div>
         <div className={s.point}>
           <p className={s.pointTitle}>{t('Native Dawn', 'Dawn natif')}</p>

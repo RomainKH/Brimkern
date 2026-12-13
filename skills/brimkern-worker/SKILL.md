@@ -27,6 +27,7 @@ no command, so `npx brimkern` does not work):
 
 ```bash
 curl -fsSL https://brimkern.com/install.sh | bash   # puts `brimkern` in ~/.local/bin
+# Windows (beta), PowerShell: irm https://brimkern.com/install.ps1 | iex
 ```
 
 Inside the Brimkern repository, `node bin/brimkern.mjs` works the same way. The first run

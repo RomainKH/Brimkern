@@ -262,13 +262,15 @@ export default function CliLanding() {
               <span className={s.heroInstallTitle}>
                 {t('Install in one command', 'Installer en une commande')}
               </span>
-              <span className={s.heroInstallBadge}>macOS · Linux · WebGPU</span>
+              <span className={s.heroInstallBadge}>macOS · Linux · Windows β</span>
             </div>
             <CopyLine text="curl -fsSL https://brimkern.com/install.sh | bash" />
             <div className={s.heroInstallMeta}>
               <span>{t('Then run:', 'Puis lancez :')} <code>brimkern chat</code></span>
               <span className={s.heroInstallSep}>·</span>
               <span>{t('Update:', 'Mise à jour :')} <code>brimkern update</code></span>
+              <span className={s.heroInstallSep}>·</span>
+              <span>{t('Windows (beta, PowerShell):', 'Windows (bêta, PowerShell) :')} <code>irm https://brimkern.com/install.ps1 | iex</code></span>
               <span className={s.heroInstallSep}>·</span>
               <Link href={href('/docs/cli')} className={s.heroInstallLink}>
                 {t('All options & docs →', 'Options & documentation →')}
