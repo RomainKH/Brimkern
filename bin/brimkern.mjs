@@ -102,6 +102,7 @@ const PRESET_CLI_MODELS = {
     formatLabel: 'BRIK int4',
     runtime: t('WebGPU (native Dawn)', 'WebGPU (Natif Dawn)'),
     size: t('2.53 GB', '2,53 Go'),
+    needGB: 3.5, // mémoire GPU estimée (poids + cache + tampons), cf. modelFit
     badge: t('Recommended', 'Recommandé'),
     qwen3Think: true,
     ...CODE_SAMPLING,
@@ -122,10 +123,32 @@ const PRESET_CLI_MODELS = {
     ...CODE_SAMPLING,
     runtime: t('WebGPU (native Dawn)', 'WebGPU (Natif Dawn)'),
     size: t('2.61 GB', '2,61 Go'),
+    needGB: 3.5,
     badge: t('SSM Hybrid', 'Hybride SSM'),
     defaultSystem: 'You are Brimkern Super Coder, a specialized AI coding engineer. Generate accurate, concise, and clean code.',
     desc: t('Qwen 3.5 hybrid (Gated DeltaNet + attention), always reasons before answering: 145/202 on our five code suites, better than coder at bug fixing (26/41 vs 21/41).',
       'Hybride Qwen 3.5 (Gated DeltaNet + attention), réfléchit toujours avant de répondre : 145/202 sur nos cinq suites de code, meilleur que coder en réparation de bug (26/41 contre 21/41).'),
+  },
+  'bonsai': {
+    name: 'Ternary Bonsai 2.5 27B (GGUF PQ2_0, MTP)',
+    shortName: 'Ternary Bonsai 2.5 27B',
+    url: 'https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/28a7093cc25bc151cc2b284c5570f12ce343fdcf/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf',
+    format: 'gguf',
+    formatLabel: 'GGUF PQ2_0',
+    // Qwen 3.8 27B dense en poids ternaires (PQ2_0, ~2,1 bits) avec sa couche MTP : le SDK la prend
+    // d'office sur le fichier -mtp (×1,19, mêmes jetons que le glouton, docs/ROADMAP.md § 34.2 ter).
+    // Mesuré SANS réflexion (HumanEval-41 glouton : 38/41, § C6) : le gabarit Qwen 3.5 ouvre <think>,
+    // « /no_think » le ferme, comme coder-max.
+    engine: 'native',
+    noThink: true,
+    ...CODE_SAMPLING,
+    runtime: t('WebGPU (native Dawn)', 'WebGPU (Natif Dawn)'),
+    size: t('7.49 GB', '7,49 Go'),
+    needGB: 9,
+    badge: t('Ternary · 27B', 'Ternaire · 27B'),
+    defaultSystem: 'You are Brimkern Code, an expert software engineer. Answer the question asked, with correct code and concise explanations. Format code blocks using markdown.',
+    desc: t('A dense 27B model in ternary weights (about 2 bits each), based on Qwen 3.8: 38/41 on HumanEval without reasoning (coder: 35/41). Slower than coder; needs about 9 GB of GPU memory.',
+      'Un modèle dense de 27B en poids ternaires (environ 2 bits chacun), basé sur Qwen 3.8 : 38/41 sur HumanEval sans réflexion (coder : 35/41). Plus lent que coder ; demande environ 9 Go de mémoire GPU.'),
   },
   'coder-max': {
     name: 'Qwen 3.6 35B-A3B Coder REAP (GGUF)',
@@ -143,6 +166,7 @@ const PRESET_CLI_MODELS = {
     minMemGB: 20,
     runtime: t('WebGPU (native Dawn)', 'WebGPU (Natif Dawn)'),
     size: t('11.4 GB', '11,4 Go'),
+    needGB: 13.5,
     badge: t('MoE · 20 GB+ RAM', 'MoE · 20 Go+ de RAM'),
     defaultSystem: 'You are Brimkern Code, an expert software engineer. Answer the question asked, with correct code and concise explanations. Format code blocks using markdown.',
     // Chiffres : matrice à cinq suites du 2026-09-25 (scripts/bench-code.mjs, docs/ROADMAP.md § 20).
@@ -1725,6 +1749,11 @@ async function printGpuInfo() {
       }
     }
   }
+  // Mémoire que les presets comparent à leurs besoins (modelFit) : on voit ici ce qui a été détecté.
+  const mem = detectGpuMemory();
+  console.log(`\n  ${t('Memory for models:', 'Mémoire pour les modèles :')} ${mem ? `${C.green}${fmtGb(mem.gb)} ${t('GB', 'Go')}${C.reset} ${C.dim}(${mem.name}, ${mem.source})${C.reset}` : `${C.dim}${t('not detected (no model is ruled out)', 'non détectée (aucun modèle écarté)')}${C.reset}`}`);
+  const tooBig = Object.keys(PRESET_CLI_MODELS).map((k) => [k, modelFit(k)]).filter(([, why]) => why);
+  for (const [k, why] of tooBig) console.log(`  ${C.red}✗ ${k}${C.reset} ${C.dim}${why}${C.reset}`);
   console.log('');
 }
 
@@ -2204,6 +2233,73 @@ async function resolveHubModel(input) {
   return { url: target.url, displayName: `${parsed.id} · ${target.path}` };
 }
 
+// ── Le modèle tient-il sur cette machine ? (2026-12-13) ─────────────────────────────
+// WebGPU ne donne pas la mémoire de la carte : on la lit au système. Mac (Apple Silicon) : mémoire
+// unifiée = la RAM. NVIDIA : nvidia-smi. Windows sans nvidia-smi (AMD, Intel) : le registre
+// (HardwareInformation.qwMemorySize, 64 bits — Win32_VideoController.AdapterRAM plafonne à 4 Go).
+// Linux AMD : /sys/class/drm. Moins de 2 Go « dédiés » = GPU intégré, qui puise dans la RAM : on
+// compte la moitié de la RAM. Détection impossible → null, et on n'écarte RIEN sur cette base.
+let gpuMemCache;
+function detectGpuMemory() {
+  if (gpuMemCache !== undefined) return gpuMemCache;
+  const ram = totalmem() / 2 ** 30;
+  const run = (cmd, args) => { try { return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000, windowsHide: true }); } catch { return ''; } };
+  let r = null;
+  // Réglage manuel (détection fausse, ou test) : BRIMKERN_GPU_MEMORY=12 → une carte de 12 Go.
+  const forced = Number(process.env.BRIMKERN_GPU_MEMORY);
+  if (forced > 0) return (gpuMemCache = { kind: 'discrete', gb: forced, name: 'GPU', source: 'BRIMKERN_GPU_MEMORY' });
+  if (process.platform === 'darwin') {
+    r = { kind: 'unified', gb: ram, name: t('unified memory', 'mémoire unifiée'), source: 'os.totalmem' };
+  } else {
+    const smi = run('nvidia-smi', ['--query-gpu=name,memory.total', '--format=csv,noheader,nounits']);
+    for (const line of smi.split('\n')) {
+      const m = line.match(/^(.*),\s*(\d+)\s*$/);
+      if (m && (!r || Number(m[2]) / 1024 > r.gb)) r = { kind: 'discrete', gb: Number(m[2]) / 1024, name: m[1].trim(), source: 'nvidia-smi' };
+    }
+    if (!r && process.platform === 'win32') {
+      const out = run('reg', ['query', 'HKLM\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}', '/s', '/v', 'HardwareInformation.qwMemorySize']);
+      for (const m of out.matchAll(/REG_QWORD\s+0x([0-9a-f]+)/gi)) {
+        const gb = Number(BigInt('0x' + m[1])) / 2 ** 30;
+        if (!r || gb > r.gb) r = { kind: 'discrete', gb, name: 'GPU', source: t('registry', 'registre') };
+      }
+    }
+    if (!r && process.platform === 'linux') {
+      try {
+        for (const card of readdirSync('/sys/class/drm')) {
+          const f = `/sys/class/drm/${card}/device/mem_info_vram_total`;
+          if (!/^card\d+$/.test(card) || !existsSync(f)) continue;
+          const gb = Number(readFileSync(f, 'utf8').trim()) / 2 ** 30;
+          if (!r || gb > r.gb) r = { kind: 'discrete', gb, name: 'GPU', source: 'sysfs' };
+        }
+      } catch { /* pas de sysfs DRM */ }
+    }
+    if (r && r.gb < 2) r = { kind: 'shared', gb: ram / 2, name: t('integrated GPU (shared memory)', 'GPU intégré (mémoire partagée)'), source: r.source };
+  }
+  return (gpuMemCache = r);
+}
+
+// Raison pour laquelle un preset ne tiendra pas ici, ou null (il tient, ou on ne sait pas). needGB
+// est une ESTIMATION (poids + cache + tampons) ; minMemGB, une mesure (coder-max). En mémoire unifiée,
+// l'OS et les applications prennent leur part : ×1,5. BRIMKERN_IGNORE_RAM=1 passe outre.
+const fmtGb = (gb) => (gb >= 10 ? gb.toFixed(0) : gb.toFixed(1).replace(/\.0$/, '')).replace('.', t('.', ','));
+function modelFit(key) {
+  const m = PRESET_CLI_MODELS[key];
+  if (!m || process.env.BRIMKERN_IGNORE_RAM === '1') return null;
+  const ram = totalmem() / 2 ** 30;
+  const gpu = detectGpuMemory();
+  if (m.minMemGB && ram < m.minMemGB) {
+    return t(`needs ${m.minMemGB} GB of memory or more (this machine: ${fmtGb(ram)} GB)`, `demande ${m.minMemGB} Go de mémoire ou plus (cette machine : ${fmtGb(ram)} Go)`);
+  }
+  if (!m.needGB || !gpu) return null;
+  if (gpu.kind === 'unified' && ram < m.needGB * 1.5) {
+    return t(`needs about ${fmtGb(m.needGB * 1.5)} GB of memory (this machine: ${fmtGb(ram)} GB)`, `demande environ ${fmtGb(m.needGB * 1.5)} Go de mémoire (cette machine : ${fmtGb(ram)} Go)`);
+  }
+  if (gpu.kind !== 'unified' && gpu.gb < m.needGB) {
+    return t(`needs about ${fmtGb(m.needGB)} GB of GPU memory (${gpu.name}: ${fmtGb(gpu.gb)} GB)`, `demande environ ${fmtGb(m.needGB)} Go de mémoire GPU (${gpu.name} : ${fmtGb(gpu.gb)} Go)`);
+  }
+  return null;
+}
+
 // ── Fabrique unifiée de moteur CLI ───────────────────────────────────────────────────
 async function createCliEngine(options = {}) {
   options = { ...options, model: resolveModelKey(options.model) };
@@ -2220,10 +2316,11 @@ async function createCliEngine(options = {}) {
   MODEL_OPENS_THINK = !!PRESET_CLI_MODELS[options.model]?.opensThink;
   // Garde mémoire : un modèle trop gros pour la machine la fait swapper jusqu'au blocage (un 7B a
   // déjà planté un Mac de test). BRIMKERN_IGNORE_RAM=1 passe outre, à ses risques.
-  const minMem = PRESET_CLI_MODELS[options.model]?.minMemGB;
-  if (minMem && totalmem() / 2 ** 30 < minMem && process.env.BRIMKERN_IGNORE_RAM !== '1') {
-    throw new Error(t(`"${options.model}" needs ${minMem} GB of memory or more (this machine: ${(totalmem() / 2 ** 30).toFixed(0)} GB). Use "coder" instead, or BRIMKERN_IGNORE_RAM=1 to force it.`,
-      `« ${options.model} » demande ${minMem} Go de mémoire ou plus (cette machine : ${(totalmem() / 2 ** 30).toFixed(0)} Go). Prenez « coder », ou BRIMKERN_IGNORE_RAM=1 pour forcer.`));
+  // (Mémoire de la carte comprise depuis le 2026-12-13 : cf. modelFit.)
+  const tooBig = modelFit(options.model);
+  if (tooBig) {
+    throw new Error(t(`"${options.model}" ${tooBig}. Use "coder" instead, or BRIMKERN_IGNORE_RAM=1 to force it.`,
+      `« ${options.model} » ${tooBig}. Prenez « coder », ou BRIMKERN_IGNORE_RAM=1 pour forcer.`));
   }
   const forceChromium = !!options.chromium || !!options.headless || process.env.BRIMKERN_FORCE_CHROMIUM === '1';
   const forceNative = !!options.native || process.env.BRIMKERN_FORCE_NATIVE === '1';
@@ -2553,7 +2650,9 @@ ${Object.entries(PRESET_CLI_MODELS).map(([key, m]) => `  ${C.cyan}${key.padEnd(8
 function printModels() {
   console.log(`\n${C.boldRed}${t('Models available in the Brimkern CLI:', 'Modèles disponibles pour la CLI Brimkern :')}${C.reset}\n`);
   for (const [key, m] of Object.entries(PRESET_CLI_MODELS)) {
-    console.log(`  ${C.bold}${C.cyan}${key.padEnd(12)}${C.reset} ${C.bold}${m.name}${C.reset} [${C.yellow}${m.size}${C.reset}]`);
+    const tooBig = modelFit(key);
+    console.log(`  ${C.bold}${C.cyan}${key.padEnd(12)}${C.reset} ${C.bold}${m.name}${C.reset} [${C.yellow}${m.size}${C.reset}]${tooBig ? ` ${C.red}✗ ${t('too big here', 'trop gros ici')}${C.reset}` : ''}`);
+    if (tooBig) console.log(`               ${C.red}${tooBig}${C.reset}`);
     console.log(`               ${C.gray}${m.desc}${C.reset}`);
     console.log(`               ${C.dim}URL${t(':', ' :')} ${m.url}${C.reset}\n`);
   }
@@ -2697,6 +2796,8 @@ async function selectModelInteractive(currentModelKey) {
     return null;
   }
 
+  // Ceux qui tiennent d'abord ; les autres restent visibles, grisés et non sélectionnables, avec la
+  // raison (quelqu'un qui a lu la doc de coder-max doit voir pourquoi il ne l'a pas).
   const items = Object.entries(PRESET_CLI_MODELS).map(([key, m]) => ({
     key,
     name: m.shortName,
@@ -2705,7 +2806,9 @@ async function selectModelInteractive(currentModelKey) {
     runtime: m.runtime,
     badge: m.badge,
     desc: m.desc,
-  }));
+    blocked: modelFit(key),
+  })).sort((a, b) => (a.blocked ? 1 : 0) - (b.blocked ? 1 : 0));
+  let notice = '';
 
   if (!items.some((it) => it.key === currentModelKey) && currentModelKey) {
     items.unshift({
@@ -2764,6 +2867,11 @@ async function selectModelInteractive(currentModelKey) {
       const formatBadge = `${C.darkGray}[${C.reset}${C.sand}${item.format.padEnd(10)}${C.reset}${C.darkGray}]${C.reset}`;
       const activeBadge = isActive ? ` ${C.boldGreen}● ${t('active', 'actif')}${C.reset}` : '';
 
+      if (item.blocked) {
+        // Grisé d'un bloc : la ligne entière dit « pas ici », la raison est dans la fiche.
+        lines.push(`  ${pointer} ${C.dim}${item.key.padEnd(11)} ${item.name.padEnd(30)} [${item.format.padEnd(10)}] ${item.size.padStart(7)}  ✗ ${t('too big here', 'trop gros ici')}${C.reset}`);
+        return;
+      }
       lines.push(`  ${pointer} ${keyFormatted} ${nameFormatted} ${formatBadge} ${sizeFormatted}${activeBadge}`);
     });
 
@@ -2780,7 +2888,10 @@ async function selectModelInteractive(currentModelKey) {
       `${C.bold}${t('Architecture:', 'Architecture :')}${C.reset} ${C.yellow}${cur.name}${C.reset}  ${C.dim}·${C.reset}  ${C.bold}${t('Size:', 'Taille :')}${C.reset} ${C.yellow}${cur.size}${C.reset}  ${C.dim}·${C.reset}  ${C.cyan}[${cur.badge}]${C.reset}`,
       `${C.gray}${cur.desc}${C.reset}`,
       `${C.bold}${t('Format:', 'Format :')}${C.reset} ${C.sand}${cur.format}${C.reset}  ${C.dim}·${C.reset}  ${C.bold}${t('Engine:', 'Moteur :')}${C.reset} ${C.green}${cur.runtime}${C.reset}`,
-      `${C.dim}${t('Command:', 'Commande :')} /model ${cur.key}${C.reset}`,
+      cur.blocked
+        ? `${C.red}✗ ${t('Not on this machine:', 'Pas sur cette machine :')} ${cur.blocked}.${C.reset} ${C.dim}BRIMKERN_IGNORE_RAM=1 ${t('forces it.', 'pour forcer.')}${C.reset}`
+        : `${C.dim}${t('Command:', 'Commande :')} /model ${cur.key}${C.reset}`,
+      ...(notice ? [`${C.yellow}${notice}${C.reset}`] : []),
     ], { indent: '  ', width: terminalCols }));
 
     return lines.join('\n') + '\n';
@@ -2880,6 +2991,12 @@ async function selectModelInteractive(currentModelKey) {
 
       // Validation
       if (key.name === 'return' || key.name === 'enter') {
+        if (items[selectedIndex].blocked) {
+          notice = t('This model does not fit on this machine: pick another one.', 'Ce modèle ne tient pas sur cette machine : choisissez-en un autre.');
+          redraw();
+          notice = '';
+          return;
+        }
         cleanup();
         resolve(items[selectedIndex]);
         return;
@@ -3222,6 +3339,13 @@ ${C.bold}${t('Brimkern session stats:', 'Statistiques de session Brimkern :')}${
           resumeAndPrompt();
           return;
         }
+      }
+      // AVANT de fermer le moteur actif : un refus après close() laissait la session sans modèle.
+      const tooBig = modelFit(targetModel);
+      if (tooBig) {
+        console.log(`${C.red}✗ ${t(`"${targetModel}" ${tooBig}. BRIMKERN_IGNORE_RAM=1 forces it.`, `« ${targetModel} » ${tooBig}. BRIMKERN_IGNORE_RAM=1 pour forcer.`)}${C.reset}\n`);
+        resumeAndPrompt();
+        return;
       }
       process.stderr.write(`${C.dim}▸ ${t(`Switching model to ${targetModel}...`, `Changement de modèle vers ${targetModel}...`)}${C.reset}`);
       await engine.close();
