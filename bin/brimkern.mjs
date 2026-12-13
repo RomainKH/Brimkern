@@ -1964,10 +1964,23 @@ class BrimkernChromiumEngine {
     this.page = await this.browserCtx.newPage();
     this.currentOnProgress = onProgress;
     await this.ensureBridges();
-    // Les lignes [selfValidate] du moteur, qui restaient muettes dans la page.
+    // Les lignes [selfValidate] du moteur, qui restaient muettes dans la page. Avec BRIMKERN_FLAGS,
+    // tous ses avertissements balisés « [...] », et les mesures ?timing=1 agrégées en fin de réponse
+    // (une ligne par token et par segment, illisibles telles quelles).
+    this.timings = new Map();
     this.page.on('console', (msg) => {
       const text = msg.text();
-      if (text.startsWith('[selfValidate]') && (msg.type() === 'error' || msg.type() === 'warning')) process.stderr.write(`${C.dim}${text}${C.reset}\n`);
+      const loud = msg.type() === 'error' || msg.type() === 'warning';
+      if (loud && (text.startsWith('[selfValidate]') || (process.env.BRIMKERN_FLAGS && text.startsWith('[')))) {
+        process.stderr.write(`${C.dim}${text}${C.reset}\n`);
+        return;
+      }
+      const m = /^\[(timing[^\]]*)\] (.+) ([\d.]+) ms$/.exec(text);
+      if (m) {
+        const k = `[${m[1]}] ${m[2]}`;
+        if (!this.timings.has(k)) this.timings.set(k, []);
+        this.timings.get(k).push(Number(m[3]));
+      }
     });
 
     // BRIMKERN_FLAGS ('?validateall=1&gemv=0') : les commutateurs d'URL du moteur, comme sur le site.
@@ -2085,6 +2098,16 @@ class BrimkernChromiumEngine {
       }
     }, prompt);
 
+    // ?timing=1 : médiane par segment sur la réponse — la part CPU (enregistrement) contre l'attente
+    // du GPU, ce qui sépare un GPU lent d'un surcoût autour des kernels.
+    if (this.timings?.size) {
+      for (const [k, v] of this.timings) {
+        const sorted = [...v].sort((a, b) => a - b);
+        const med = sorted[Math.floor(sorted.length / 2)];
+        process.stderr.write(`${C.dim}${k} : ${t('median', 'médiane')} ${med.toFixed(1)} ms · n=${v.length} · ${t('total', 'total')} ${v.reduce((a, b) => a + b, 0).toFixed(0)} ms${C.reset}\n`);
+      }
+      this.timings.clear();
+    }
     return result;
   }
 
