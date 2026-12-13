@@ -52,14 +52,14 @@
   if ($env:OS -ne 'Windows_NT') { Fail 'This installer is for Windows.' 'macOS and Linux: curl -fsSL https://brimkern.com/install.sh | bash' }
   Ok "System: Windows ($env:PROCESSOR_ARCHITECTURE)"
   if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Fail 'git is not installed.' 'Install it with: winget install Git.Git   (then open a new terminal)' }
-  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Fail 'Node.js is not installed.' 'Install Node.js 20 or newer: winget install OpenJS.NodeJS.LTS   (then open a new terminal)' }
+  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Fail 'Node.js is not installed.' 'Install Node.js 24 or newer: winget install OpenJS.NodeJS.LTS   (then open a new terminal)' }
   # npm.cmd, not npm: under the default execution policy, PowerShell refuses npm.ps1.
   if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) { Fail 'npm is not installed.' 'It ships with Node.js: https://nodejs.org' }
   $nodeVersion = Native node @('-v')
   # No quotes inside: Windows PowerShell 5.1 strips embedded double quotes from native arguments
   # (node received `split(.)` and the check failed on Node 22).
   $nodeMajor = [int](Native node @('-p', 'parseInt(process.versions.node)'))
-  if ($nodeMajor -lt 20) { Fail "Node.js $nodeVersion is too old." 'Brimkern needs Node.js 20 or newer: winget install OpenJS.NodeJS.LTS' }
+  if ($nodeMajor -lt 24) { Fail "Node.js $nodeVersion is too old." 'Brimkern needs Node.js 24 or newer (older versions cannot compile the tokenizer of Qwen and LFM models): winget install OpenJS.NodeJS.LTS' }
   Ok "Node.js $nodeVersion, npm $(Native npm.cmd @('-v'))"
 
   # 2. Source: fresh clone, or update of an existing install.

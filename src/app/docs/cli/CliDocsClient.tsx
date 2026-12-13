@@ -194,15 +194,15 @@ export default function CliDocsClient() {
       <H2 id="install" n="02">{t('Install', 'Installation')}</H2>
       <P>
         {t(
-          'On macOS or Linux, with Node.js 20+ and git. The script clones the repository into ~/.brimkern, installs the dependencies, builds the engine and adds a brimkern command to ~/.local/bin. Run it again to update.',
-          'Sur macOS ou Linux, avec Node.js 20+ et git. Le script clone le dépôt dans ~/.brimkern, installe les dépendances, construit le moteur et ajoute une commande brimkern dans ~/.local/bin. Relancez-le pour mettre à jour.'
+          'On macOS or Linux, with Node.js 24+ and git. The script clones the repository into ~/.brimkern, installs the dependencies, builds the engine and adds a brimkern command to ~/.local/bin. Run it again to update.',
+          'Sur macOS ou Linux, avec Node.js 24+ et git. Le script clone le dépôt dans ~/.brimkern, installe les dépendances, construit le moteur et ajoute une commande brimkern dans ~/.local/bin. Relancez-le pour mettre à jour.'
         )}
       </P>
       <CopySnippet text="curl -fsSL https://brimkern.com/install.sh | bash" label={t('Copy the install command', 'Copier la commande d’installation')} />
       <P>
         {t(
-          'On Windows (beta), in PowerShell, with Node.js 20+ and git (winget install Git.Git OpenJS.NodeJS.LTS): the same steps, into ~\\.brimkern, with a brimkern command added to your PATH. Windows support is new and has not yet been confirmed on a real graphics card; if it fails, the output of brimkern gpu says what the engine sees.',
-          'Sous Windows (bêta), dans PowerShell, avec Node.js 20+ et git (winget install Git.Git OpenJS.NodeJS.LTS) : les mêmes étapes, dans ~\\.brimkern, avec une commande brimkern ajoutée au PATH. La prise en charge de Windows est récente et n’a pas encore été confirmée sur une vraie carte graphique ; si elle échoue, la sortie de brimkern gpu dit ce que le moteur voit.'
+          'On Windows (beta), in PowerShell, with Node.js 24+ and git (winget install Git.Git OpenJS.NodeJS.LTS): the same steps, into ~\\.brimkern, with a brimkern command added to your PATH. Windows support is new and has not yet been confirmed on a real graphics card; if it fails, the output of brimkern gpu says what the engine sees.',
+          'Sous Windows (bêta), dans PowerShell, avec Node.js 24+ et git (winget install Git.Git OpenJS.NodeJS.LTS) : les mêmes étapes, dans ~\\.brimkern, avec une commande brimkern ajoutée au PATH. La prise en charge de Windows est récente et n’a pas encore été confirmée sur une vraie carte graphique ; si elle échoue, la sortie de brimkern gpu dit ce que le moteur voit.'
         )}
       </P>
       <CopySnippet text="irm https://brimkern.com/install.ps1 | iex" label={t('Copy the Windows install command', 'Copier la commande d’installation Windows')} />

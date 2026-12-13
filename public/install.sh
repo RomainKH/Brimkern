@@ -39,10 +39,10 @@ main() {
     *) fail "Unsupported system: $OS" "On Windows, in PowerShell: irm https://brimkern.com/install.ps1 | iex" ;;
   esac
   command -v git >/dev/null 2>&1 || fail "git is not installed." "macOS: xcode-select --install · Debian/Ubuntu: sudo apt-get install -y git"
-  command -v node >/dev/null 2>&1 || fail "Node.js is not installed." "Install Node.js 20 or newer: https://nodejs.org (macOS: brew install node)"
+  command -v node >/dev/null 2>&1 || fail "Node.js is not installed." "Install Node.js 24 or newer: https://nodejs.org (macOS: brew install node)"
   command -v npm >/dev/null 2>&1 || fail "npm is not installed." "It ships with Node.js: https://nodejs.org"
   local NODE_MAJOR; NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-  [ "$NODE_MAJOR" -ge 20 ] || fail "Node.js $(node -v) is too old." "Brimkern needs Node.js 20 or newer."
+  [ "$NODE_MAJOR" -ge 24 ] || fail "Node.js $(node -v) is too old." "Brimkern needs Node.js 24 or newer: older versions cannot compile the tokenizer of Qwen and LFM models."
   ok "Node.js $(node -v), npm $(npm -v)"
 
   # 2. Source: fresh clone, or update of an existing install

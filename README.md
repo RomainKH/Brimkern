@@ -46,7 +46,7 @@ brimkern chat
 cat main.rs | brimkern "Review this code for memory safety"
 ```
 
-On Windows (beta, not yet confirmed on a real graphics card), in PowerShell with Node.js 20+ and git:
+On Windows (beta, not yet confirmed on a real graphics card), in PowerShell with Node.js 24+ and git:
 
 ```powershell
 irm https://brimkern.com/install.ps1 | iex

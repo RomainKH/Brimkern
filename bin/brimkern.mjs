@@ -1621,10 +1621,23 @@ function createDawnGpu(create) {
     powerPreference: 'high-performance',
     ...(process.env.BRIMKERN_GPU_FALLBACK === '1' ? { forceFallbackAdapter: true } : {}),
   };
+  // BRIMKERN_GPU_FEATURES_OFF=shader-f16,subgroups : cache ces features à l'adaptateur, pour rejouer
+  // sur un Mac le cas D3D12 sans DXC (Windows : ni f16 ni subgroups) sans avoir la machine.
+  const off = new Set((process.env.BRIMKERN_GPU_FEATURES_OFF || '').split(',').map((f) => f.trim()).filter(Boolean));
+  const hide = (adapter) => (!adapter || !off.size) ? adapter : new Proxy(adapter, {
+    get(target, prop) {
+      if (prop === 'features') return new Set([...target.features].filter((f) => !off.has(f)));
+      if (prop === 'requestDevice') {
+        return (desc = {}) => target.requestDevice({ ...desc, requiredFeatures: (desc.requiredFeatures || []).filter((f) => !off.has(f)) });
+      }
+      const v = target[prop];
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
   // Le moteur appelle navigator.gpu.requestAdapter() sans option : on y glisse la préférence.
   return new Proxy(gpu, {
     get(target, prop) {
-      if (prop === 'requestAdapter') return (opts) => target.requestAdapter({ ...preferred, ...(opts || {}) });
+      if (prop === 'requestAdapter') return async (opts) => hide(await target.requestAdapter({ ...preferred, ...(opts || {}) }));
       const v = target[prop];
       return typeof v === 'function' ? v.bind(target) : v;
     },
@@ -3800,6 +3813,16 @@ Provide concise, actionable findings and corrected code blocks where applicable.
 async function main() {
   const args = process.argv.slice(2);
   const cfg = loadCliConfig();
+  // Node 20 et 22 refusent « (?i:…) » dans une regex : le pré-tokeniseur des tokenizer.json Qwen et
+  // LFM ne compile pas, le repli transformers.js veut un import https que Node refuse, et la
+  // génération meurt sur un message obscur (vu sur le runner Windows, Node 22). Le navigateur
+  // (moteur Chromium) n'est pas touché : un avertissement, pas un arrêt.
+  if (parseInt(process.versions.node, 10) < 24) {
+    console.error(`${C.yellow}${t(
+      `Node.js ${process.version}: Brimkern needs Node.js 24 or newer. On older versions the tokenizer of Qwen and LFM models does not compile.`,
+      `Node.js ${process.version} : Brimkern demande Node.js 24 ou plus récent. Avant, le tokenizer des modèles Qwen et LFM ne compile pas.`
+    )}${C.reset}`);
+  }
 
   let model = resolveModelKey(cfg.lastModel || 'coder');
   let system = null;
