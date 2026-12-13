@@ -15,14 +15,13 @@
  */
 
 import { createServer } from 'node:http';
-import { readFileSync, existsSync, statSync, fstatSync, realpathSync, createReadStream, readdirSync, rmSync, mkdirSync, writeFileSync, renameSync, utimesSync, copyFileSync } from 'node:fs';
-import { resolve, join, dirname } from 'node:path';
+import { readFileSync, existsSync, statSync, fstatSync, realpathSync, createReadStream, readdirSync, rmSync, mkdirSync, writeFileSync, renameSync, utimesSync } from 'node:fs';
+import { resolve, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { homedir, totalmem } from 'node:os';
 import readline, { createInterface } from 'node:readline';
 import { execSync, execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { inflateRawSync } from 'node:zlib';
 import { format } from 'node:util';
 import { chromium } from 'playwright-core';
 import { readSource, languageOf, verifyTests } from './mcp-tests.mjs';
@@ -1605,96 +1604,14 @@ function dawnFlags() {
   const flags = [];
   if (process.env.BRIMKERN_GPU_BACKEND) flags.push(`backend=${process.env.BRIMKERN_GPU_BACKEND}`);
   if (process.env.BRIMKERN_GPU_ADAPTER) flags.push(`adapter=${process.env.BRIMKERN_GPU_ADAPTER}`);
-  if (dxcReady) flags.push('enable-dawn-features=use_dxc');
   return flags;
-}
-
-// ── Windows : le compilateur de shaders DXC ─────────────────────────────────────────
-// Le Dawn du paquet `webgpu` ne livre que FXC (d3dcompiler_47.dll), l'ancien compilateur HLSL :
-// pas de shader-f16, pas de subgroups, et il CASSE des kernels (Q5_0, Q6_K, Q3_K, K-quant natifs,
-// MoE, GEMV 4 colonnes faux sur une RTX 3060 comme sur WARP, le 2026-12-13). Chrome compile avec
-// DXC. Dawn sait le faire (toggle use_dxc) si dxcompiler.dll et dxil.dll sont à côté de dawn.node :
-// on les télécharge depuis la release Microsoft (version et sha256 épinglés), une fois, sur la
-// machine de l'utilisateur — sa licence encadre la redistribution, on ne les livre donc pas.
-// BRIMKERN_DXC=0 garde FXC (bras témoin) ; tout échec retombe sur FXC avec un avertissement.
-const DXC = {
-  version: '1.10.2611',
-  url: 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip',
-  sha256: 'c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113',
-  files: ['dxcompiler.dll', 'dxil.dll'],
-};
-let dxcReady = false;
-let dxcPromise = null;
-
-// Les entrées voulues d'un zip (sans zip64 : l'archive DXC fait 32 Mo). Les noms y sont écrits avec
-// des antislashs (bin\x64\dxil.dll) : on compare après normalisation.
-function unzipEntries(buf, wanted) {
-  const out = new Map();
-  let eocd = -1;
-  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
-  if (eocd < 0) throw new Error('zip: end of central directory not found');
-  let p = buf.readUInt32LE(eocd + 16);
-  const n = buf.readUInt16LE(eocd + 10);
-  for (let k = 0; k < n; k++) {
-    if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error('zip: bad central directory');
-    const method = buf.readUInt16LE(p + 10), csize = buf.readUInt32LE(p + 20), usize = buf.readUInt32LE(p + 24);
-    const nl = buf.readUInt16LE(p + 28), el = buf.readUInt16LE(p + 30), cl = buf.readUInt16LE(p + 32), lho = buf.readUInt32LE(p + 42);
-    const name = buf.toString('utf8', p + 46, p + 46 + nl).replace(/\\/g, '/');
-    p += 46 + nl + el + cl;
-    if (!wanted.includes(name)) continue;
-    const data = lho + 30 + buf.readUInt16LE(lho + 26) + buf.readUInt16LE(lho + 28);
-    const raw = buf.subarray(data, data + csize);
-    const bytes = method === 0 ? raw : method === 8 ? inflateRawSync(raw) : null;
-    if (!bytes || bytes.length !== usize) throw new Error(`zip: cannot extract ${name}`);
-    out.set(name, bytes);
-  }
-  return out;
-}
-
-function ensureDxc() {
-  if (dxcPromise) return dxcPromise;
-  dxcPromise = (async () => {
-    if (process.platform !== 'win32' || process.env.BRIMKERN_DXC === '0') return false;
-    if ((process.env.BRIMKERN_GPU_BACKEND || 'd3d12').toLowerCase() !== 'd3d12') return false;
-    try {
-      const dawnDir = join(dirname(fileURLToPath(import.meta.resolve('webgpu'))), 'dist', `win32-${process.arch}`);
-      const cacheBase = process.env.LOCALAPPDATA || process.env.XDG_CACHE_HOME || join(homedir(), '.cache');
-      const cache = join(cacheBase, 'brimkern', `dxc-${DXC.version}-${process.arch}`);
-      if (!DXC.files.every((f) => existsSync(join(cache, f)))) {
-        console.log(`${C.dim}${t(`Downloading Microsoft's DXC shader compiler ${DXC.version} (32 MB, once)…`, `Téléchargement du compilateur de shaders DXC ${DXC.version} de Microsoft (32 Mo, une seule fois)…`)}${C.reset}`);
-        const res = await fetch(DXC.url);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const zip = Buffer.from(await res.arrayBuffer());
-        const sum = createHash('sha256').update(zip).digest('hex');
-        if (sum !== DXC.sha256) throw new Error(`sha256 ${sum.slice(0, 12)}… ≠ ${DXC.sha256.slice(0, 12)}…`);
-        const entries = unzipEntries(zip, DXC.files.map((f) => `bin/${process.arch}/${f}`));
-        mkdirSync(cache, { recursive: true });
-        for (const f of DXC.files) {
-          const bytes = entries.get(`bin/${process.arch}/${f}`);
-          if (!bytes) throw new Error(`${f} missing from the archive`);
-          writeFileSync(join(cache, `${f}.tmp`), bytes);
-          renameSync(join(cache, `${f}.tmp`), join(cache, f));
-        }
-      }
-      // Copie à côté de dawn.node (Dawn y cherche les DLL) ; refaite après une réinstallation de `webgpu`.
-      for (const f of DXC.files) {
-        const dst = join(dawnDir, f);
-        if (!existsSync(dst) || statSync(dst).size !== statSync(join(cache, f)).size) copyFileSync(join(cache, f), dst);
-      }
-      dxcReady = true;
-    } catch (err) {
-      console.warn(`${C.dim}${t('DXC unavailable, using the FXC compiler:', 'DXC indisponible, compilateur FXC :')} ${String(err?.message || err).split('\n')[0]}${C.reset}`);
-    }
-    return dxcReady;
-  })();
-  return dxcPromise;
 }
 
 function dawnBackendLabel() {
   const b = (process.env.BRIMKERN_GPU_BACKEND || '').toLowerCase();
   const names = { vulkan: 'Vulkan', d3d12: 'D3D12', d3d11: 'D3D11', metal: 'Metal', opengl: 'OpenGL', opengles: 'OpenGL ES' };
-  if (names[b]) return names[b] + (dxcReady ? ' + DXC' : '');
-  return process.platform === 'darwin' ? 'Metal' : process.platform === 'win32' ? (dxcReady ? 'D3D12 + DXC' : 'D3D12') : 'Vulkan';
+  if (names[b]) return names[b];
+  return process.platform === 'darwin' ? 'Metal' : process.platform === 'win32' ? 'D3D12' : 'Vulkan';
 }
 
 function createDawnGpu(create) {
@@ -1736,7 +1653,6 @@ async function printGpuInfo() {
     console.log(`${C.red}✗ ${t('Native WebGPU (Dawn) could not be loaded:', 'WebGPU natif (Dawn) n’a pas pu être chargé :')} ${err.message}${C.reset}`);
     return;
   }
-  await ensureDxc();
   const gpu = createDawnGpu(create);
   console.log(`\n${C.boldRed}Brimkern CLI${C.reset} — GPU (Dawn ${dawnBackendLabel()}, ${process.platform}-${process.arch})\n`);
   let found = false;
@@ -1806,7 +1722,6 @@ class BrimkernNativeDawnEngine {
   static async isAvailable() {
     try {
       const { create } = await import('webgpu');
-      await ensureDxc();
       const gpu = createDawnGpu(create);
       if (!gpu) return false;
       const adapter = await gpu.requestAdapter();
@@ -1838,8 +1753,6 @@ class BrimkernNativeDawnEngine {
 
     const { create, globals } = await import('webgpu');
     Object.assign(globalThis, globals);
-    await ensureDxc();
-    this.gpuBackend = `Dawn (${dawnBackendLabel()})`;
     const gpu = createDawnGpu(create);
     try {
       Object.defineProperty(globalThis.navigator, 'gpu', { value: gpu, configurable: true, writable: true });
