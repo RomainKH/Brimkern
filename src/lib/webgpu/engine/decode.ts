@@ -154,13 +154,14 @@ export async function runDecodeGpu(this: WebGpuEngine, embeds: Float32Array, cfg
 
 	const trash: GPUAny[] = [];
 	this.preparePositions(cfg, trash); // M-RoPE (qwen2vl) : positions 3D uploadées une fois
-	const enc = this.device.createCommandEncoder();
+	const enc = this.encoder();
 	let x = this.storage(embeds.byteLength);
 	this.device.queue.writeBuffer(x, 0, embeds);
 	trash.push(x);
 	for (let i = 0; i < layers.length; i++) {
 		const kv = this.kvGpu.get(i)!;
 		x = this.recordLayerKV(enc, trash, x, layerCfg(cfg, seq, i, this.swaOk), layers[i], pastLen, kv);
+		this.flushAt(enc, i, layers.length);
 	}
 	const normed = this.recRmsnorm(enc, trash, x, finalNorm, seq, d, eps, cfg.rmsGainOnePlus === true);
 	const lastRow = this.storage(d * 4);
@@ -197,13 +198,14 @@ export async function decodeLogitsQ8(this: WebGpuEngine, embeds: Float32Array, c
 
 	const trash: GPUAny[] = [];
 	this.preparePositions(cfg, trash); // M-RoPE (qwen2vl) : positions 3D uploadées une fois
-	const enc = this.device.createCommandEncoder();
+	const enc = this.encoder();
 	let x = this.storage(embeds.byteLength);
 	this.device.queue.writeBuffer(x, 0, embeds);
 	trash.push(x);
 	for (let i = 0; i < layers.length; i++) {
 		const kv = this.kvGpu.get(i)!;
 		x = this.recordLayerKV(enc, trash, x, layerCfg(cfg, seq, i, this.swaOk), layers[i], pastLen, kv);
+		this.flushAt(enc, i, layers.length);
 	}
 	const normed = this.recRmsnorm(enc, trash, x, finalNorm, seq, d, eps, cfg.rmsGainOnePlus === true);
 	// Last token's hidden row stays on the GPU and feeds the projection directly (no readback).
@@ -252,13 +254,14 @@ export async function decodeTopKQ8(this: WebGpuEngine, embeds: Float32Array, cfg
 	let tt = performance.now();
 	const trash: GPUAny[] = [];
 	this.preparePositions(cfg, trash); // M-RoPE (qwen2vl) : positions 3D uploadées une fois
-	const enc = this.device.createCommandEncoder();
+	const enc = this.encoder();
 	let x = this.storage(embeds.byteLength);
 	this.device.queue.writeBuffer(x, 0, embeds);
 	trash.push(x);
 	for (let i = 0; i < layers.length; i++) {
 		const kv = this.kvGpu.get(i)!;
 		x = this.recordLayerKV(enc, trash, x, layerCfg(cfg, seq, i, this.swaOk), layers[i], pastLen, kv);
+		this.flushAt(enc, i, layers.length);
 	}
 	const normed = this.recRmsnorm(enc, trash, x, finalNorm, seq, d, eps, cfg.rmsGainOnePlus === true);
 	const lastRow = this.storage(d * 4);

@@ -423,6 +423,7 @@ export class Qwen35Model extends GraphModel<null> {
 				x = e.recBinary(enc, trash, 'add', h, e.recMM(enc, trash, this.rotIn(enc, trash, g, T, ffn, [`${p}.ffn_down.weight`]), w.wdown, T, ffn, d, false), T * d);
 			}
 			e.recycleStorage(trash.slice(layerStart).filter((b) => b !== x));
+			e.flushAt(enc, i, this.nLayer); // soumission anticipée (encodeur fractionnable seulement)
 		}
 		return e.recRmsnorm(enc, trash, x, this.finalNormGpu, T, d, eps);
 	}
@@ -489,7 +490,7 @@ export class Qwen35Model extends GraphModel<null> {
 		const e = this.engine, { d } = this.manifest.config, T = tokens.length;
 		const { embeds, tiles } = await this.prepare(tokens, pastLen, sessionId);
 		const trash: Gpu[] = [];
-		const enc = e.device.createCommandEncoder();
+		const enc = e.encoder();
 		const normed = this.recordLayers(enc, trash, embeds, T, pastLen);
 		const lastRow = e.storage(d * 4); trash.push(lastRow);
 		enc.copyBufferToBuffer(normed, (T - 1) * d * 4, lastRow, 0, d * 4);
@@ -534,7 +535,7 @@ export class Qwen35Model extends GraphModel<null> {
 		const e = this.engine, { d } = this.manifest.config, vocab = this.projVocab;
 		const { embeds, tiles } = await this.prepare([y, draft], P, sessionId);
 		const trash: Gpu[] = [];
-		const enc = e.device.createCommandEncoder();
+		const enc = e.encoder();
 		const normed = this.recordLayers(enc, trash, embeds, 2, P, true);
 		enc.copyBufferToBuffer(normed, 0, this.hVerify, 0, 2 * d * 4);
 		const logits = this.recordHead(enc, trash, normed, 2, tiles);

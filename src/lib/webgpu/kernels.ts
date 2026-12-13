@@ -16,6 +16,7 @@ import { GpuProfiler } from "./gpuProfile";
 import { installEncStat } from "./encStat";
 import { GpuBusyMeter } from "./gpuBusy";
 import { urlFlag } from "./urlFlags";
+import { SplitEncoder } from "./engine/splitEncoder";
 // Ré-exportées : graphModel, gemma4Model et qwen35Model les importent depuis ./kernels.
 import { dequantQ4KCpu, dequantQ6KCpu, fwhtInPlace, hadamardRowsCpu, hadamardInverseRowCpu, bf16ToF32, dequantPQ2_0Cpu } from './cpuRef';
 export { dequantQ4KCpu, dequantQ6KCpu, fwhtInPlace, hadamardRowsCpu, hadamardInverseRowCpu, bf16ToF32, dequantPQ2_0Cpu };
@@ -281,6 +282,11 @@ export class WebGpuEngine {
 	//   ferme avant toute autre commande de l'encodeur (copie, finish…), cf. passOf().
 	bgCacheOk = true;
 	onePassOk = true;
+	// - chunkSubmitOk (?chunksubmit=0) : le forward d'un jeton part en plusieurs soumissions (après
+	//   1, 2, 4, 8, 16, 32 couches) pour que le GPU exécute le début pendant que le CPU enregistre la
+	//   suite. Cf. engine/splitEncoder.ts. Gate selfValidate (checkDecodePath) : bit à bit égal à la
+	//   soumission unique.
+	chunkSubmitOk = true;
 	// Interpolation d'images RIFE (video/rife.ts) : gate posé par selfValidate (chaque brique contre sa
 	// référence CPU), ou forcé par ?rife=0 → clips sans interpolation (16 frames, comme avant).
 	rifeOk = true;
@@ -556,6 +562,10 @@ export class WebGpuEngine {
 				this.bgCacheOk = false;
 				console.warn('[webgpu] cache de bind groups COUPÉ par ?bgcache=0 : un bind group neuf par passe');
 			}
+			if (urlFlag('chunksubmit') === '0') {
+				this.chunkSubmitOk = false;
+				console.warn('[webgpu] soumission fractionnée COUPÉE par ?chunksubmit=0 : une soumission par forward');
+			}
 			if (urlFlag('onepass') === '0') {
 				this.onePassOk = false;
 				console.warn('[webgpu] passe partagée COUPÉE par ?onepass=0 : une passe de calcul par dispatch');
@@ -829,6 +839,20 @@ export class WebGpuEngine {
 		return bind;
 	}
 	clearBindGroupCache(): void { this.bgCache.clear(); }
+
+	// Encodeur d'un forward de décodage : fractionnable (chunkSubmitOk) ou natif. Les boucles de
+	// couches appellent flushAt après chaque couche ; c'est un no-op sur un encodeur natif.
+	encoder(): GPUAny { return this.chunkSubmitOk ? new SplitEncoder(this.device) : this.device.createCommandEncoder(); }
+	// Soumission anticipée après 1, 2, 4, 8, 16, 32… couches (jamais après la dernière : la tête et la
+	// relecture suivent dans la soumission finale). Des morceaux qui doublent : le premier, seul à
+	// rester à découvert, est court (une couche), et le GPU — plus lent que l'enregistrement — n'est
+	// jamais affamé ensuite.
+	flushAt(enc: GPUAny, layer: number, nLayers: number): void {
+		if (!(enc instanceof SplitEncoder)) return;
+		const n = layer + 1;
+		if (n >= nLayers || (n & (n - 1)) !== 0) return;
+		enc.submitPart();
+	}
 
 	// La passe de calcul OUVERTE d'un encodeur (onePassOk). Au premier usage, l'encodeur est enveloppé :
 	// toute commande hors passe (copies, clear, nouvelle passe, requêtes, finish) ferme d'abord la passe
