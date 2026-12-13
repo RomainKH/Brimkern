@@ -1,0 +1,302 @@
+{
+  "problems": 41,
+  "maxTokens": 2048,
+  "runs": [
+    {
+      "suite": "humaneval",
+      "key": "bonsai25+nothink",
+      "name": "Ternary-Bonsai-2.5-27B (7.25 Go, GGUF)",
+      "arch": "qwen35",
+      "results": [
+        {
+          "task": "HumanEval/0",
+          "pass": true,
+          "tokens": 177,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/4",
+          "pass": true,
+          "tokens": 171,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/8",
+          "pass": true,
+          "tokens": 162,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/12",
+          "pass": true,
+          "tokens": 127,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/16",
+          "pass": true,
+          "tokens": 80,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/20",
+          "pass": true,
+          "tokens": 296,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/24",
+          "pass": true,
+          "tokens": 103,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/28",
+          "pass": true,
+          "tokens": 69,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/32",
+          "pass": true,
+          "tokens": 1056,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/36",
+          "pass": true,
+          "tokens": 138,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/40",
+          "pass": true,
+          "tokens": 337,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/44",
+          "pass": true,
+          "tokens": 185,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/48",
+          "pass": true,
+          "tokens": 86,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/52",
+          "pass": true,
+          "tokens": 99,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/56",
+          "pass": true,
+          "tokens": 156,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/60",
+          "pass": true,
+          "tokens": 124,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/64",
+          "pass": true,
+          "tokens": 194,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/68",
+          "pass": true,
+          "tokens": 429,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/72",
+          "pass": true,
+          "tokens": 299,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/76",
+          "pass": true,
+          "tokens": 800,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/80",
+          "pass": true,
+          "tokens": 197,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/84",
+          "pass": false,
+          "tokens": 236,
+          "err": "AssertionError: Error",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/88",
+          "pass": true,
+          "tokens": 313,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/92",
+          "pass": true,
+          "tokens": 215,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/96",
+          "pass": true,
+          "tokens": 298,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/100",
+          "pass": true,
+          "tokens": 228,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/104",
+          "pass": true,
+          "tokens": 184,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/108",
+          "pass": true,
+          "tokens": 515,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/112",
+          "pass": true,
+          "tokens": 217,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/116",
+          "pass": false,
+          "tokens": 2048,
+          "err": "SyntaxError: invalid syntax",
+          "truncated": true
+        },
+        {
+          "task": "HumanEval/120",
+          "pass": true,
+          "tokens": 301,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/124",
+          "pass": true,
+          "tokens": 627,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/128",
+          "pass": true,
+          "tokens": 238,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/132",
+          "pass": true,
+          "tokens": 1957,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/136",
+          "pass": true,
+          "tokens": 212,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/140",
+          "pass": false,
+          "tokens": 206,
+          "err": "AssertionError: This prints if this assert fails 3 (good for debugging!)",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/144",
+          "pass": true,
+          "tokens": 265,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/148",
+          "pass": true,
+          "tokens": 333,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/152",
+          "pass": true,
+          "tokens": 256,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/156",
+          "pass": true,
+          "tokens": 318,
+          "err": "",
+          "truncated": false
+        },
+        {
+          "task": "HumanEval/160",
+          "pass": true,
+          "tokens": 273,
+          "err": "",
+          "truncated": false
+        }
+      ],
+      "date": "2026-12-13T16:46:31.872Z"
+    }
+  ]
+}
