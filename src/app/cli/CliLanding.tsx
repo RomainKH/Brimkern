@@ -14,6 +14,7 @@ import Smoke from './Smoke';
 import NeonBanner from './NeonBanner';
 import { useHref, useLocale, useT } from '@/lib/i18n';
 import s from './landing.module.css';
+import { INSTALL_UNIX, INSTALL_WINDOWS, installCommand, useInstallOs } from '@/lib/installCommand';
 import { SESSION, PICKER, REPO, STATUS, type Capture, type Seg } from './captures';
 
 const BANNER = `██████╗ ██████╗ ██╗███╗   ███╗██╗  ██╗███████╗██████╗ ███╗   ██╗
@@ -182,7 +183,7 @@ function CopyLine({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
   return (
     <div className={s.copy}>
-      <code className={s.copyText} tabIndex={0}>{text}</code>
+      <code className={s.copyText} tabIndex={0} data-shell={text.startsWith('irm ') ? 'powershell' : undefined}>{text}</code>
       <button
         type="button"
         className={s.copyBtn}
@@ -216,6 +217,7 @@ export default function CliLanding() {
   useTitleGlitch(s.titleIn);
   const href = useHref();
   const { locale, setLocale } = useLocale();
+  const [installOs] = useInstallOs();
   const statLine = lineText(SESSION[SESSION.length - 1]);
   const savedIdx = statLine.indexOf('≈');
 
@@ -264,13 +266,15 @@ export default function CliLanding() {
               </span>
               <span className={s.heroInstallBadge}>macOS · Linux · Windows β</span>
             </div>
-            <CopyLine text="curl -fsSL https://brimkern.com/install.sh | bash" />
+            <CopyLine text={installCommand(installOs)} />
             <div className={s.heroInstallMeta}>
               <span>{t('Then run:', 'Puis lancez :')} <code>brimkern chat</code></span>
               <span className={s.heroInstallSep}>·</span>
               <span>{t('Update:', 'Mise à jour :')} <code>brimkern update</code></span>
               <span className={s.heroInstallSep}>·</span>
-              <span>{t('Windows (beta, PowerShell):', 'Windows (bêta, PowerShell) :')} <code>irm https://brimkern.com/install.ps1 | iex</code></span>
+              {installOs === 'windows'
+                ? <span>{t('Windows (beta): in PowerShell, not cmd', 'Windows (bêta) : dans PowerShell, pas cmd')} · macOS & Linux{t(':', ' :')} <code>{INSTALL_UNIX}</code></span>
+                : <span>{t('Windows (beta, PowerShell):', 'Windows (bêta, PowerShell) :')} <code>{INSTALL_WINDOWS}</code></span>}
               <span className={s.heroInstallSep}>·</span>
               <Link href={href('/docs/cli')} className={s.heroInstallLink}>
                 {t('All options & docs →', 'Options & documentation →')}

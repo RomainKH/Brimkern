@@ -2479,13 +2479,24 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   margin: 10px 0 0;
 }
 
-.lp-hero-install-note a {
+.lp-hero-install-note a,
+.lp-hero-install-note button {
   color: var(--paper);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
 
-.lp-hero-install-note a:hover {
+/* Le bouton qui change de système se lit comme les liens voisins. */
+.lp-hero-install-note button {
+  font: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+.lp-hero-install-note a:hover,
+.lp-hero-install-note button:hover {
   color: var(--red-text);
 }
 

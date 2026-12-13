@@ -531,6 +531,7 @@
 }
 
 .copyText::before { content: '$ '; color: var(--red-text); }
+.copyText[data-shell='powershell']::before { content: 'PS> '; }
 
 .copyBtn {
   flex-shrink: 0;

@@ -24,6 +24,7 @@ import { useT, useLocale, useHref } from '@/lib/i18n';
 import { parseDeeplink, parseModelInput } from '@/lib/deeplink';
 import { metric, metricOnce } from '@/lib/metrics';
 import { SDK_URL } from '@/lib/site';
+import { installCommand, useInstallOs } from '@/lib/installCommand';
 import HfModelInput from './HfModelInput';
 import GithubStarsLink from './GithubStarsLink';
 import XMark from './XMark';
@@ -121,6 +122,7 @@ export default function LandingClient() {
   const [customHfOpen, setCustomHfOpen] = useState<boolean>(false);
   const [workbenchTab, setWorkbenchTab] = useState<'chat' | 'cli' | 'sdk'>('chat');
   const [copiedNpx, setCopiedNpx] = useState(false);
+  const [installOs, setInstallOs] = useInstallOs();
 
   useEffect(() => {
     let alive = true;
@@ -133,7 +135,7 @@ export default function LandingClient() {
   }, []);
 
   const handleCopyNpx = () => {
-    navigator.clipboard.writeText('curl -fsSL https://brimkern.com/install.sh | bash').catch(() => {});
+    navigator.clipboard.writeText(installCommand(installOs)).catch(() => {});
     setCopiedNpx(true);
     setTimeout(() => setCopiedNpx(false), 2000);
   };
@@ -226,8 +228,8 @@ export default function LandingClient() {
 
             {/* Barre de commande rapide (inspiration mise.jdx.dev) */}
             <div className="lp-hero-install">
-              <span className="lp-hero-install-prompt" aria-hidden="true">$</span>
-              <code>curl -fsSL https://brimkern.com/install.sh | bash</code>
+              <span className="lp-hero-install-prompt" aria-hidden="true">{installOs === 'windows' ? 'PS>' : '$'}</span>
+              <code>{installCommand(installOs)}</code>
               <button
                 type="button"
                 className="lp-hero-install-copy"
@@ -238,9 +240,19 @@ export default function LandingClient() {
               </button>
             </div>
             <p className="lp-hero-install-note">
-              <span>macOS & Linux</span>
-              <span aria-hidden="true"> · </span>
-              <Link href={`${href('/docs/cli')}#install`}>{t('Windows (beta)', 'Windows (bêta)')}</Link>
+              {installOs === 'windows' ? (
+                <>
+                  <span>{t('Windows (beta), in PowerShell', 'Windows (bêta), dans PowerShell')}</span>
+                  <span aria-hidden="true"> · </span>
+                  <button type="button" onClick={() => setInstallOs('unix')}>macOS & Linux</button>
+                </>
+              ) : (
+                <>
+                  <span>macOS & Linux</span>
+                  <span aria-hidden="true"> · </span>
+                  <button type="button" onClick={() => setInstallOs('windows')}>{t('Windows (beta)', 'Windows (bêta)')}</button>
+                </>
+              )}
               <span aria-hidden="true"> · </span>
               <Link href={href('/cli')}>{t('CLI guide', 'Guide CLI')}</Link>
               <span aria-hidden="true"> · </span>
