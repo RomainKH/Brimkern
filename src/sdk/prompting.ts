@@ -42,7 +42,7 @@ export function estFr(cfg: Pick<SessionConfig, 'lang' | 'system'>): boolean {
 	return false;
 }
 
-export function makeSystemBuilder(cfg: Pick<SessionConfig, 'system' | 'knowledge' | 'knowledgeBudget' | 'examples' | 'lang' | 'tools'>): {
+export function makeSystemBuilder(cfg: Pick<SessionConfig, 'system' | 'knowledge' | 'knowledgeBudget' | 'examples' | 'lang' | 'tools' | 'guardrails'>): {
 	system: (q: string) => string;
 	/**
 	 * Le message réellement envoyé au modèle pour ce tour (notes + résultats d'outils + question) ET
@@ -60,7 +60,8 @@ export function makeSystemBuilder(cfg: Pick<SessionConfig, 'system' | 'knowledge
 	// préfixe KV survit d'un tour à l'autre — même choix que l'app (ChatApp.tsx).
 	const outilsDeclares = normalizeTools(cfg.tools);
 	const dateLine = hasDateTool(outilsDeclares) ? dateSystemLine(estFr(cfg)) : '';
-	const base = (cfg.system || 'You are a helpful assistant.') + (outilsDeclares.length ? GUARDRAILS_OUTILS : GUARDRAILS) + dateLine;
+	const garde = cfg.guardrails === false ? '' : (outilsDeclares.length ? GUARDRAILS_OUTILS : GUARDRAILS);
+	const base = (cfg.system || 'You are a helpful assistant.') + garde + dateLine;
 	const epingler = (ex: { user: string; assistant: string }[]): Msg[] =>
 		ex.flatMap((e) => [{ role: 'user' as const, content: e.user }, { role: 'assistant' as const, content: e.assistant }]);
 	// Des outils déclarés = la forme crochet à DÉMONTRER (cf. toolExamples) : mesuré au banc

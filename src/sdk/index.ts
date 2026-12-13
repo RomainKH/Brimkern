@@ -155,6 +155,10 @@ export interface SessionConfig {
   // commence DANS le bloc, sans « <think> », et seul « </think> » le ferme — la CLI le sait par le
   // drapeau `opensThink` de ses presets ; le chat du site le rétablit (chatTurn.ts, thinkPrefix).
   reasoning?: boolean;
+  // Consignes de garde ajoutées au prompt système (« réponds brièvement… tu n'as pas d'outils… »).
+  // Défaut true. false : `system` part TEL QUEL — pour un hôte qui pilote lui-même des outils dans
+  // le texte (l'agent de la CLI) : « never emit tool calls » contredirait sa consigne mot pour mot.
+  guardrails?: boolean;
   // Exemples FEW-SHOT (tours user/assistant de démonstration). Épinglés en tête de chaque prompt,
   // jamais élagués par la fenêtre d'historique. C'est la forme instruct-native de LFM2.5 et le seul
   // levier efficace pour lui faire tenir un style : sur un 230M, DÉCRIRE le style dans le prompt
@@ -211,6 +215,9 @@ export interface AskOptions {
   // Les fiches retenues pour CE tour, livrées AVANT la génération (la sélection est locale et
   // instantanée) : de quoi afficher « d'après ces fiches… » pendant que la réponse s'écrit.
   onSources?: (sources: Source[]) => void;
+  // Plafond de tokens pour CE tour (défaut : celui de la session). Un agent écrit parfois un fichier
+  // entier dans une réponse, une question simple n'a pas à réserver autant.
+  maxTokens?: number;
 }
 
 // ── TRAÇABILITÉ ─────────────────────────────────────────────────────────────────────────────────
@@ -411,6 +418,11 @@ export interface BrimkernSession {
    * créer une autre — c'est-à-dire jeter le fil pour mettre un catalogue à jour.
    */
   setKnowledge(knowledge: SessionConfig['knowledge']): void;
+  /**
+   * Remplace le prompt système (et, au besoin, `guardrails`) SANS perdre la conversation ni le
+   * moteur. Lève pendant une génération.
+   */
+  setSystem(system: string, opts?: { guardrails?: boolean }): void;
   /** Les fiches du dernier tour (cf. `Source`). Vide si aucune n'a servi. */
   readonly lastSources: Source[];
   /** S'abonner ; rend la fonction de désabonnement. Événements : ready, progress, message, error, tool. */
@@ -472,7 +484,7 @@ function createSession(cfg: SessionConfig = {}): BrimkernSession {
         // premier ask() téléchargeait 149 Mo sans qu'aucun callback ne puisse le dire.
         await b.preload(url, (phase, pr) => bus.emit('progress', phase, pr), { speculative: cfg.speculative });
         if (!annonce) { annonce = true; bus.emit('ready'); }
-        const req: TurnRequest = { url, history: envoye, system: promptOf.system(text), maxTokens, temperature: temperature(), pinned: promptOf.pinned, repeatPenalty: cfg.repeatPenalty, reasoning: cfg.reasoning, speculative: cfg.speculative };
+        const req: TurnRequest = { url, history: envoye, system: promptOf.system(text), maxTokens: opts.maxTokens || maxTokens, temperature: temperature(), pinned: promptOf.pinned, repeatPenalty: cfg.repeatPenalty, reasoning: cfg.reasoning, speculative: cfg.speculative };
         let acc = await b.turn(req, opts.onToken, opts.signal);
         if (opts.signal?.aborted) { history.pop(); return ''; } // tour annulé : l'historique reste propre
         // LE FILET. Sur un tour conversationnel, la consigne envoyée disait qu'aucune fiche n'était
@@ -527,6 +539,11 @@ function createSession(cfg: SessionConfig = {}): BrimkernSession {
       // aussi la consigne système et les exemples épinglés (cf. knowledgeExamples).
       promptOf = makeSystemBuilder({ ...cfg, knowledge: k });
       lastSources = [];
+    },
+    setSystem(system: string, o: { guardrails?: boolean } = {}) {
+      refuseSiOccupe('setSystem');
+      cfg = { ...cfg, system, ...(o.guardrails !== undefined ? { guardrails: o.guardrails } : {}) };
+      promptOf = makeSystemBuilder({ ...cfg, knowledge });
     },
     on: bus.on,
   };
