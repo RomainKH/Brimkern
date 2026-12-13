@@ -263,8 +263,8 @@ export default function CliDocsClient() {
       <H2 id="models" n="06">{t('Models', 'Modèles')}</H2>
       <P>
         {t(
-          'Three presets, ranked on our code benchmark: five suites, 202 problems, greedy decoding, every answer executed against tests. coder-max is within 2 problems of Claude Sonnet 5, but needs a machine with 20 GB of memory or more.',
-          'Trois presets, classés à notre banc de code : cinq suites, 202 problèmes, décodage glouton, chaque réponse exécutée contre des tests. coder-max est à 2 problèmes de Claude Sonnet 5, mais demande une machine de 20 Go de mémoire ou plus.'
+          'Three presets, ranked on our code benchmark: five suites, 202 problems, greedy decoding, every answer executed against tests. coder-max is within 2 problems of Claude Sonnet 5, but needs a machine with 20 GB of memory or more. A fourth preset, bonsai (Ternary Bonsai 2.5 27B, 7.5 GB), is measured on HumanEval only so far: 38/41 without reasoning, against 35/41 for coder. The model selector greys out the presets that will not fit in your GPU memory.',
+          'Trois presets, classés à notre banc de code : cinq suites, 202 problèmes, décodage glouton, chaque réponse exécutée contre des tests. coder-max est à 2 problèmes de Claude Sonnet 5, mais demande une machine de 20 Go de mémoire ou plus. Un quatrième preset, bonsai (Ternary Bonsai 2.5 27B, 7,5 Go), n’est mesuré pour l’instant que sur HumanEval : 38/41 sans réflexion, contre 35/41 pour coder. Le sélecteur de modèles grise les presets qui ne tiendront pas dans la mémoire de votre GPU.'
         )}
       </P>
       <SuitesTable />
@@ -327,7 +327,7 @@ export default function CliDocsClient() {
 
       {/* ── OPTIONS ───────────────────────────────────────────────────────────────────────── */}
       <H2 id="options" n="07">{t('Options', 'Options')}</H2>
-      <Param name="-m, --model=<coder|coder-max|super-coder|url|path>" type="string">{t('Model to run. Default: coder (Qwen 3 4B).', 'Modèle à exécuter. Défaut : coder (Qwen 3 4B).')}</Param>
+      <Param name="-m, --model=<coder|super-coder|bonsai|coder-max|url|path>" type="string">{t('Model to run. Default: coder (Qwen 3 4B).', 'Modèle à exécuter. Défaut : coder (Qwen 3 4B).')}</Param>
       <Param name="--mode=<code|plan|review|auto>" type="string">{t('How the assistant intervenes. Default: code.', 'Manière d’intervenir de l’assistant. Défaut : code.')}</Param>
       <Param name="--think=<off|auto|deep>" type="string">{t('Step-by-step reasoning. Default: auto (direct answers; deep turns reasoning on).', 'Raisonnement pas à pas. Défaut : auto (réponses directes ; deep l’active).')}</Param>
       <Param name="--lang=<en|fr>" type="string">{t('Interface language. Default: en (or BRIMKERN_LANG).', 'Langue de l’interface. Défaut : en (ou BRIMKERN_LANG).')}</Param>
