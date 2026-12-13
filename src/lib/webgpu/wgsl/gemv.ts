@@ -801,6 +801,8 @@ export function pq2RtWgsl(M: number, C: number): string {
 // Lignes par workgroup au décodage : 4 et 8 à égalité (banc isolé, formes du 27B), 16 perd ; 8
 // comme le fork. Au-delà de 8, les registres débordent (rt1x16 retombe au niveau de l'ancien kernel).
 export const PQ2_RT_COLS = 8;
+// Vérification MTP (m = 2) : 2×4 bat 2×2 et 2×8 sur toutes les formes du 27B (×1,6-2,1 contre vec2).
+export const PQ2_RT2_COLS = 4;
 export const pq2RtName = (m: number, cols: number): string => `matmul_t_pq2_rt${m}x${cols}`;
 
 // Shaders produits à la demande (kernels.ts : pipeline()) — les variantes tuilées ci-dessus.

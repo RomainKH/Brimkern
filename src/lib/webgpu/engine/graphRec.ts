@@ -6,7 +6,7 @@
 // L'import de la classe en valeur (constantes statiques) est circulaire mais ne sert qu'à l'appel.
 
 import { WG } from '../limits';
-import { GEMV_RT_MAX, gemvRtName, gemvRtCols, pq2RtName, PQ2_RT_COLS } from '../wgsl/gemv';
+import { GEMV_RT_MAX, gemvRtName, gemvRtCols, pq2RtName, PQ2_RT_COLS, PQ2_RT2_COLS } from '../wgsl/gemv';
 import { WebGpuEngine } from '../kernels';
 import type { LayerCfg } from '../kernels';
 
@@ -130,6 +130,15 @@ export function recMatmulKq(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[], a:
 		const out = this.storage(m * n * 4);
 		const dims = this.uniform([m, k, n, g.stride]);
 		this.recordPass(enc, 'matmul_t_q4k_vecm', [dims, a, w.buf, out], g.grid);
+		trash.push(dims, out);
+		return out;
+	}
+	if (m === 2 && w.kq === 'PQ2_0' && this.pq2Rt2Ok) {
+		// Vérification MTP (deux positions) : 2 lignes d'activations × PQ2_RT2_COLS lignes de poids.
+		const g = this.gemvGrid(Math.ceil(n / PQ2_RT2_COLS));
+		const out = this.storage(2 * n * 4);
+		const dims = this.uniform([2, k, n, g.stride]);
+		this.recordPass(enc, pq2RtName(2, PQ2_RT2_COLS), [dims, a, w.buf, out], g.grid);
 		trash.push(dims, out);
 		return out;
 	}

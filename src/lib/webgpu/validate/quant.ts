@@ -233,6 +233,9 @@ export async function checkPq2(eng: WebGpuEngine, kit: Kit): Promise<boolean> {
 	// repli). Coupé ici, testé seul à la fin.
 	const pq2RtWanted = eng.pq2RtOk;
 	eng.pq2RtOk = false;
+	// Idem à deux lignes : les cas m = 2 du GEMM et de vec2 passeraient par rt2x4.
+	const pq2Rt2Wanted = eng.pq2Rt2Ok;
+	eng.pq2Rt2Ok = false;
 	const pq2Case = async (m: number, k: number, n: number, tol: number): Promise<string | null> => {
 		const G = globalThis as any;
 		const relK = (x: Float32Array, y: Float32Array) => { let mx = 0; for (const v of y) mx = Math.max(mx, Math.abs(v)); return x.length === y.length && x.every((v, i) => Math.abs(v - y[i]) <= tol * (mx + 1)); };
@@ -355,6 +358,19 @@ export async function checkPq2(eng: WebGpuEngine, kit: Kit): Promise<boolean> {
 		} catch (e) { bad = String(e); }
 		if (bad) { eng.pq2RtOk = false; console.error(`[selfValidate] GEMV PQ2_0 tuilé KO (${bad}) : décodage par matmul_t_pq2_vec.`); }
 		else console.log('[selfValidate] GEMV PQ2_0 tuilé OK (décodage, 8 lignes par workgroup)');
+	}
+	// À deux lignes d'activations (vérification MTP, 4 lignes de poids par workgroup) : mêmes formes.
+	eng.pq2Rt2Ok = pq2Rt2Wanted && eng.pq2NativeOk;
+	if (eng.pq2Rt2Ok) {
+		let bad: string | null = null;
+		try {
+			for (const [m, k, n] of [[2, 5120, 37], [2, 17408, 9], [2, 6144, 16], [2, 2560, 130], [2, 384, 67], [2, 128, 131077]]) {
+				bad = await pq2Case(m, k, n, 2e-3);
+				if (bad) break;
+			}
+		} catch (e) { bad = String(e); }
+		if (bad) { eng.pq2Rt2Ok = false; console.error(`[selfValidate] GEMV PQ2_0 tuilé à deux lignes KO (${bad}) : vérification MTP par vec2.`); }
+		else console.log('[selfValidate] GEMV PQ2_0 tuilé à deux lignes OK (vérification MTP)');
 	}
 	return true;
 }

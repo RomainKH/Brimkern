@@ -274,6 +274,9 @@ export class WebGpuEngine {
 	// activations lues une fois) : gate selfValidate contre le CPU, repli = matmul_t_pq2_vec,
 	// kill-switch ?pq2rt=0 (bras témoin).
 	pq2RtOk = true;
+	// Sa version à deux lignes d'activations (matmul_t_pq2_rt2x4, vérification MTP) : gate propre,
+	// repli = matmul_t_pq2_vec2, kill-switch ?pq2rt2=0.
+	pq2Rt2Ok = true;
 	// Interpolation d'images RIFE (video/rife.ts) : gate posé par selfValidate (chaque brique contre sa
 	// référence CPU), ou forcé par ?rife=0 → clips sans interpolation (16 frames, comme avant).
 	rifeOk = true;
@@ -544,6 +547,10 @@ export class WebGpuEngine {
 			if (urlFlag('pq2rt') === '0') {
 				this.pq2RtOk = false;
 				console.warn('[webgpu] GEMV PQ2_0 tuilé COUPÉ par ?pq2rt=0 : décodage par matmul_t_pq2_vec');
+			}
+			if (urlFlag('pq2rt2') === '0') {
+				this.pq2Rt2Ok = false;
+				console.warn('[webgpu] GEMV PQ2_0 tuilé à deux lignes COUPÉ par ?pq2rt2=0 : vérification MTP par matmul_t_pq2_vec2');
 			}
 			if (urlFlag('pq2vec2') === '0') {
 				this.pq2Vec2Ok = false;
