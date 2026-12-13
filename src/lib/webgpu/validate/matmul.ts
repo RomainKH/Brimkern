@@ -370,8 +370,11 @@ export async function checkGemvMulti(eng: WebGpuEngine, kit: Kit): Promise<boole
 					const f = eng.uploadGpu(wf);
 					w = eng.f32ToQ8Gpu(f, n * k);
 					f.destroy?.();
-					// Référence sur les poids TELS QUE QUANTIFIÉS (même codec que le GPU).
-					wf = dequantizeQ8(quantizeQ8(wf));
+					// Référence sur les codes que le GPU a RÉELLEMENT écrits (relus), comme pour q4 : le
+					// codec CPU prend parfois le code voisin sur une quasi-égalité, et sur NVIDIA (1/s par
+					// approximation matérielle) assez souvent pour sortir de la tolérance — ce gate tombait
+					// sur la RTX 3060 et sur WARP, toujours au cas q8 (2026-12-13), kernel hors de cause.
+					wf = dequantizeQ8(await readQ8(eng, w, n * k));
 				} else {
 					const nb = (n * k) / 256, b = new Uint8Array(nb * 144);
 					for (let i = 0; i < b.length; i++) b[i] = (Math.random() * 256) | 0;
@@ -424,7 +427,7 @@ export async function checkGemvTiled(eng: WebGpuEngine, kit: Kit): Promise<boole
 				const f = eng.uploadGpu(wf);
 				w = eng.f32ToQ8Gpu(f, n * k);
 				f.destroy?.();
-				wf = dequantizeQ8(quantizeQ8(wf));
+				wf = dequantizeQ8(await readQ8(eng, w, n * k)); // codes GPU relus (cf. checkGemvMulti)
 			} else {
 				const nb = (n * k) / 256, b = new Uint8Array(nb * 144);
 				for (let i = 0; i < b.length; i++) b[i] = (Math.random() * 256) | 0;
