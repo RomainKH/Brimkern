@@ -50,8 +50,32 @@ const hasDef = (code, name) => new RegExp(`def\\s+${name}\\s*\\(`).test(code);
 // Ligne d'erreur utile : la première qui nomme une erreur (Node finit par « Node.js v24… », Python
 // par la ligne d'exception), sinon la dernière.
 const lastLine = (r) => { const ls = (r.stderr || r.error?.message || '').trim().split('\n'); return (ls.find((l) => /^\w*Error\b|^\w+Error \[/.test(l.trim())) ?? ls.at(-1)).trim(); };
+// Interpréteur : `python3` n'existe pas sous Windows (python.org y installe python.exe et le
+// lanceur py), et l'alias du Microsoft Store répond sans rien exécuter. Sans ce choix, chaque test
+// échouait en silence : le banc rendait 0/40, pas une erreur.
+let PY;
+function python() {
+  if (PY) return PY;
+  for (const c of [['python3'], ['python'], ['py', '-3']]) {
+    const r = spawnSync(c[0], [...c.slice(1), '-c', 'import sys; print(sys.version_info[0])'], { encoding: 'utf8' });
+    if (r.status === 0 && r.stdout.trim() === '3') return (PY = c);
+  }
+  console.error('Python 3 introuvable (python3, python, py -3) : les tests ne peuvent pas tourner.');
+  process.exit(2);
+}
+let PY_DIR;
 function runPython(prog, timeout = 30_000) {
-  const r = spawnSync('python3', ['-c', prog], { timeout, encoding: 'utf8', maxBuffer: 64 << 20 });
+  // Programme écrit dans un fichier, pas passé en argument : 28 des 40 tests de HumanEval+ dépassent
+  // les 32 767 caractères qu'une ligne de commande Windows accepte (jusqu'à 319 533). Mais compilé
+  // depuis une CHAÎNE, comme `-c` le faisait : lancé en fichier, Python 3.9 (celui du Mac) rejette
+  // ces lignes géantes (« Non-UTF-8 code ») quand un caractère multi-octet tombe à cheval sur son
+  // tampon de lecture — le harnais ratait 2 références sur 40.
+  PY_DIR ??= mkdtempSync(join(tmpdir(), 'bench-py-'));
+  const f = join(PY_DIR, 'prog.py');
+  writeFileSync(f, prog);
+  const [cmd, ...pre] = python();
+  const boot = "import sys as _s; _p = _s.argv[1]; exec(compile(open(_p, encoding='utf-8').read(), _p, 'exec'))";
+  const r = spawnSync(cmd, [...pre, '-c', boot, f], { timeout, encoding: 'utf8', maxBuffer: 64 << 20, env: { ...process.env, PYTHONUTF8: '1' } });
   return { pass: r.status === 0, err: r.status === 0 ? '' : (r.signal ? `délai dépassé (${timeout / 1000} s)` : lastLine(r)) };
 }
 function runNodeTs(prog, timeout = 15_000) {
@@ -108,6 +132,7 @@ const SUITES = {
   },
 };
 for (const n of SUITE_NAMES) if (!SUITES[n]) { console.error(`suite inconnue : ${n} (${Object.keys(SUITES).join(', ')})`); process.exit(2); }
+if (SUITE_NAMES.some((n) => n !== 'ts')) python(); // avant de charger un modèle, pas au premier test
 const problemsOf = (name) => load(SUITES[name].file).slice(0, N);
 
 // --selftest : le harnais contre lui-même, sans modèle. La solution de référence (quand le jeu en
@@ -180,8 +205,23 @@ export { formatPrompt, declaredStopIds } from ${s('src/lib/chatFormat.ts')};`);
   const M = await import(pathToFileURL(join(dir, 'out.mjs')).href);
   const { create, globals } = await import('webgpu');
   Object.assign(globalThis, globals);
-  const gpu = create([]);
+  // Même GPU que la CLI : BRIMKERN_GPU_BACKEND / BRIMKERN_GPU_ADAPTER, et la carte haute performance
+  // (sans préférence, un PC à deux GPU peut tomber sur l'intégré).
+  const flags = [];
+  if (process.env.BRIMKERN_GPU_BACKEND) flags.push(`backend=${process.env.BRIMKERN_GPU_BACKEND}`);
+  if (process.env.BRIMKERN_GPU_ADAPTER) flags.push(`adapter=${process.env.BRIMKERN_GPU_ADAPTER}`);
+  const dawn = create(flags);
+  const gpu = new Proxy(dawn, { get(t, p) {
+    if (p === 'requestAdapter') return (o) => t.requestAdapter({ powerPreference: 'high-performance', ...(o || {}) });
+    const v = t[p]; return typeof v === 'function' ? v.bind(t) : v;
+  } });
   try { Object.defineProperty(globalThis.navigator, 'gpu', { value: gpu, configurable: true }); } catch { globalThis.navigator = { gpu }; }
+  {
+    // La carte retenue, AVANT le chargement : sous Windows, WARP (rendu logiciel) répond aussi.
+    const a = await gpu.requestAdapter(); const i = a?.info || {};
+    const feats = ['shader-f16', 'subgroups'].map((f) => `${f} ${a?.features?.has(f) ? '✓' : '✗'}`).join(' ');
+    process.stderr.write(`[${key}] GPU : ${a ? [i.vendor, i.architecture, i.description].filter(Boolean).join(' · ') || '?' : 'aucun adaptateur'} · ${feats}\n`);
+  }
   const quiet = console.log; console.log = () => {};
 
   let core, arch, name;
@@ -219,10 +259,12 @@ export { formatPrompt, declaredStopIds } from ${s('src/lib/chatFormat.ts')};`);
       if (((arch === 'qwen3' || arch === 'spark') && !key.endsWith('+think')) || key.endsWith('+nothink')) user += ' /no_think'; // Spark, Qwen 3.5 (+nothink) : même convention (chatFormat)
       const prompt = M.formatPrompt([{ role: 'user', content: user }], arch, S.system);
       let n = 0;
+      const t0 = performance.now();
       const text = await core.generateResident(prompt, MAX_TOKENS, () => { n++; }, undefined, { sample: false, repeatPenalty: 1.0 });
+      const s = (performance.now() - t0) / 1000; // indicatif (prefill + décodage), ne se compare pas d'une machine chargée à l'autre
       const { pass, err } = S.run(text, p);
-      results.push({ task: p.task_id, pass, tokens: n, err, truncated: n >= MAX_TOKENS });
-      process.stderr.write(`[${key}/${suite}] ${p.task_id.padEnd(22)} ${pass ? '✓' : '✗'} ${String(n).padStart(5)} tok${pass ? '' : '  ' + (n >= MAX_TOKENS ? '(budget épuisé) ' : '') + err.slice(0, 80)}\n`);
+      results.push({ task: p.task_id, pass, tokens: n, err, truncated: n >= MAX_TOKENS, s: Math.round(s * 10) / 10 });
+      process.stderr.write(`[${key}/${suite}] ${p.task_id.padEnd(22)} ${pass ? '✓' : '✗'} ${String(n).padStart(5)} tok ${s.toFixed(0).padStart(4)} s${pass ? '' : '  ' + (n >= MAX_TOKENS ? '(budget épuisé) ' : '') + err.slice(0, 80)}\n`);
     }
     process.stdout.write(JSON.stringify({ key, suite, name, arch, results }) + '\n');
   }
