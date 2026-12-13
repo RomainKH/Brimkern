@@ -1092,6 +1092,28 @@ function decodeLabel(res, tokenCount) {
   return ` (${t('decode', 'décodage')} ${(((tokenCount - 1) / ms) * 1000).toFixed(1)} tok/s, ${t('1st token', '1er token')} ${(res.firstTokenMs / 1000).toFixed(2)}s)`;
 }
 
+// Le chargement, découpé : sur un PC Windows il coûtait 5 à 6 s à CHAQUE commande ponctuelle, sans
+// qu'on sache entre le navigateur, les tests du moteur et les poids (2026-12-13, RTX 3060). Les
+// jalons : début, navigateur lancé, page prête, première phase du SDK (= moteur initialisé + tests
+// de démarrage + sonde du fichier), 'gpu' (poids lus et envoyés à la carte), fin.
+function markLoad(marks, phase) { if (marks && !(phase in marks)) marks[phase] = performance.now(); }
+function loadLabel(marks) {
+  if (!marks?.end) return '';
+  const s = (a, b) => ((b - a) / 1000).toFixed(1);
+  const parts = [`${t('CLI start', 'démarrage CLI')} ${s(0, marks.start)}`];
+  let at = marks.start;
+  if (marks.browser) { parts.push(`${t('browser', 'navigateur')} ${s(at, marks.browser)}`); at = marks.browser; }
+  if (marks.page) { parts.push(`${t('page', 'page')} ${s(at, marks.page)}`); at = marks.page; }
+  // Phases du SDK dans l'ordre où elles arrivent. 'download' AVANT 'gpu' = octets manquants
+  // (premier lancement) ; après 'gpu', c'est la lecture des poids (chemin BRIK lfm2/rwkv), comptée avec.
+  const labels = { download: t('download', 'téléchargement'), tokenizer: t('tokenizer', 'tokenizer'), gpu: t('weights → GPU', 'poids → GPU') };
+  const phases = Object.keys(labels).filter((k) => marks[k] && !(k === 'download' && marks.gpu && marks.download > marks.gpu)).sort((a, b) => marks[a] - marks[b]);
+  if (phases.length) { parts.push(`${t('engine + checks', 'moteur + tests')} ${s(at, marks[phases[0]])}`); at = marks[phases[0]]; }
+  phases.forEach((k, i) => { const next = i + 1 < phases.length ? marks[phases[i + 1]] : marks.end; parts.push(`${labels[k]} ${s(at, next)}`); at = next; });
+  if (!phases.length) parts.push(`${t('model', 'modèle')} ${s(at, marks.end)}`);
+  return `${t('loaded in', 'chargé en')} ${s(0, marks.end)}s (${parts.join(' · ')})`;
+}
+
 // ── Génération de la ligne d'état dynamique au-dessus du prompt ─────────────────────
 function renderPromptStatus(engine, mode, thinkLevel) {
   const modeInfo = CLI_MODES[mode] || CLI_MODES.code;
@@ -1757,6 +1779,7 @@ class BrimkernNativeDawnEngine {
 
   async init({ onProgress = null } = {}) {
     if (this.isReady) return;
+    this.loadMarks = { start: performance.now() };
     initDiskCache();
 
     const { create, globals } = await import('webgpu');
@@ -1787,6 +1810,7 @@ class BrimkernNativeDawnEngine {
       await withQuietSdkLogs(() => sdk.preload({
         model: targetUrl,
         onProgress: (status, p) => {
+          markLoad(this.loadMarks, status);
           if (onProgress) onProgress(status, p?.loaded, p?.total);
         },
       }));
@@ -1800,6 +1824,7 @@ class BrimkernNativeDawnEngine {
       reasoning: true, // la CLI pilote la réflexion elle-même (suffixes /think, stripThink)
     }));
 
+    markLoad(this.loadMarks, 'end');
     this.isReady = true;
   }
 
@@ -1943,6 +1968,7 @@ class BrimkernChromiumEngine {
     }
     cleanLocks(this.profileDir);
     purgeOrphanCacheBuckets(this.profileDir);
+    this.loadMarks = { start: performance.now() };
 
     // Lancement de Chromium headless avec WebGPU + Metal / Vulkan
     this.browserCtx = await chromium.launchPersistentContext(this.profileDir, {
@@ -1962,7 +1988,8 @@ class BrimkernChromiumEngine {
     });
 
     this.page = await this.browserCtx.newPage();
-    this.currentOnProgress = onProgress;
+    markLoad(this.loadMarks, 'browser');
+    this.currentOnProgress = (phase, loaded, total) => { markLoad(this.loadMarks, phase); onProgress?.(phase, loaded, total); };
     await this.ensureBridges();
     // Les lignes [selfValidate] du moteur, qui restaient muettes dans la page. Avec BRIMKERN_FLAGS,
     // tous ses avertissements balisés « [...] », et les mesures ?timing=1 agrégées en fin de réponse
@@ -1985,6 +2012,7 @@ class BrimkernChromiumEngine {
 
     // BRIMKERN_FLAGS ('?validateall=1&gemv=0') : les commutateurs d'URL du moteur, comme sur le site.
     await this.page.goto(`http://127.0.0.1:${port}/${process.env.BRIMKERN_FLAGS || ''}`, { waitUntil: 'domcontentloaded' });
+    markLoad(this.loadMarks, 'page');
 
     // Ce que le navigateur donne au moteur : sous Windows, Chrome et Edge compilent les shaders avec
     // DXC (f16, subgroups), là où le Dawn natif n'a que FXC, qui casse plusieurs kernels.
@@ -2042,6 +2070,7 @@ class BrimkernChromiumEngine {
       systemPrompt: this.systemPrompt,
     });
 
+    markLoad(this.loadMarks, 'end');
     this.isReady = true;
   }
 
@@ -2901,7 +2930,8 @@ async function runInteractiveChat(initialEngine) {
       }
     }
   });
-  process.stderr.write(`\r\x1b[2K${C.green}✓ ${t('WebGPU engine ready', 'Moteur WebGPU prêt et connecté')} [${engine.engineType}].${C.reset}\n\n`);
+  process.stderr.write(`\r\x1b[2K${C.green}✓ ${t('WebGPU engine ready', 'Moteur WebGPU prêt et connecté')} [${engine.engineType}].${C.reset}\n`);
+  { const load = loadLabel(engine.loadMarks); process.stderr.write(load ? `${C.dim}  ${load}${C.reset}\n\n` : '\n'); }
 
   // État de session (stats, lastResponse)
   const sessionState = {
@@ -4224,6 +4254,8 @@ async function main() {
       const speed = res.elapsedMs > 0 ? ((tokenCount / res.elapsedMs) * 1000).toFixed(1) : '—';
       const saved = estimateSavings(engine.systemPrompt.length + prompt.length, tokenCount);
       process.stderr.write(`${C.gray}⏱ ${(res.elapsedMs / 1000).toFixed(2)}s · ~${speed} tok/s${decodeLabel(res, tokenCount)} · ${tokenCount} ${t('tokens generated', 'tokens générés')} · ${savingsLabel(saved)} ${C.dim}(${engine.gpuBackend})${C.reset}\n`);
+      const load = loadLabel(engine.loadMarks);
+      if (load) process.stderr.write(`${C.dim}▸ ${load}${C.reset}\n`);
     } else {
       process.stdout.write('\n');
     }
