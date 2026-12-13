@@ -22,16 +22,29 @@ const RELEASES: Release[] = [
   {
     date: { en: 'December 13, 2026', fr: '13 décembre 2026' },
     tagline: {
-      en: 'The CLI installs on Windows (beta) and finds a real NVIDIA card, the site shows the install command for your system, SDK 0.8.7 fixes what that card revealed, and SDK 0.8.8 makes Bonsai 2.5 27B decode faster with its MTP layer.',
-      fr: 'La CLI s’installe sous Windows (bêta) et trouve une vraie carte NVIDIA, le site affiche la commande d’installation de votre système, le SDK 0.8.7 corrige ce que cette carte a révélé, et le SDK 0.8.8 accélère Bonsai 2.5 27B avec sa couche MTP.',
+      en: 'The CLI installs on Windows (beta) and answers on a real NVIDIA card, the site shows the install command for your system, SDK 0.8.7 and 0.8.9 fix what that card revealed, SDK 0.8.8 makes Bonsai 2.5 27B decode faster with its MTP layer, and SDK 0.8.9 rewrites its main kernel.',
+      fr: 'La CLI s’installe sous Windows (bêta) et répond sur une vraie carte NVIDIA, le site affiche la commande d’installation de votre système, les SDK 0.8.7 et 0.8.9 corrigent ce que cette carte a révélé, le SDK 0.8.8 accélère Bonsai 2.5 27B avec sa couche MTP, et le SDK 0.8.9 réécrit son kernel principal.',
     },
     groups: [
       {
         title: { en: 'CLI on Windows (beta)', fr: 'La CLI sous Windows (bêta)' },
         items: [
           {
-            en: 'In PowerShell: irm https://brimkern.com/install.ps1 | iex, with Node.js 24+ and git. The engine uses the GPU through D3D12; brimkern gpu finds a GeForce RTX 3060. The home page and /cli now detect Windows and show that command instead of the macOS and Linux one. The installers no longer download a browser: the three presets run without one.',
-            fr: 'Dans PowerShell : irm https://brimkern.com/install.ps1 | iex, avec Node.js 24+ et git. Le moteur passe par le GPU en D3D12 ; brimkern gpu trouve une GeForce RTX 3060. L’accueil et /cli détectent désormais Windows et affichent cette commande au lieu de celle de macOS et Linux. Les installeurs ne téléchargent plus de navigateur : les trois presets n’en ont pas besoin.',
+            en: 'In PowerShell: irm https://brimkern.com/install.ps1 | iex, with Node.js 24+ and git; the script offers to install the missing ones with winget. On a GeForce RTX 3060 the default model answers correctly. On Windows the engine runs in the system browser (Chrome, else Edge, which every Windows 10 and 11 has): the native WebGPU library compiles shaders with FXC, an older Windows compiler that gets several kernels wrong and offers neither shader-f16 nor subgroups; the browser compiles with DXC and has both. --native keeps the native library. The home page and /cli now detect Windows and show that command instead of the macOS and Linux one. The installers no longer download a browser.',
+            fr: 'Dans PowerShell : irm https://brimkern.com/install.ps1 | iex, avec Node.js 24+ et git ; le script propose d’installer ceux qui manquent avec winget. Sur une GeForce RTX 3060, le modèle par défaut répond juste. Sous Windows, le moteur tourne dans le navigateur du système (Chrome, sinon Edge, présent sur tout Windows 10 et 11) : la bibliothèque WebGPU native compile les shaders avec FXC, un ancien compilateur Windows qui fausse plusieurs kernels et n’offre ni shader-f16 ni subgroups ; le navigateur compile avec DXC et a les deux. --native garde la bibliothèque native. L’accueil et /cli détectent désormais Windows et affichent cette commande au lieu de celle de macOS et Linux. Les installeurs ne téléchargent plus de navigateur.',
+          },
+        ],
+      },
+      {
+        title: { en: 'SDK 0.8.9: Bonsai 2.5 27B kernel, Windows checks', fr: 'SDK 0.8.9 : kernel de Bonsai 2.5 27B, contrôles sous Windows' },
+        items: [
+          {
+            en: 'The matrix-vector product on Bonsai’s ternary weights (PQ2_0) re-read the whole activation vector for every weight row and reached under half the memory bandwidth of a Mac M4. It now handles 8 rows per workgroup and reads the activations once. Native engine on the M4, alternated arms, 5 runs each, identical text: 5.8 → 8.3 to 8.5 tok/s without MTP, about 4.7 → 7.7 with it. The 3.7 tok/s quoted for 0.8.8 below was measured on a Mac already hot.',
+            fr: 'Le produit matrice-vecteur sur les poids ternaires de Bonsai (PQ2_0) relisait tout le vecteur d’activations pour chaque ligne de poids et n’atteignait pas la moitié de la bande passante mémoire d’un Mac M4. Il traite désormais 8 lignes par groupe de threads et lit les activations une seule fois. Moteur natif sur le M4, bras alternés, 5 tirs chacun, texte identique : 5,8 → 8,3 à 8,5 jetons/s sans MTP, environ 4,7 → 7,7 avec. Les 3,7 jetons/s cités pour la 0.8.8 plus bas ont été mesurés sur un Mac déjà chaud.',
+          },
+          {
+            en: 'No decoder check stops the startup checks any more: a decoder the GPU gets wrong falls back to the CPU on its own. Two matrix-vector checks failed on NVIDIA cards with a correct kernel, because their reference used a different int8 rounding than the GPU; they now judge the codes the GPU wrote. For a GPU you do not have at hand, ?validateall=1 lists every failing check in one run, and ?gpuprofile=1 gives the GPU time per kernel (the CLI prints both through BRIMKERN_FLAGS).',
+            fr: 'Plus aucun contrôle de décodeur n’arrête les contrôles de démarrage : un décodeur que le GPU calcule faux se replie de lui-même sur le CPU. Deux contrôles du produit matrice-vecteur échouaient sur les cartes NVIDIA avec un kernel juste, parce que leur référence arrondissait l’int8 autrement que le GPU ; ils jugent désormais les codes écrits par le GPU. Pour un GPU qu’on n’a pas sous la main, ?validateall=1 liste tous les contrôles en échec en un seul lancement, et ?gpuprofile=1 donne le temps GPU par kernel (la CLI imprime les deux via BRIMKERN_FLAGS).',
           },
         ],
       },
