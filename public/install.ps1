@@ -56,7 +56,9 @@
   # npm.cmd, not npm: under the default execution policy, PowerShell refuses npm.ps1.
   if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) { Fail 'npm is not installed.' 'It ships with Node.js: https://nodejs.org' }
   $nodeVersion = Native node @('-v')
-  $nodeMajor = [int](Native node @('-p', 'process.versions.node.split(".")[0]'))
+  # No quotes inside: Windows PowerShell 5.1 strips embedded double quotes from native arguments
+  # (node received `split(.)` and the check failed on Node 22).
+  $nodeMajor = [int](Native node @('-p', 'parseInt(process.versions.node)'))
   if ($nodeMajor -lt 20) { Fail "Node.js $nodeVersion is too old." 'Brimkern needs Node.js 20 or newer: winget install OpenJS.NodeJS.LTS' }
   Ok "Node.js $nodeVersion, npm $(Native npm.cmd @('-v'))"
 
