@@ -89,7 +89,10 @@
     Pop-Location
   }
 
-  # 4. A Chromium browser: only some GGUF models need it. Edge ships with Windows 10 and 11.
+  # 4. A Chromium browser: only GGUF models outside the presets need it (coder, super-coder and
+  # coder-max run on the native engine). Nothing is downloaded any more: `npx playwright install`
+  # fetched the full playwright package on top of our playwright-core, which printed a warning about
+  # uninstalled dependencies, for a browser most people already have (Chrome, or Edge).
   $browsers = @('PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA') | ForEach-Object {
     $base = [Environment]::GetEnvironmentVariable($_)
     if ($base) {
@@ -100,11 +103,7 @@
   if ($browsers) {
     Ok "Browser found for GGUF models ($(Split-Path -Leaf ($browsers | Select-Object -First 1)))"
   } else {
-    Step 'Installing headless Chromium (for GGUF models)'
-    Push-Location $HomeDir
-    try { Native npx.cmd @('--yes', 'playwright', 'install', 'chromium') | Out-Null } finally { Pop-Location }
-    if ($LASTEXITCODE -eq 0) { Ok 'Chromium installed' }
-    else { Write-Host "  Chromium could not be installed; .brik models still work. Retry: cd $HomeDir; npx playwright install chromium" -ForegroundColor DarkGray }
+    Write-Host '  No Chrome or Edge found: the presets do not need one; other GGUF models will (install Chrome or Edge).' -ForegroundColor DarkGray
   }
 
   # 5. The `brimkern` command: a .cmd shim, which cmd.exe and PowerShell both run.

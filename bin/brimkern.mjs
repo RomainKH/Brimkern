@@ -1911,8 +1911,8 @@ class BrimkernChromiumEngine {
     const chromeExe = findChromium();
     if (!chromeExe) {
       throw new Error(t(
-        'Chromium with WebGPU support not found.\nInstall it with: npx playwright install chromium\nOr install Google Chrome on your system.',
-        'Chromium avec support WebGPU introuvable.\nInstallez-le avec : npx playwright install chromium\nOu installez Google Chrome sur votre système.',
+        'This GGUF model runs in a Chromium browser, and none was found.\nInstall Google Chrome (or Microsoft Edge on Windows), or try the native engine: --native\nThe presets (coder, super-coder, coder-max) need no browser.',
+        'Ce modèle GGUF tourne dans un navigateur Chromium, et aucun n’a été trouvé.\nInstallez Google Chrome (ou Microsoft Edge sous Windows), ou essayez le moteur natif : --native\nLes presets (coder, super-coder, coder-max) n’ont besoin d’aucun navigateur.',
       ));
     }
 

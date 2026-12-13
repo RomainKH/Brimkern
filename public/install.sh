@@ -64,15 +64,14 @@ main() {
   (cd "$HOME_DIR" && npm run --silent build:sdk >/dev/null)
   ok "Engine built"
 
-  # 4. Headless Chromium: needed for GGUF models (the default .brik model runs without it)
+  # 4. A Chromium browser: only GGUF models outside the presets need it (coder, super-coder and
+  # coder-max run on the native engine). Nothing is downloaded any more: `npx playwright install`
+  # fetched the full playwright package on top of our playwright-core and printed a warning.
   if [ -d "$HOME/Library/Caches/ms-playwright" ] || [ -d "$HOME/.cache/ms-playwright" ] \
      || [ -d "/Applications/Google Chrome.app" ] || command -v google-chrome >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1; then
     ok "Chromium found (for GGUF models)"
   else
-    step "Installing headless Chromium (for GGUF models)"
-    (cd "$HOME_DIR" && npx --yes playwright install chromium >/dev/null 2>&1) \
-      && ok "Chromium installed" \
-      || printf '%s  Chromium could not be installed; .brik models still work. Retry: cd %s && npx playwright install chromium%s\n' "$GRAY" "$HOME_DIR" "$RESET"
+    printf '%s  No Chrome or Chromium found: the presets do not need one; other GGUF models will (install Google Chrome).%s\n' "$GRAY" "$RESET"
   fi
 
   # 5. The `brimkern` command
