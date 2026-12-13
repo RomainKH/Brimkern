@@ -208,8 +208,8 @@ export default function CliDocsClient() {
       <CopySnippet text="irm https://brimkern.com/install.ps1 | iex" label={t('Copy the Windows install command', 'Copier la commande d’installation Windows')} />
       <P>
         {t(
-          'Then run brimkern chat in any project folder. The GPU is used directly: Metal on macOS, Vulkan on Linux, D3D12 on Windows (Vulkan when it offers shader-f16 and subgroups, which D3D12 lacks there). The first launch downloads the default model once (2.53 GB); the next launches read it from ~/.cache/brimkern (measured on the 491 MB model: 35.4 s the first time, 3.4 s the second).',
-          'Lancez ensuite brimkern chat dans n’importe quel dossier de projet. Le GPU est utilisé directement : Metal sur macOS, Vulkan sur Linux, D3D12 sous Windows (Vulkan quand il offre shader-f16 et subgroups, qui manquent là à D3D12). Le premier lancement télécharge le modèle par défaut une fois (2,53 Go) ; les suivants le relisent depuis ~/.cache/brimkern (mesuré sur le modèle de 491 Mo : 35,4 s la première fois, 3,4 s la seconde).'
+          'Then run brimkern chat in any project folder. The GPU is used directly: Metal on macOS, Vulkan on Linux, D3D12 on Windows. The first launch downloads the default model once (2.53 GB); the next launches read it from ~/.cache/brimkern (measured on the 491 MB model: 35.4 s the first time, 3.4 s the second).',
+          'Lancez ensuite brimkern chat dans n’importe quel dossier de projet. Le GPU est utilisé directement : Metal sur macOS, Vulkan sur Linux, D3D12 sous Windows. Le premier lancement télécharge le modèle par défaut une fois (2,53 Go) ; les suivants le relisent depuis ~/.cache/brimkern (mesuré sur le modèle de 491 Mo : 35,4 s la première fois, 3,4 s la seconde).'
         )}
       </P>
       <P>
