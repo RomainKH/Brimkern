@@ -461,6 +461,63 @@ export async function checkGemvTiled(eng: WebGpuEngine, kit: Kit): Promise<boole
 
 // Ce que quantize_q4 / quantize_q8 ont RÉELLEMENT écrit, relu dans la forme du codec CPU (mêmes
 // dispositions : quartets bas = indices pairs, codes int8 dans l'ordre, une f16 par groupe de 32).
+// GEMV tuilé du DÉCODAGE (m = 1, gate non bloquant) : int4 BRIK, int8 et Q4_K natif, contre le CPU sur
+// les poids que le GPU a réellement (codes relus pour q4/q8). n NON multiple de GEMV_RT1_COLS
+// (colonnes de bord), n < C, un et plusieurs tours de voies, formes de Qwen 3 4B (k 2 560 / 9 728).
+export async function checkGemvRt1(eng: WebGpuEngine, kit: Kit): Promise<boolean> {
+	const { rand } = kit;
+	if (!eng.gemvRt1Ok) return true;
+	const G = globalThis as any;
+	let bad: string | null = null;
+	try {
+		const cases: ['q4' | 'q8' | 'q4k', number, number][] = [
+			['q4', 2560, 37], ['q4', 9728, 11], ['q4', 4096, 3], ['q4', 2048, 8],
+			['q8', 2560, 37], ['q8', 9728, 9], ['q8', 2048, 5],
+			['q4k', 2560, 29], ['q4k', 10240, 7], ['q4k', 2048, 3],
+		];
+		for (const [kind, k, n] of cases) {
+			let w: GPUAny, wf: Float32Array;
+			if (kind === 'q4') {
+				const f = eng.uploadGpu(rand(n * k));
+				w = eng.f32ToQ4Gpu(f, n * k);
+				f.destroy?.();
+				wf = dequantizeQ4(await readQ4(eng, w, n * k));
+			} else if (kind === 'q8') {
+				const f = eng.uploadGpu(rand(n * k));
+				w = eng.f32ToQ8Gpu(f, n * k);
+				f.destroy?.();
+				wf = dequantizeQ8(await readQ8(eng, w, n * k));
+			} else {
+				const nb = (n * k) / 256, b = new Uint8Array(nb * 144);
+				for (let i = 0; i < b.length; i++) b[i] = (Math.random() * 256) | 0;
+				for (let j = 0; j < nb; j++) { const dv = new DataView(b.buffer, j * 144); dv.setUint16(0, f32ToF16(0.01 + Math.random() * 0.02), true); dv.setUint16(2, f32ToF16(0.005 + Math.random() * 0.01), true); }
+				wf = dequantQ4KCpu(b, nb);
+				w = eng.uploadKq('Q4_K', b);
+			}
+			const a = rand(k);
+			const ref = new Float32Array(n);
+			for (let c = 0; c < n; c++) { let acc = 0; for (let i = 0; i < k; i++) acc += a[i] * wf[c * k + i]; ref[c] = acc; }
+			const ab = eng.storage(a.byteLength); eng.device.queue.writeBuffer(ab, 0, a);
+			const trash: GPUAny[] = [];
+			const enc = eng.device.createCommandEncoder();
+			const out = eng.recMM(enc, trash, ab, w, 1, k, n, false);
+			const read = eng.device.createBuffer({ size: n * 4, usage: G.GPUBufferUsage.COPY_DST | G.GPUBufferUsage.MAP_READ });
+			enc.copyBufferToBuffer(out, 0, read, 0, n * 4);
+			eng.device.queue.submit([enc.finish()]);
+			await read.mapAsync(G.GPUMapMode.READ);
+			const got = new Float32Array(read.getMappedRange().slice(0));
+			read.unmap(); read.destroy();
+			destroyWeightHandle(w);
+			eng.release([...trash, ab]);
+			let mx = 0; for (const v of ref) mx = Math.max(mx, Math.abs(v));
+			if (!got.every((v, i) => Math.abs(v - ref[i]) <= 2e-3 * (mx + 1))) { bad = `${kind} k=${k} n=${n}`; break; }
+		}
+	} catch (e) { bad = String(e); }
+	if (bad) { eng.gemvRt1Ok = false; console.error(`[selfValidate] GEMV tuilé du décodage KO (${bad}) : repli sur matmul_t_*_vec.`); }
+	else console.log('[selfValidate] GEMV tuilé du décodage OK (int4, int8, Q4_K natif, m = 1)');
+	return true;
+}
+
 async function readQ4(eng: WebGpuEngine, q: { nib: GPUAny; sc: GPUAny; mn: GPUAny }, nElems: number): Promise<Q4Tensor> {
 	const groups = nElems / 32, sz = Math.ceil(groups / 2) * 4;
 	const [nib, sc, mn] = await Promise.all([readBytes(eng, q.nib, nElems / 2), readBytes(eng, q.sc, sz), readBytes(eng, q.mn, sz)]);

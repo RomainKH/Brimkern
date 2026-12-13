@@ -10,7 +10,7 @@ import { f16ToF32, f32ToF16, conv3dCpu, ltxNormActCpu, ltxD2sCpu, ltxUnpatchifyC
 import type { WebGpuEngine } from './kernels';
 import { makeKit, type Kit } from './validate/kit';
 import { urlFlag } from './urlFlags';
-import { checkMatmul, checkGemvMulti, checkGemvTiled } from './validate/matmul';
+import { checkMatmul, checkGemvMulti, checkGemvTiled, checkGemvRt1 } from './validate/matmul';
 import { checkDsparkMarkov } from './validate/dspark';
 import { checkElementwise, checkRope, checkAttention, checkAttentionSplit, checkRmsnormVec, checkLayerForward, checkAttentionWide } from './validate/transformer';
 import { checkTopKPar, checkDecodePath } from './validate/decode';
@@ -30,11 +30,15 @@ export async function selfValidate(eng: WebGpuEngine): Promise<boolean> {
 	// (Un échec bloquant avant son test le laisse coupé : le moteur refuse alors tout modèle.)
 	const gemvRtWanted = eng.gemvRtOk;
 	eng.gemvRtOk = false;
-	if (!(await selfValidateSections(eng, kit, gemvRtWanted))) return false;
+	// Même règle pour le GEMV tuilé du DÉCODAGE (m = 1) : toutes les sections antérieures passent par
+	// recMM à m = 1 (chemin résident, archis) — elles jugent les *_vec, checkGemvRt1 juge le nouveau.
+	const gemvRt1Wanted = eng.gemvRt1Ok;
+	eng.gemvRt1Ok = false;
+	if (!(await selfValidateSections(eng, kit, gemvRtWanted, gemvRt1Wanted))) return false;
 	return selfValidateTail(eng);
 }
 
-async function selfValidateSections(eng: WebGpuEngine, kit: Kit, gemvRtWanted: boolean): Promise<boolean> {
+async function selfValidateSections(eng: WebGpuEngine, kit: Kit, gemvRtWanted: boolean, gemvRt1Wanted: boolean): Promise<boolean> {
 	// ?validateall=1 (diagnostic) : un échec bloquant est consigné et la validation CONTINUE, pour
 	// voir en un seul lancement TOUT ce qui tombe sur un GPU qu'on n'a pas sous la main (sous D3D12,
 	// chaque passage de la CI ne montrait que le premier échec : Q5_0, puis Q6_K…).
@@ -70,6 +74,8 @@ async function selfValidateSections(eng: WebGpuEngine, kit: Kit, gemvRtWanted: b
 	if (!(await go(checkGemvMulti(eng, kit)))) return false;
 	eng.gemvRtOk = gemvRtWanted;
 	if (!(await go(checkGemvTiled(eng, kit)))) return false;
+	eng.gemvRt1Ok = gemvRt1Wanted;
+	if (!(await go(checkGemvRt1(eng, kit)))) return false;
 	if (!(await go(checkDsparkMarkov(eng, kit)))) return false;
 	if (failures.length) {
 		eng.validationFailure = failures.join(', ');

@@ -293,6 +293,10 @@ export class WebGpuEngine {
 	// GEMM Q4_K de prefill (déquantifié puis requantifié À CHAQUE APPEL dès m ≥ 9). Gate posé par
 	// selfValidate (checkGemvTiled, contre le CPU), ou ?gemvrt=0 → les chemins précédents.
 	gemvRtOk = true;
+	// Même GEMV tuilé AU DÉCODAGE (m = 1, int4 BRIK, int8 et Q4_K natif) : GEMV_RT1_COLS lignes par
+	// workgroup au lieu d'une (cf. wgsl/gemv.ts — 77,6 % du temps GPU d'une RTX 3060 dans q4_vec).
+	// Gate posé par selfValidate (checkGemvRt1, contre le CPU), ou ?gemvrt1=0 → *_vec.
+	gemvRt1Ok = true;
 	// Chemin LFM2 100 % RÉSIDENT (forwardToken → une soumission/un readback, état conv + K/V GPU) :
 	// true par défaut ; false → repli sur le forwardToken JS (correct, lent). Forcé par ?lfm2resident=0.
 	lfm2ResidentOk = true;
@@ -464,6 +468,10 @@ export class WebGpuEngine {
 			if (urlFlag('gemvrt') === '0') {
 				this.gemvRtOk = false;
 				console.warn('[webgpu] GEMV tuilé (m = 2 à 16) COUPÉ par ?gemvrt=0 : GEMV 4 colonnes / prefill');
+			}
+			if (urlFlag('gemvrt1') === '0') {
+				this.gemvRt1Ok = false;
+				console.warn('[webgpu] GEMV tuilé du décodage COUPÉ par ?gemvrt1=0 : matmul_t_*_vec');
 			}
 			if (urlFlag('dspark') === '0') {
 				this.dsparkOk = false;

@@ -6,7 +6,7 @@
 // L'import de la classe en valeur (constantes statiques) est circulaire mais ne sert qu'à l'appel.
 
 import { WG } from '../limits';
-import { GEMV_RT_MAX, gemvRtName, gemvRtCols, pq2RtName, PQ2_RT_COLS, PQ2_RT2_COLS } from '../wgsl/gemv';
+import { GEMV_RT_MAX, GEMV_RT1_COLS, gemvRtName, gemvRtCols, pq2RtName, PQ2_RT_COLS, PQ2_RT2_COLS } from '../wgsl/gemv';
 import { WebGpuEngine } from '../kernels';
 import type { LayerCfg } from '../kernels';
 
@@ -30,7 +30,11 @@ export function recMatmulQ4(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[], a:
 	const out = this.storage(m * n * 4);
 	// Prefill : m ≥ 32 → GEMM tuilé 32×64 bloqué en registres (chaque poids déquantifié une fois
 	// pour 32 lignes) ; 2 ≤ m < 32 → kernel 4 lignes par invocation ; décodage (m==1) → 1 ligne.
-	if (m === 1 && this.gemvOk) {
+	if (m === 1 && this.gemvRt1Ok && k % 32 === 0) {
+		// Décodage : GEMV_RT1_COLS lignes par workgroup, activations lues une fois (cf. GEMV_RT1_COLS).
+		const g = this.gemvGrid(Math.ceil(n / GEMV_RT1_COLS));
+		this.recordPass(enc, gemvRtName('q4', 1, GEMV_RT1_COLS), [this.uniform([m, k, n, g.stride]), a, q4.nib, q4.sc, q4.mn, out], g.grid);
+	} else if (m === 1 && this.gemvOk) {
 		// Décodage : un workgroup de 64 threads PAR ligne de sortie (cf. matmul_t_q4_vec).
 		const g = this.gemvGrid(n);
 		this.recordPass(enc, 'matmul_t_q4_vec', [this.uniform([m, k, n, g.stride]), a, q4.nib, q4.sc, q4.mn, out], g.grid);
@@ -58,7 +62,10 @@ export function recMatmulQ8(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[], a:
 	const out = this.storage(m * n * 4);
 	// Prefill : m ≥ 32 → GEMM tuilé 32×64 bloqué en registres (chaque poids déquantifié une fois
 	// pour 32 lignes) ; 2 ≤ m < 32 → kernel 4 lignes par invocation ; décodage (m==1) → 1 ligne.
-	if (m === 1 && this.gemvOk) {
+	if (m === 1 && this.gemvRt1Ok && k % 32 === 0) {
+		const g = this.gemvGrid(Math.ceil(n / GEMV_RT1_COLS));
+		this.recordPass(enc, gemvRtName('q8', 1, GEMV_RT1_COLS), [this.uniform([m, k, n, g.stride]), a, q8.codes, q8.sc, out], g.grid);
+	} else if (m === 1 && this.gemvOk) {
 		const g = this.gemvGrid(n);
 		this.recordPass(enc, 'matmul_t_q8_vec', [this.uniform([m, k, n, g.stride]), a, q8.codes, q8.sc, out], g.grid);
 	} else if (m >= 2 && m <= GEMV_RT_MAX && this.gemvRtOk && k % 32 === 0) {
@@ -98,6 +105,14 @@ export function recMatmulKq(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[], a:
 		const out = this.storage(n * 4);
 		const dims = this.uniform([1, k, n, g.stride]);
 		this.recordPass(enc, pq2RtName(1, PQ2_RT_COLS), [dims, a, w.buf, out], g.grid);
+		trash.push(dims, out);
+		return out;
+	}
+	if (m === 1 && w.kq === 'Q4_K' && this.gemvRt1Ok) {
+		const g = this.gemvGrid(Math.ceil(n / GEMV_RT1_COLS));
+		const out = this.storage(n * 4);
+		const dims = this.uniform([1, k, n, g.stride]);
+		this.recordPass(enc, gemvRtName('q4k', 1, GEMV_RT1_COLS), [dims, a, w.buf, out], g.grid);
 		trash.push(dims, out);
 		return out;
 	}

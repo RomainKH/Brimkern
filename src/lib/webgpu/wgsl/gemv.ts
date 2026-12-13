@@ -664,19 +664,37 @@ export const GEMV_WGSL = {
 // par (M, C) exact, compilé à la demande (generatedShader). Grille : ⌈n / C⌉ workgroups (foulée).
 export const GEMV_RT_MAX = 16;
 export const gemvRtCols = (m: number): number => (m <= 8 ? 4 : 2);
-export const gemvRtName = (fmt: 'q8' | 'q4k', m: number, cols = gemvRtCols(m)): string => `matmul_t_${fmt}_rt${m}x${cols}`;
+export const gemvRtName = (fmt: 'q8' | 'q4k' | 'q4', m: number, cols = gemvRtCols(m)): string => `matmul_t_${fmt}_rt${m}x${cols}`;
+// DÉCODAGE (m = 1) : C lignes de poids par workgroup au lieu d'une (matmul_t_q4_vec, q8_vec, q4k_vec).
+// Profil d'une RTX 3060 (Edge, 2026-12-13) : matmul_t_q4_vec = 77,6 % du temps GPU, 343 µs par appel
+// sur Qwen 3 4B, ~23 Go/s sur 360 — un workgroup de 64 voies par ligne (≈ 1,26 M workgroups par
+// token, chacun 1,3 Ko de poids puis 7 barrières de réduction) et des activations relues à chaque
+// ligne. Le M4 l'absorbe, pas NVIDIA. Même remède que PQ2_0 (§ 34.2 ter) : 8 lignes par workgroup,
+// activations lues une fois, une seule barrière.
+export const GEMV_RT1_COLS = 8;
 
-export function gemvRtWgsl(fmt: 'q8' | 'q4k', M: number, C: number): string {
+export function gemvRtWgsl(fmt: 'q8' | 'q4k' | 'q4', M: number, C: number): string {
 	const R = [...Array(M).keys()], Cs = [...Array(C).keys()], MC = M * C, P = MC + 1;
-	const q4k = fmt === 'q4k';
-	const bindings = q4k
+	const q4k = fmt === 'q4k', q4 = fmt === 'q4';
+	const bindings = q4
+		? `@group(0) @binding(2) var<storage, read> nib: array<u32>;
+		@group(0) @binding(3) var<storage, read> sc: array<u32>;
+		@group(0) @binding(4) var<storage, read> mn: array<u32>;
+		@group(0) @binding(5) var<storage, read_write> y: array<f32>;`
+		: q4k
 		? `@group(0) @binding(2) var<storage, read> q: array<u32>;
 		@group(0) @binding(3) var<storage, read_write> y: array<f32>;
 		fn byteAt(base: u32, k: u32) -> u32 { return (q[base + (k >> 2u)] >> ((k & 3u) * 8u)) & 0xFFu; }`
 		: `@group(0) @binding(2) var<storage, read> codes: array<u32>;
 		@group(0) @binding(3) var<storage, read> sc: array<u32>;
 		@group(0) @binding(4) var<storage, read_write> y: array<f32>;`;
-	const colHead = Cs.map((c) => q4k ? `
+	// int4 BRIK (q4web) : 8 quartets par mot, groupe de 32 = 4 mots ; v = q·s + mn (s, mn en f16 par
+	// paire dans un u32) — même lecture que matmul_t_q4_vec : le quartet i du mot j est l'élément 8j+i.
+	const colHead = Cs.map((c) => q4 ? `
+				let si${c} = cc${c} * nSub + g;
+				let s${c} = unpack2x16float(sc[si${c} >> 1u])[si${c} & 1u];
+				let m${c} = vec4<f32>(unpack2x16float(mn[si${c} >> 1u])[si${c} & 1u]);
+				let w${c} = cc${c} * (d.k / 8u) + g * 4u;` : q4k ? `
 				let b${c} = (cc${c} * nSb + sb) * 36u;
 				var sc${c}: u32; var mn${c}: u32;
 				if (j8 < 4u) { sc${c} = byteAt(b${c}, 4u + j8) & 63u; mn${c} = byteAt(b${c}, 8u + j8) & 63u; }
@@ -689,7 +707,10 @@ export function gemvRtWgsl(fmt: 'q8' | 'q4k', M: number, C: number): string {
 				let w${c} = cc${c} * kv + g * 8u;`).join('');
 	const perWord = Cs.map((c) => `
 					{
-						${q4k
+						${q4
+		? `let word = nib[w${c} + (w >> 1u)] >> ((w & 1u) * 16u);
+						let v = vec4<f32>(f32(word & 0xFu), f32((word >> 4u) & 0xFu), f32((word >> 8u) & 0xFu), f32((word >> 12u) & 0xFu)) * s${c} + m${c};`
+		: q4k
 		? `let word = q[w${c} + w] >> sh;
 						let v = vec4<f32>(f32(word & 0xFu), f32((word >> 8u) & 0xFu), f32((word >> 16u) & 0xFu), f32((word >> 24u) & 0xFu)) * dd${c} - mm${c};`
 		: `let word = codes[w${c} + w];
@@ -814,10 +835,10 @@ export function generatedShader(name: string): string | null {
 		if (M < 1 || C < 1 || M * C > 32 || 64 % (M * C) !== 0) return null;
 		return pq2RtWgsl(M, C);
 	}
-	const m = /^matmul_t_(q8|q4k)_rt(\d+)x(\d+)$/.exec(name);
+	const m = /^matmul_t_(q8|q4k|q4)_rt(\d+)x(\d+)$/.exec(name);
 	if (!m) return null;
 	const M = Number(m[2]), C = Number(m[3]);
 	// M·C ≤ 32 : la mémoire partagée de la réduction (64 × (M·C+1) f32) reste sous les 16 Kio garantis.
 	if (M < 1 || M > GEMV_RT_MAX || C < 1 || M * C > 32) return null;
-	return gemvRtWgsl(m[1] as 'q8' | 'q4k', M, C);
+	return gemvRtWgsl(m[1] as 'q8' | 'q4k' | 'q4', M, C);
 }
