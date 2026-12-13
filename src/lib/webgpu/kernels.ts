@@ -919,11 +919,15 @@ export class WebGpuEngine {
 	}
 	uniform(u32: number[], floatTail?: { offset: number; value: number | number[] }): GPUAny {
 		const b = this.uniformOf(32);
-		this.device.queue.writeBuffer(b, 0, new Uint32Array(u32));
-		if (floatTail) {
-			const vals = Array.isArray(floatTail.value) ? floatTail.value : [floatTail.value];
-			this.device.queue.writeBuffer(b, floatTail.offset, new Float32Array(vals));
-		}
+		if (!floatTail) { this.device.queue.writeBuffer(b, 0, new Uint32Array(u32)); return b; }
+		// UNE écriture (entiers puis flottants dans le même tableau, les flottants l'emportent en cas de
+		// recouvrement, comme l'ordre des deux écritures d'avant) : chaque writeBuffer est un appel natif.
+		const vals = Array.isArray(floatTail.value) ? floatTail.value : [floatTail.value];
+		const words = Math.max(u32.length, floatTail.offset / 4 + vals.length);
+		const raw = new Uint32Array(words);
+		raw.set(u32);
+		new Float32Array(raw.buffer, floatTail.offset, vals.length).set(vals);
+		this.device.queue.writeBuffer(b, 0, raw);
 		return b;
 	}
 

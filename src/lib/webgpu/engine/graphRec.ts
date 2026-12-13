@@ -26,64 +26,74 @@ export function recMatmulT(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[], a: 
 
 // Fused int4 matmul recorded into the encoder (weight is a {nib,sc,mn} q4web triple).
 export function recMatmulQ4(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[], a: GPUAny, q4: GPUAny, m: number, k: number, n: number): GPUAny {
-	const dims = this.uniform([m, k, n]);
+	// UN uniforme par matmul, posé par la branche choisie : le décodage en créait deux (`dims`, jamais
+	// lu par le GEMV, plus le sien, jamais rendu au pool — un tampon neuf par GEMV et par jeton).
+	const dimsOf = (stride = 0): GPUAny => { const u = this.uniform([m, k, n, stride]); trash.push(u); return u; };
 	const out = this.storage(m * n * 4);
 	// Prefill : m ≥ 32 → GEMM tuilé 32×64 bloqué en registres (chaque poids déquantifié une fois
 	// pour 32 lignes) ; 2 ≤ m < 32 → kernel 4 lignes par invocation ; décodage (m==1) → 1 ligne.
 	if (m === 1 && this.gemvOk) {
 		// Décodage : un workgroup de 64 threads PAR ligne de sortie (cf. matmul_t_q4_vec).
 		const g = this.gemvGrid(n);
-		this.recordPass(enc, 'matmul_t_q4_vec', [this.uniform([m, k, n, g.stride]), a, q4.nib, q4.sc, q4.mn, out], g.grid);
+		const u = dimsOf(g.stride);
+		this.recordPass(enc, 'matmul_t_q4_vec', [u, a, q4.nib, q4.sc, q4.mn, out], g.grid);
 	} else if (m <= 8 && this.gemvMOk && k % 32 === 0) {
 		// Petits lots : GEMV « 4 colonnes » (cf. matmul_t_q4_vecm).
 		const g = this.gemv4Grid(n);
-		this.recordPass(enc, 'matmul_t_q4_vecm', [this.uniform([m, k, n, g.stride]), a, q4.nib, q4.sc, q4.mn, out], g.grid);
+		const u = dimsOf(g.stride);
+		this.recordPass(enc, 'matmul_t_q4_vecm', [u, a, q4.nib, q4.sc, q4.mn, out], g.grid);
 	} else if (m >= 64 && this.qSharedOk && this.qShared2Ok) {
 		// v2 dès m ≥ 64 : en dessous, la moitié de la tuile de 64 lignes serait du travail perdu.
-		this.recordPass(enc, 'matmul_t_q4_shared2', [dims, a, q4.nib, q4.sc, q4.mn, out], [Math.ceil(n / 128), Math.ceil(m / 64), 1]);
+		this.recordPass(enc, 'matmul_t_q4_shared2', [dimsOf(), a, q4.nib, q4.sc, q4.mn, out], [Math.ceil(n / 128), Math.ceil(m / 64), 1]);
 	} else if (m >= 32 && this.qSharedOk) {
-		this.recordPass(enc, 'matmul_t_q4_shared', [dims, a, q4.nib, q4.sc, q4.mn, out], [Math.ceil(n / 64), Math.ceil(m / 32), 1]);
+		this.recordPass(enc, 'matmul_t_q4_shared', [dimsOf(), a, q4.nib, q4.sc, q4.mn, out], [Math.ceil(n / 64), Math.ceil(m / 32), 1]);
 	} else if (m >= 2) {
-		this.recordPass(enc, 'matmul_t_q4_tiled', [dims, a, q4.nib, q4.sc, q4.mn, out], [Math.ceil(Math.ceil(m / 4) / 8), Math.ceil(n / 8), 1]);
+		this.recordPass(enc, 'matmul_t_q4_tiled', [dimsOf(), a, q4.nib, q4.sc, q4.mn, out], [Math.ceil(Math.ceil(m / 4) / 8), Math.ceil(n / 8), 1]);
 	} else {
-		this.recordPass(enc, 'matmul_t_q4', [dims, a, q4.nib, q4.sc, q4.mn, out], [Math.ceil(m / 8), Math.ceil(n / 8), 1]);
+		this.recordPass(enc, 'matmul_t_q4', [dimsOf(), a, q4.nib, q4.sc, q4.mn, out], [Math.ceil(m / 8), Math.ceil(n / 8), 1]);
 	}
-	trash.push(dims, out);
+	trash.push(out);
 	return out;
 }
 
 // Fused int8 matmul recorded into the encoder (weight is a {codes,sc} q8web pair).
 export function recMatmulQ8(this: WebGpuEngine, enc: GPUAny, trash: GPUAny[], a: GPUAny, q8: GPUAny, m: number, k: number, n: number): GPUAny {
-	const dims = this.uniform([m, k, n]);
+	// UN uniforme par matmul, posé par la branche choisie : le décodage en créait deux (`dims`, jamais
+	// lu par le GEMV, plus le sien, jamais rendu au pool — un tampon neuf par GEMV et par jeton).
+	const dimsOf = (stride = 0): GPUAny => { const u = this.uniform([m, k, n, stride]); trash.push(u); return u; };
 	const out = this.storage(m * n * 4);
 	// Prefill : m ≥ 32 → GEMM tuilé 32×64 bloqué en registres (chaque poids déquantifié une fois
 	// pour 32 lignes) ; 2 ≤ m < 32 → kernel 4 lignes par invocation ; décodage (m==1) → 1 ligne.
 	if (m === 1 && this.gemvOk) {
 		const g = this.gemvGrid(n);
-		this.recordPass(enc, 'matmul_t_q8_vec', [this.uniform([m, k, n, g.stride]), a, q8.codes, q8.sc, out], g.grid);
+		const u = dimsOf(g.stride);
+		this.recordPass(enc, 'matmul_t_q8_vec', [u, a, q8.codes, q8.sc, out], g.grid);
 	} else if (m >= 2 && m <= GEMV_RT_MAX && this.gemvRtOk && k % 32 === 0) {
 		// Petits lots (vérification spéculative, appels groupés) : GEMV tuilé en registres (§ 34.8).
 		const g = this.gemvGrid(Math.ceil(n / gemvRtCols(m)));
-		this.recordPass(enc, gemvRtName('q8', m), [this.uniform([m, k, n, g.stride]), a, q8.codes, q8.sc, out], g.grid);
+		const u = dimsOf(g.stride);
+		this.recordPass(enc, gemvRtName('q8', m), [u, a, q8.codes, q8.sc, out], g.grid);
 	} else if (m === 2 && this.gemvMOk && k % 32 === 0) {
 		const g = this.gemvGrid(n);
-		this.recordPass(enc, 'matmul_t_q8_vec2', [this.uniform([m, k, n, g.stride]), a, q8.codes, q8.sc, out], g.grid);
+		const u = dimsOf(g.stride);
+		this.recordPass(enc, 'matmul_t_q8_vec2', [u, a, q8.codes, q8.sc, out], g.grid);
 	} else if (m <= 8 && this.gemvMOk && k % 32 === 0) {
 		// Petits lots (vérification spéculative, appels groupés) : GEMV « 4 colonnes ». À m = 1 il
 		// perdait en situation (cf. matmul_t_q8_vecm) : le GEMV par colonne reste le chemin du décodage.
 		const g = this.gemv4Grid(n);
-		this.recordPass(enc, 'matmul_t_q8_vecm', [this.uniform([m, k, n, g.stride]), a, q8.codes, q8.sc, out], g.grid);
+		const u = dimsOf(g.stride);
+		this.recordPass(enc, 'matmul_t_q8_vecm', [u, a, q8.codes, q8.sc, out], g.grid);
 	} else if (m >= 64 && this.qSharedOk && this.qShared2Ok) {
 		// v2 dès m ≥ 64 : en dessous, la moitié de la tuile de 64 lignes serait du travail perdu.
-		this.recordPass(enc, 'matmul_t_q8_shared2', [dims, a, q8.codes, q8.sc, out], [Math.ceil(n / 128), Math.ceil(m / 64), 1]);
+		this.recordPass(enc, 'matmul_t_q8_shared2', [dimsOf(), a, q8.codes, q8.sc, out], [Math.ceil(n / 128), Math.ceil(m / 64), 1]);
 	} else if (m >= 32 && this.qSharedOk) {
-		this.recordPass(enc, 'matmul_t_q8_shared', [dims, a, q8.codes, q8.sc, out], [Math.ceil(n / 64), Math.ceil(m / 32), 1]);
+		this.recordPass(enc, 'matmul_t_q8_shared', [dimsOf(), a, q8.codes, q8.sc, out], [Math.ceil(n / 64), Math.ceil(m / 32), 1]);
 	} else if (m >= 2) {
-		this.recordPass(enc, 'matmul_t_q8_tiled', [dims, a, q8.codes, q8.sc, out], [Math.ceil(Math.ceil(m / 4) / 8), Math.ceil(n / 8), 1]);
+		this.recordPass(enc, 'matmul_t_q8_tiled', [dimsOf(), a, q8.codes, q8.sc, out], [Math.ceil(Math.ceil(m / 4) / 8), Math.ceil(n / 8), 1]);
 	} else {
-		this.recordPass(enc, 'matmul_t_q8', [dims, a, q8.codes, q8.sc, out], [Math.ceil(m / 8), Math.ceil(n / 8), 1]);
+		this.recordPass(enc, 'matmul_t_q8', [dimsOf(), a, q8.codes, q8.sc, out], [Math.ceil(m / 8), Math.ceil(n / 8), 1]);
 	}
-	trash.push(dims, out);
+	trash.push(out);
 	return out;
 }
 
