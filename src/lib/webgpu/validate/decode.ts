@@ -127,6 +127,20 @@ export async function checkDecodePath(eng: WebGpuEngine, kit: Kit): Promise<bool
 		await eng.runDecodeGpu(x.slice(0, 3 * d), { ...cfg, seq: 3 }, [gpuW], 0, finalNormBuf, 'selftest-B');
 		const dec = await eng.runDecodeGpu(x.slice(3 * d, 4 * d), { ...cfg, seq: 1 }, [gpuW], 3, finalNormBuf, 'selftest-B');
 		if (!closeRel(dec, ref, 8e-3)) { eng.resetKvGpu(); eng.kvQuant = savedKv; return fail('runDecodeGpu.decode'); }
+		// (c) Soumission fractionnée (chunkSubmitOk) : sur 3 couches, deux soumissions anticipées (après
+		// 1 et 2 couches). Mêmes kernels dans le même ordre, seul le découpage change : le résultat
+		// doit être IDENTIQUE au bit près à la soumission unique. Gate non bloquant.
+		if (eng.chunkSubmitOk) {
+			const three = [gpuW, gpuW, gpuW];
+			eng.resetKvGpu(); eng.chunkSubmitOk = false;
+			const one = await eng.runDecodeGpu(x, { ...cfg, seq: 4 }, three, 0, finalNormBuf, 'selftest-C');
+			eng.resetKvGpu(); eng.chunkSubmitOk = true;
+			const split = await eng.runDecodeGpu(x, { ...cfg, seq: 4 }, three, 0, finalNormBuf, 'selftest-D');
+			if (!(one.length === split.length && one.every((v, i) => v === split[i]))) {
+				eng.chunkSubmitOk = false;
+				console.error('[selfValidate] soumission fractionnée ≠ soumission unique → repli une soumission par forward');
+			}
+		}
 		eng.kvQuant = savedKv;
 
 		eng.resetKvGpu();

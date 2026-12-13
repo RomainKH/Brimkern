@@ -275,7 +275,7 @@ export abstract class GraphModel<Extra> extends CustomWebModel {
 		const e = this.engine;
 		const { embeds, extra, tiles } = await this.prepare(tokens, pastLen, sessionId);
 		const trash: Gpu[] = [];
-		const enc = e.device.createCommandEncoder();
+		const enc = e.encoder();
 		const last = this.recordForward(enc, trash, embeds, extra, tokens.length, pastLen);
 		const logits = this.recordHead(enc, trash, last, 1, tiles);
 		const out = this.recordTopK(enc, trash, logits, this.projVocab, recent, penalty);
@@ -293,7 +293,7 @@ export abstract class GraphModel<Extra> extends CustomWebModel {
 		T?.('préparation CPU', t0); t0 = performance.now();
 		const vocab = this.projVocab;
 		const trash: Gpu[] = [];
-		const enc = e.device.createCommandEncoder();
+		const enc = e.encoder();
 		const last = this.recordForward(enc, trash, embeds, extra, tokens.length, pastLen);
 		// PAR recordHead, comme topKKV : une sous-classe peut transformer l'entrée de la tête. La copie
 		// en ligne qui était ici sautait la rotation de Hadamard de Qwen35Model (Bonsai 27B) — logits

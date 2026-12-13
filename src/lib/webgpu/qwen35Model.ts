@@ -33,26 +33,10 @@ import { GateError } from './gateError';
 
 interface AttnWeights { wq: Gpu; wqGate: Gpu; wk: Gpu; wv: Gpu; wo: Gpu; qNorm: Gpu; kNorm: Gpu }
 
-// ENCODEUR FENDU (ROADMAP § 34.2 ter). Un jeton de Bonsai 27B enregistre ~1 400 passes : 15,7 ms de
-// CPU pendant lesquelles le GPU attendait (une seule soumission, faite APRÈS tout l'enregistrement).
-// recordLayers soumet ce qui est enregistré toutes les SPLIT_LAYERS couches et repart sur un
-// encodeur neuf : le GPU exécute les premières couches pendant que le CPU enregistre les suivantes.
-// L'ordre de la file garantit le reste — les tampons recyclés d'une couche à l'autre sont relus
-// dans l'ordre, et un writeBuffer fait après une soumission passe après elle. Expose ce que le
-// moteur demande à un encodeur (beginComputePass, copyBufferToBuffer, clearBuffer, finish).
-// Kill-switch ?splitsubmit=0 → une seule soumission (bras témoin).
-const SPLIT_LAYERS = 8;
-const splitSubmitOn = (() => { try { return urlFlag('splitsubmit') !== '0'; } catch { return true; } })();
-class SplitEncoder {
-	private enc: Gpu;
-	constructor(private device: Gpu) { this.enc = device.createCommandEncoder(); }
-	beginComputePass(desc?: unknown) { return this.enc.beginComputePass(desc); }
-	copyBufferToBuffer(src: Gpu, so: number, dst: Gpu, dOff: number, size: number) { return this.enc.copyBufferToBuffer(src, so, dst, dOff, size); }
-	clearBuffer(buf: Gpu, offset?: number, size?: number) { return this.enc.clearBuffer(buf, offset, size); }
-	flush(): void { this.device.queue.submit([this.enc.finish()]); this.enc = this.device.createCommandEncoder(); }
-	finish(): Gpu { return this.enc.finish(); }
-}
-const newEncoder = (device: Gpu): Gpu => (splitSubmitOn ? new SplitEncoder(device) : device.createCommandEncoder());
+// ENCODEUR FENDU (ROADMAP § 34.2 ter, § 36) : la soumission anticipée du forward est celle du moteur
+// (e.encoder() + e.flushAt, engine/splitEncoder.ts, gate checkDecodePath, ?chunksubmit=0 — alias
+// ?splitsubmit=0, le bras témoin de la mesure Bonsai). La branche Bonsai en avait écrit une locale
+// (toutes les 8 couches, +5,5 % sur le 27B), en parallèle de celle du moteur : une seule reste.
 
 // qwen35moe : experts routés (tenseurs K-quant NATIFS [E][n][k], lus à l'expert près par les GEMV
 // indexés) + expert partagé à porte sigmoïde. Routeur et porte en f32 : un arrondi int8 du routeur
@@ -445,7 +429,7 @@ export class Qwen35Model extends GraphModel<null> {
 				x = e.recBinary(enc, trash, 'add', h, e.recMM(enc, trash, this.rotIn(enc, trash, g, T, ffn, [`${p}.ffn_down.weight`]), w.wdown, T, ffn, d, false), T * d);
 			}
 			e.recycleStorage(trash.slice(layerStart).filter((b) => b !== x));
-			if ((i + 1) % SPLIT_LAYERS === 0 && i + 1 < this.nLayer && enc instanceof SplitEncoder) enc.flush();
+			e.flushAt(enc, i, this.nLayer); // soumission anticipée (encodeur fractionnable seulement)
 		}
 		return e.recRmsnorm(enc, trash, x, this.finalNormGpu, T, d, eps);
 	}
@@ -475,12 +459,12 @@ export class Qwen35Model extends GraphModel<null> {
 		return e.recBinary(enc, trash, 'add', routed, e.recHeadGate(enc, trash, sh, sg, T * d, d), T * d);
 	}
 
-	// Chemin du chat : celui de GraphModel.topKKV, sur un encodeur fendu (cf. SplitEncoder).
+	// Chemin du chat : celui de GraphModel.topKKV, sur un encodeur fendu (e.encoder()).
 	async topKKV(tokens: number[], pastLen: number, sessionId: string, recent: number[], penalty: number): Promise<{ ids: Uint32Array; vals: Float32Array }> {
 		const e = this.engine;
 		const { embeds, extra, tiles } = await this.prepare(tokens, pastLen, sessionId);
 		const trash: Gpu[] = [];
-		const enc = newEncoder(e.device);
+		const enc = e.encoder();
 		const last = this.recordForward(enc, trash, embeds, extra, tokens.length, pastLen);
 		const logits = this.recordHead(enc, trash, last, 1, tiles);
 		const out = this.recordTopK(enc, trash, logits, this.projVocab, recent, penalty);
@@ -526,7 +510,7 @@ export class Qwen35Model extends GraphModel<null> {
 		const e = this.engine, { d } = this.manifest.config, T = tokens.length;
 		const { embeds, tiles } = await this.prepare(tokens, pastLen, sessionId);
 		const trash: Gpu[] = [];
-		const enc = e.device.createCommandEncoder();
+		const enc = e.encoder();
 		const normed = this.recordLayers(enc, trash, embeds, T, pastLen);
 		const lastRow = e.storage(d * 4); trash.push(lastRow);
 		enc.copyBufferToBuffer(normed, (T - 1) * d * 4, lastRow, 0, d * 4);
@@ -571,7 +555,7 @@ export class Qwen35Model extends GraphModel<null> {
 		const e = this.engine, { d } = this.manifest.config, vocab = this.projVocab;
 		const { embeds, tiles } = await this.prepare([y, draft], P, sessionId);
 		const trash: Gpu[] = [];
-		const enc = newEncoder(e.device);
+		const enc = e.encoder();
 		const normed = this.recordLayers(enc, trash, embeds, 2, P, true);
 		enc.copyBufferToBuffer(normed, 0, this.hVerify, 0, 2 * d * 4);
 		const logits = this.recordHead(enc, trash, normed, 2, tiles);
