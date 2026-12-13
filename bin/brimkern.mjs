@@ -1642,8 +1642,10 @@ async function printGpuInfo() {
   }
   const gpu = createDawnGpu(create);
   console.log(`\n${C.boldRed}Brimkern CLI${C.reset} — GPU (Dawn ${dawnBackendLabel()}, ${process.platform}-${process.arch})\n`);
+  let found = false;
   for (const powerPreference of ['high-performance', 'low-power']) {
     const adapter = gpu && await gpu.requestAdapter({ powerPreference }).catch(() => null);
+    if (adapter) found = true;
     if (!adapter) {
       const why = process.env.BRIMKERN_GPU_ADAPTER ? ` (BRIMKERN_GPU_ADAPTER=${process.env.BRIMKERN_GPU_ADAPTER})` : '';
       console.log(`  ${powerPreference.padEnd(17)}: ${C.red}${t('no adapter', 'aucun adaptateur')}${why}${C.reset}`);
@@ -1656,6 +1658,29 @@ async function printGpuInfo() {
     console.log(`  ${powerPreference.padEnd(17)}: ${C.bold}${name}${C.reset}`);
     console.log(`  ${''.padEnd(17)}  ${feats}`);
     console.log(`  ${''.padEnd(17)}  maxBufferSize ${gb(adapter.limits.maxBufferSize)} · maxStorageBufferBindingSize ${gb(adapter.limits.maxStorageBufferBindingSize)}${i.subgroupMinSize ? ` · subgroups ${i.subgroupMinSize}-${i.subgroupMaxSize}` : ''}`);
+  }
+  // Rien trouvé : on essaie les autres backends, avec et sans adaptateur de repli, et on dit lequel
+  // répond. Le premier passage sur Windows (runner GitHub, sans GPU) n'avait AUCUN adaptateur en
+  // D3D12 avec forceFallbackAdapter : sans cette table, chaque hypothèse coûtait un aller-retour.
+  if (!found) {
+    const backends = process.platform === 'win32' ? ['d3d12', 'd3d11', 'vulkan']
+      : process.platform === 'linux' ? ['vulkan', 'opengl', 'opengles'] : ['metal'];
+    console.log(`\n  ${t('Other settings tried:', 'Autres réglages essayés :')}`);
+    for (const backend of backends) {
+      for (const fallback of [false, true]) {
+        const label = `BRIMKERN_GPU_BACKEND=${backend}${fallback ? ' BRIMKERN_GPU_FALLBACK=1' : ''}`;
+        let result;
+        try {
+          const g = create([`backend=${backend}`]);
+          const a = g && await g.requestAdapter(fallback ? { forceFallbackAdapter: true } : {}).catch(() => null);
+          const ai = a?.info || {};
+          result = a ? `${C.green}${[ai.vendor, ai.device, ai.description].filter(Boolean).join(' · ') || '?'}${C.reset}` : `${C.dim}${t('no adapter', 'aucun adaptateur')}${C.reset}`;
+        } catch (err) {
+          result = `${C.dim}${String(err?.message || err).split('\n')[0]}${C.reset}`;
+        }
+        console.log(`    ${label.padEnd(50)} ${result}`);
+      }
+    }
   }
   console.log('');
 }

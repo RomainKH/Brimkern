@@ -39,18 +39,30 @@ jobs:
         shell: cmd
         run: '"%USERPROFILE%\.local\bin\brimkern.cmd" --version'
 
-      - name: brimkern gpu (WARP)
+      # No forced setting: on a runner without a GPU, `gpu` then lists which backend answers.
+      - name: brimkern gpu
         shell: cmd
         timeout-minutes: 5
-        env:
-          BRIMKERN_GPU_FALLBACK: '1'
         run: '"%USERPROFILE%\.local\bin\brimkern.cmd" gpu'
 
-      # `< NUL`: a one-shot run reads stdin when it is a pipe, and a runner's pipe may never close.
-      - name: A short answer from a 230M model on WARP
-        shell: cmd
-        timeout-minutes: 15
-        env:
-          BRIMKERN_GPU_FALLBACK: '1'
-          BRIMKERN_FORCE_NATIVE: '1'
-        run: '"%USERPROFILE%\.local\bin\brimkern.cmd" --model=romainkh14/LFM2.5-230M_BRIK --max-tokens=24 "Say hello in French." < NUL'
+      # The first setting that answers wins, and the log says which one. Stdin comes from an empty
+      # pipe that closes ($null |): a one-shot run reads a piped stdin until it closes.
+      # GitHub runs PowerShell steps with ErrorActionPreference=Stop, which would turn the CLI's
+      # stderr into a fatal error under Windows PowerShell 5.1.
+      - name: A short answer from a 230M model (software GPU)
+        shell: powershell
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $exe = "$env:USERPROFILE\.local\bin\brimkern.cmd"
+          $settings = @(@{}, @{ BRIMKERN_GPU_FALLBACK = '1' }, @{ BRIMKERN_GPU_BACKEND = 'd3d11' }, @{ BRIMKERN_GPU_BACKEND = 'vulkan' }, @{ BRIMKERN_GPU_BACKEND = 'vulkan'; BRIMKERN_GPU_FALLBACK = '1' })
+          foreach ($set in $settings) {
+            Remove-Item Env:BRIMKERN_GPU_FALLBACK, Env:BRIMKERN_GPU_BACKEND -ErrorAction SilentlyContinue
+            foreach ($k in $set.Keys) { Set-Item "Env:$k" $set[$k] }
+            $label = if ($set.Count) { ($set.Keys | ForEach-Object { "$_=$($set[$_])" }) -join ' ' } else { 'default' }
+            Write-Host "=== $label ==="
+            $env:BRIMKERN_FORCE_NATIVE = '1'
+            $null | & $exe --model=romainkh14/LFM2.5-230M_BRIK --max-tokens=24 'Say hello in French.'
+            if ($LASTEXITCODE -eq 0) { Write-Host "=== answered with: $label ==="; exit 0 }
+          }
+          exit 1
