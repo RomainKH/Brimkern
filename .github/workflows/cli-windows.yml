@@ -68,3 +68,17 @@ jobs:
             if ($LASTEXITCODE -eq 0) { Write-Host "=== answered with: $label ==="; exit 0 }
           }
           exit 1
+
+      # Control arm: the CLI now compiles shaders with Microsoft's DXC (downloaded on first use);
+      # BRIMKERN_DXC=0 keeps Dawn's bundled FXC, which miscompiled several kernels on a real
+      # RTX 3060 and on WARP. Informative only: its self-test list is the comparison.
+      - name: Same run with the old FXC compiler (control, may fail)
+        shell: powershell
+        timeout-minutes: 15
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $env:BRIMKERN_DXC = '0'
+          $env:BRIMKERN_FORCE_NATIVE = '1'
+          $env:BRIMKERN_FLAGS = '?validateall=1'
+          $null | & "$env:USERPROFILE\.local\bin\brimkern.cmd" --model=romainkh14/LFM2.5-230M_BRIK --max-tokens=24 'Say hello in French.'
