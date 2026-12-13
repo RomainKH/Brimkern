@@ -20,6 +20,33 @@ interface Release {
 
 const RELEASES: Release[] = [
   {
+    date: { en: 'December 13, 2026', fr: '13 décembre 2026' },
+    tagline: {
+      en: 'The CLI installs on Windows (beta) and finds a real NVIDIA card, the site shows the install command for your system, and SDK 0.8.7 fixes what that card revealed.',
+      fr: 'La CLI s’installe sous Windows (bêta) et trouve une vraie carte NVIDIA, le site affiche la commande d’installation de votre système, et le SDK 0.8.7 corrige ce que cette carte a révélé.',
+    },
+    groups: [
+      {
+        title: { en: 'CLI on Windows (beta)', fr: 'La CLI sous Windows (bêta)' },
+        items: [
+          {
+            en: 'In PowerShell: irm https://brimkern.com/install.ps1 | iex, with Node.js 24+ and git. The engine uses the GPU through D3D12; brimkern gpu finds a GeForce RTX 3060. The home page and /cli now detect Windows and show that command instead of the macOS and Linux one. The installers no longer download a browser: the three presets run without one.',
+            fr: 'Dans PowerShell : irm https://brimkern.com/install.ps1 | iex, avec Node.js 24+ et git. Le moteur passe par le GPU en D3D12 ; brimkern gpu trouve une GeForce RTX 3060. L’accueil et /cli détectent désormais Windows et affichent cette commande au lieu de celle de macOS et Linux. Les installeurs ne téléchargent plus de navigateur : les trois presets n’en ont pas besoin.',
+          },
+        ],
+      },
+      {
+        title: { en: 'SDK 0.8.7: GPUs without shader-f16 or subgroups', fr: 'SDK 0.8.7 : les GPU sans shader-f16 ni subgroups' },
+        items: [
+          {
+            en: 'On such a GPU (D3D12 on Windows, for one), the startup check of the Q5_0 decoder could fail, and it stopped the checks that came after it, so later kernels ran untested on that card. It now falls back to the CPU for Q5_0 and lets the other checks run. Shaders that need subgroups are no longer compiled where the GPU lacks them, which removes two validation errors printed at every start.',
+            fr: 'Sur un tel GPU (D3D12 sous Windows, par exemple), le contrôle de démarrage du décodeur Q5_0 pouvait échouer, et il arrêtait les contrôles suivants : les kernels d’après tournaient alors sans avoir été testés sur cette carte. Il se replie désormais sur le CPU pour le Q5_0 et laisse les autres contrôles se faire. Les shaders qui demandent les subgroups ne sont plus compilés là où le GPU ne les a pas, ce qui supprime deux erreurs de validation affichées à chaque lancement.',
+          },
+        ],
+      },
+    ],
+  },
+  {
     date: { en: 'December 9, 2026', fr: '9 décembre 2026' },
     tagline: {
       en: 'On Lichess, Kern 0 now remembers what it calculated: it answers the replies it foresaw faster, and plays stronger.',
