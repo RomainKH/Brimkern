@@ -3341,7 +3341,7 @@ ${C.bold}${t('Brimkern session stats:', 'Statistiques de session Brimkern :')}${
         }
       }
       // AVANT de fermer le moteur actif : un refus après close() laissait la session sans modèle.
-      const tooBig = modelFit(targetModel);
+      const tooBig = modelFit(resolveModelKey(targetModel)); // alias compris : « max » = coder-max
       if (tooBig) {
         console.log(`${C.red}✗ ${t(`"${targetModel}" ${tooBig}. BRIMKERN_IGNORE_RAM=1 forces it.`, `« ${targetModel} » ${tooBig}. BRIMKERN_IGNORE_RAM=1 pour forcer.`)}${C.reset}\n`);
         resumeAndPrompt();
