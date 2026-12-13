@@ -98,6 +98,7 @@ export function resetKvGpu(this: WebGpuEngine): void {
 	// per generation so a long prompt's big prefill buffers don't linger across messages.
 	for (const list of this.bufferPool.values()) for (const b of list) b.destroy?.();
 	this.bufferPool.clear();
+	this.clearBindGroupCache(); // ses entrées pointaient sur les tampons qu'on vient de détruire
 }
 
 // Public: drop the GPU KV cache (called between generations; weights stay resident).

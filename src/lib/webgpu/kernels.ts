@@ -270,6 +270,17 @@ export class WebGpuEngine {
 	// GEMV PQ2_0 à deux lignes (matmul_t_pq2_vec2, vérification MTP de Bonsai) : gate selfValidate
 	// contre le CPU, repli = le GEMM tuilé (ou l'int8), kill-switch ?pq2vec2=0 (bras témoin).
 	pq2Vec2Ok = true;
+	// Coût CPU de l'enregistrement (ROADMAP « moins de passes ») : en natif (Dawn), enregistrer un
+	// jeton de Qwen3 4B prenait 9 ms sur 41 — le GPU attend pendant ce temps. Deux leviers sans
+	// kernel neuf, chacun avec son kill-switch (bras témoin du banc) :
+	// - bgCacheOk (?bgcache=0) : bind groups mis en cache par (pipeline, tampons). Le pool rend les
+	//   mêmes tampons dans le même ordre à chaque jeton (release() les empile à l'envers), donc les
+	//   passes d'un jeton retrouvent les bind groups du précédent.
+	// - onePassOk (?onepass=0) : les dispatchs consécutifs d'un encodeur partagent UNE passe de calcul
+	//   (chaque dispatch reste sa propre portée d'usage : WebGPU synchronise entre eux). La passe se
+	//   ferme avant toute autre commande de l'encodeur (copie, finish…), cf. passOf().
+	bgCacheOk = true;
+	onePassOk = true;
 	// Interpolation d'images RIFE (video/rife.ts) : gate posé par selfValidate (chaque brique contre sa
 	// référence CPU), ou forcé par ?rife=0 → clips sans interpolation (16 frames, comme avant).
 	rifeOk = true;
@@ -541,6 +552,14 @@ export class WebGpuEngine {
 				this.pq2Vec2Ok = false;
 				console.warn('[webgpu] GEMV PQ2_0 à deux lignes COUPÉ par ?pq2vec2=0 : m = 2 par le GEMM tuilé');
 			}
+			if (urlFlag('bgcache') === '0') {
+				this.bgCacheOk = false;
+				console.warn('[webgpu] cache de bind groups COUPÉ par ?bgcache=0 : un bind group neuf par passe');
+			}
+			if (urlFlag('onepass') === '0') {
+				this.onePassOk = false;
+				console.warn('[webgpu] passe partagée COUPÉE par ?onepass=0 : une passe de calcul par dispatch');
+			}
 			if (urlFlag('pq2head') === '0') {
 				this.pq2HeadOk = false;
 				console.warn('[webgpu] tête PQ2_0 native COUPÉE par ?pq2head=0 : tête requantifiée en int8');
@@ -764,18 +783,72 @@ export class WebGpuEngine {
 	// whole forward pass is one queue submit (vs. the per-op submit+mapAsync the readback path pays).
 	recordPass(enc: GPUAny, name: string, buffers: GPUAny[], workgroups: [number, number, number]): void {
 		const pipeline = this.pipeline(name);
-		const bind = this.device.createBindGroup({
+		const bind = this.bgCacheOk ? this.cachedBindGroup(name, pipeline, buffers) : this.device.createBindGroup({
 			layout: pipeline.getBindGroupLayout(0),
 			entries: buffers.map((buffer, i) => ({ binding: i, resource: { buffer } }))
 		});
 		// Le SEUL point d'accroche du profileur : toutes les passes du chemin résident passent ici, et
 		// `name` est déjà le nom du kernel. `?.` quand c'est éteint — cf. ./gpuProfile.ts.
 		const ts = this.profiler?.slot(name);
+		if (this.onePassOk && !ts) {
+			const pass = this.passOf(enc);
+			pass.setPipeline(pipeline);
+			pass.setBindGroup(0, bind);
+			pass.dispatchWorkgroups(...workgroups);
+			return;
+		}
 		const pass = enc.beginComputePass(ts ? { timestampWrites: ts } : undefined);
 		pass.setPipeline(pipeline);
 		pass.setBindGroup(0, bind);
 		pass.dispatchWorkgroups(...workgroups);
 		pass.end();
+	}
+
+	// Bind group d'une passe, mis en cache par (kernel, identité des tampons). Un tampon détruit puis
+	// recréé est un NOUVEL objet, donc une nouvelle clé : une entrée périmée n'est jamais resservie,
+	// elle attend le vidage (plafond, ou resetKvGpu qui détruit le pool). La disposition (layout 0)
+	// est mise en cache par pipeline : getBindGroupLayout est un appel natif à chaque passe.
+	private bgLayouts = new Map<string, GPUAny>();
+	private bgCache = new Map<string, GPUAny>();
+	private bufIds = new WeakMap<object, number>();
+	private nextBufId = 1;
+	private cachedBindGroup(name: string, pipeline: GPUAny, buffers: GPUAny[]): GPUAny {
+		let key = name;
+		for (const b of buffers) {
+			let id = this.bufIds.get(b);
+			if (id === undefined) { id = this.nextBufId++; this.bufIds.set(b, id); }
+			key += ',' + id;
+		}
+		let bind = this.bgCache.get(key);
+		if (bind) return bind;
+		let layout = this.bgLayouts.get(name);
+		if (!layout) { layout = pipeline.getBindGroupLayout(0); this.bgLayouts.set(name, layout); }
+		bind = this.device.createBindGroup({ layout, entries: buffers.map((buffer, i) => ({ binding: i, resource: { buffer } })) });
+		if (this.bgCache.size >= 8192) this.bgCache.clear();
+		this.bgCache.set(key, bind);
+		return bind;
+	}
+	clearBindGroupCache(): void { this.bgCache.clear(); }
+
+	// La passe de calcul OUVERTE d'un encodeur (onePassOk). Au premier usage, l'encodeur est enveloppé :
+	// toute commande hors passe (copies, clear, nouvelle passe, requêtes, finish) ferme d'abord la passe
+	// ouverte, ce qui garde l'ordre d'enregistrement exact sans toucher aux appelants.
+	private openPass = new WeakMap<object, GPUAny>();
+	private passOf(enc: GPUAny): GPUAny {
+		let pass = this.openPass.get(enc);
+		if (pass) return pass;
+		if (!enc.__brimPassWrapped) {
+			enc.__brimPassWrapped = true;
+			const close = () => { const p = this.openPass.get(enc); if (p) { this.openPass.delete(enc); p.end(); } };
+			for (const m of ['copyBufferToBuffer', 'copyBufferToTexture', 'copyTextureToBuffer', 'copyTextureToTexture', 'clearBuffer', 'beginComputePass', 'beginRenderPass', 'resolveQuerySet', 'writeTimestamp', 'insertDebugMarker', 'pushDebugGroup', 'popDebugGroup', 'finish']) {
+				const orig = enc[m];
+				if (typeof orig !== 'function') continue;
+				enc[m] = (...a: GPUAny[]) => { close(); return orig.apply(enc, a); };
+			}
+		}
+		pass = enc.beginComputePass();
+		this.openPass.set(enc, pass);
+		return pass;
 	}
 
 	// Records + submits a compute pass (no readback). Used both by `run` (which then reads
@@ -859,7 +932,11 @@ export class WebGpuEngine {
 	// releaseGpu() is public now, a buggy call site must not corrupt the pool.
 	private pooled = new WeakSet<object>();
 	release(buffers: GPUAny[]): void {
-		for (const b of buffers) {
+		// À L'ENVERS : le pool est une pile, rendre le dernier alloué en premier fait ressortir les
+		// tampons dans l'ordre de leur allocation au forward suivant — mêmes tampons pour les mêmes
+		// passes à chaque jeton, d'où les bind groups en cache (bgCacheOk).
+		for (let i = buffers.length - 1; i >= 0; i--) {
+			const b = buffers[i];
 			if (!b) continue;
 			const sz = this.poolSize.get(b);
 			if (sz !== undefined) {
