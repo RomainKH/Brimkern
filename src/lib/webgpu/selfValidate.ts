@@ -64,13 +64,13 @@ async function selfValidateSections(eng: WebGpuEngine, kit: Kit, gemvRtWanted: b
 	if (!(await go(checkLfm2(eng, kit)))) return false;
 	if (!(await go(checkQwen35(eng, kit)))) return false;
 	if (!(await go(checkGemma4(eng, kit)))) return false;
-	if (!(await go(checkMoe(eng, kit)))) return false;
+	if (all) { if (!(await go(checkMoe(eng, kit)))) return false; } else deferFamily(eng, kit, 'moe', checkMoe);
 	if (!(await go(checkK2h(eng, kit)))) return false;
 	if (!(await go(checkSpark(eng, kit)))) return false;
 	if (!(await go(checkLfm3(eng, kit)))) return false;
 	if (!(await go(checkAttentionWide(eng, kit)))) return false;
 	if (!(await go(checkNativeKQuant(eng, kit)))) return false;
-	if (!(await go(checkPq2(eng, kit)))) return false;
+	if (all) { if (!(await go(checkPq2(eng, kit)))) return false; } else deferFamily(eng, kit, 'pq2', checkPq2);
 	if (!(await go(checkGemvMulti(eng, kit)))) return false;
 	eng.gemvRtOk = gemvRtWanted;
 	if (!(await go(checkGemvTiled(eng, kit)))) return false;
@@ -83,6 +83,35 @@ async function selfValidateSections(eng: WebGpuEngine, kit: Kit, gemvRtWanted: b
 		return false;
 	}
 	return true;
+}
+
+// Tests de FAMILLE reportés au premier chargement qui en a besoin (engine.ensureFamily, appelé par
+// les prewarmGpu). Mesure du 2026-12-13 (M4, natif) : sur 2,5 s de selfValidate, checkMoe prenait
+// 817 ms et checkPq2 576 ms, payés à CHAQUE démarrage (une commande `brimkern` ponctuelle les
+// repayait toutes) par des modèles qui n'ont ni experts ni poids ternaires. Le gate reste posé
+// AVANT tout usage : ses drapeaux valent false jusqu'au test (un chargement qui oublierait
+// ensureFamily retombe sur le chemin sûr : modèle à experts refusé, PQ2_0 requantifié en int8),
+// puis reprennent leur valeur voulue (kill-switches compris) et le test les juge contre le CPU.
+// Non bloquants tous les deux : ils ne posent que leurs propres gates. ?validateall=1 les garde au
+// démarrage (diagnostic complet en un lancement).
+export const FAMILY_GATES = {
+	moe: ['moeOk', 'moeGemmOk'],
+	pq2: ['hadamardOk', 'fwhtOk', 'pq2NativeOk', 'pq2GemmOk', 'pq2Gemm2Ok', 'pq2Vec2Ok', 'pq2RtOk', 'pq2Rt2Ok'],
+} as const;
+export type Family = keyof typeof FAMILY_GATES;
+
+function deferFamily(eng: WebGpuEngine, kit: Kit, f: Family, check: (eng: WebGpuEngine, kit: Kit) => Promise<boolean>): void {
+	const E = eng as unknown as Record<string, boolean>;
+	const gates = FAMILY_GATES[f];
+	const wanted = gates.map((g) => E[g]);
+	for (const g of gates) E[g] = false;
+	let run: Promise<void> | null = null;
+	eng.familyPending[f] = () => (run ??= (async () => {
+		gates.forEach((g, i) => { E[g] = wanted[i]; });
+		const t0 = performance.now();
+		try { await check(eng, kit); } catch (e) { for (const g of gates) E[g] = false; console.error(`[selfValidate] tests ${f} KO :`, e); }
+		console.log(`[selfValidate] tests ${f} lancés au chargement du modèle (${Math.round(performance.now() - t0)} ms)`);
+	})());
 }
 
 async function selfValidateTail(eng: WebGpuEngine): Promise<boolean> {

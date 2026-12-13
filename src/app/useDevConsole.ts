@@ -104,6 +104,7 @@ export function useDevConsole({
       const e = new WebGpuEngine();
       if (!(await e.init())) return { error: 'WebGPU indisponible' };
       const ok = await e.selfValidate();
+      await e.ensureFamily('moe'); await e.ensureFamily('pq2'); // reportés par selfValidate : le banc les veut tous
       const gates = {
         hasF16: e.hasF16, f16SharedOk: e.f16SharedOk, attnDecodeOk: e.attnDecodeOk,
         attnPrefillOk: e.attnPrefillOk, attnFullWgOk: e.attnFullWgOk, swaOk: e.swaOk,

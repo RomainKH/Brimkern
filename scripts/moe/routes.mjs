@@ -54,7 +54,7 @@ const STOPS = new Set([Number(md['tokenizer.ggml.eos_token_id']), ...tok.encode(
 
 const engine = new M.WebGpuEngine();
 if (!(await engine.init())) throw new Error('WebGPU indisponible');
-const quiet = console.log; console.log = () => {}; await engine.selfValidate(); console.log = quiet;
+const quiet = console.log; console.log = () => {}; await engine.selfValidate(); await engine.ensureFamily('moe'); console.log = quiet;
 if (!engine.moeOk) throw new Error('gate moeOk tombé');
 
 // Capture : chaque appel de recMoeRoute (un par couche à experts, dans l'ordre) copie ses ids.

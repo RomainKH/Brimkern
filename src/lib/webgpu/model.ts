@@ -335,6 +335,7 @@ export class CustomWebModel {
 		// mesure (Gemma 4 : 64/64 contre llama.cpp, décodage plus rapide qu'en int8). ?kq=0 → int8.
 		if (t.type === 'Q4_K' && this.engine.kqOk && t.shape[0] % 256 === 0) return this.engine.uploadKq('Q4_K', bytes);
 		// Ternaire PQ2_0 (Bonsai PrismML) : même principe, ~2,1 bits par poids en VRAM au lieu de 8,5.
+		if (t.type === 'PQ2_0') await this.engine.ensureFamily('pq2'); // gate testé au 1er tenseur PQ2_0
 		if (t.type === 'PQ2_0' && this.engine.pq2NativeOk && t.shape[0] % 128 === 0) return this.engine.uploadKq('PQ2_0', bytes);
 		if (t.type !== 'Q8W') {
 			const f32gpu = this.engine.dequantizeToGpu(t.type, bytes, t.nElems);
@@ -681,6 +682,7 @@ export class CustomWebModel {
 		// lieu d'une requantification int8 (4B : 0,41 → 0,10 Go, calculé). Contrôlée sur SES poids
 		// (checkPq2Matrix : n = vocab dépasse les formes du gate pq2NativeOk) ; écart → repli int8.
 		// ?pq2head=0 → int8 (bras témoin du banc).
+		if (info.type === 'PQ2_0') await this.engine.ensureFamily('pq2');
 		if (info.type === 'PQ2_0' && this.engine.pq2NativeOk && this.engine.pq2HeadOk && d % 128 === 0 && info.bytes % vocab === 0) {
 			const rowBytes = info.bytes / vocab;
 			const T = Math.max(1, Math.floor((this.engine.maxStorageBufferBindingSize * 0.9) / rowBytes));

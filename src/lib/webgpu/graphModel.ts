@@ -83,6 +83,7 @@ export abstract class GraphModel<Extra> extends CustomWebModel {
 		if (native) return this.engine.uploadKq(t.type as 'Q4_K' | 'Q6_K', bytes);
 		// Ternaire PQ2_0 (Bonsai 27B, arch qwen35) : 2 bits natifs comme dans CustomWebModel — requantifié
 		// en int8, le 27B demanderait ~28 Go de VRAM au lieu de ~7.
+		if (t.type === 'PQ2_0') await this.engine.ensureFamily('pq2'); // gate testé au 1er tenseur PQ2_0
 		if (t.type === 'PQ2_0' && this.engine.pq2NativeOk && t.shape[0] % 128 === 0) return this.engine.uploadKq('PQ2_0', bytes);
 		const f32 = this.engine.dequantizeToGpu(t.type, bytes, nElems);
 		const q = GraphModel.q4Requant && (t.type === 'Q4_K' || t.type === 'Q4_0' || t.type === 'Q4_1')

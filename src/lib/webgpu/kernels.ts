@@ -1171,6 +1171,15 @@ export class WebGpuEngine {
 	/// Runs each kernel on random inputs and checks it against a CPU reference.
 	/// Returns true only if ALL kernels match — the gate for `can_compute`. Corps : selfValidate.ts.
 	async selfValidate(): Promise<boolean> { return Validation.selfValidate(this); }
+	// Tests de famille reportés par selfValidate (MoE, PQ2_0 + Hadamard) : à attendre avant de lire
+	// leurs gates. Sans effet si la famille a déjà été testée, ou si selfValidate ne l'a pas reportée.
+	familyPending: Partial<Record<'moe' | 'pq2', () => Promise<void>>> = {};
+	async ensureFamily(f: 'moe' | 'pq2'): Promise<void> { await this.familyPending[f]?.(); }
+	// Ce que demande un manifeste : ses tenseurs PQ2_0 (et la rotation de Hadamard, testée avec), ses experts.
+	async ensureFamiliesFor(tensors: Record<string, { type: string }>, opts: { moe?: boolean; hadamard?: boolean } = {}): Promise<void> {
+		if (opts.moe) await this.ensureFamily('moe');
+		if (opts.hadamard || Object.values(tensors).some((t) => t.type === 'PQ2_0')) await this.ensureFamily('pq2');
+	}
 	// Gates NON bloquants des chemins vidéo résident et diffusion, appelés par selfValidate.
 	async validateVideoResident(): Promise<string | null> { return Validation.validateVideoResident(this); }
 	async validateDiffusion(): Promise<string | null> { return Validation.validateDiffusion(this); }
