@@ -728,8 +728,92 @@ export function gemvRtWgsl(fmt: 'q8' | 'q4k', M: number, C: number): string {
 		}`;
 }
 
+// ── GEMV PQ2_0 TUILÉ EN REGISTRES (décodage de Bonsai 2.5 27B) — ROADMAP § 34.2 ter ─────────────
+// matmul_t_pq2_vec plafonnait à 45-48 GB/s sur les formes du 27B (26-28 sur les petites), contre
+// ~100 pour le GEMV int8 sur les mêmes formes : un workgroup par ligne relisait TOUT le vecteur
+// d'activations par ligne (20 Kio de f32 pour 1,36 Kio de codes à k = 5 120, 15× plus de trafic de
+// cache que de poids), et chaque poids coûtait décalage + masque + conversion + FMA, plus un Σa
+// refait par ligne et un f16 décodé par pow() tous les 16 poids. Ici, comme le kernel Metal du fork
+// PrismML (kernel_mul_mv_pq2_0_f32 : 8 lignes par simdgroup) : les 16 activations d'une unité sont
+// chargées UNE fois et servent C lignes, mises en coefficients prémultipliés par 2^-(8v+2j) pour
+// que le champ (v, j) du mot de codes se lise par un simple masque — f32(w & (3 << (8v+2j))) vaut
+// t·2^(8v+2j), exact en f32 (deux bits significatifs), et le produit par a·2^-(8v+2j) rend t·a au
+// même arrondi. Un poids = masque + conversion + FMA, partagés par les M lignes d'activations.
+// Même convention que gemvRtWgsl (accumulateurs nommés, code déroulé, compilé à la demande).
+// Réduction en deux temps (64/MC voies par sortie, puis MC voies) : MC divise 64.
+export function pq2RtWgsl(M: number, C: number): string {
+	const R = [...Array(M).keys()], Cs = [...Array(C).keys()], MC = M * C, P = MC + 1, TPO = 64 / MC;
+	const J = [0, 1, 2, 3];
+	const mask = (j: number) => `vec4<u32>(${[0, 1, 2, 3].map((v) => `0x${(3 * 2 ** (8 * v + 2 * j)).toString(16)}u`).join(', ')})`;
+	const scale = (j: number) => `vec4<f32>(${[0, 1, 2, 3].map((v) => (2 ** -(8 * v + 2 * j)).toExponential()).join(', ')})`;
+	return `
+		struct Dims { m: u32, k: u32, n: u32, stride: u32 };
+		@group(0) @binding(0) var<uniform> d: Dims;
+		@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;
+		@group(0) @binding(2) var<storage, read> q: array<u32>;
+		@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+		var<workgroup> part: array<f32, ${64 * P}>;
+		fn word2(b: u32) -> u32 {
+			let i = b >> 2u;
+			if ((b & 3u) == 0u) { return q[i]; }
+			return (q[i] >> 16u) | (q[i + 1u] << 16u);
+		}
+		@compute @workgroup_size(64)
+		fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+			let tid = lid.x;
+			let col0 = (wid.y * d.stride + wid.x) * ${C}u;
+			let kv = d.k / 4u; let nU = d.k / 16u; let rowBytes = (d.k / 128u) * 34u;
+			${Cs.map((c) => `let rb${c} = min(col0 + ${c}u, d.n - 1u) * rowBytes;`).join(' ')}
+			${R.map((r) => Cs.map((c) => `var a${r}_${c} = 0.0;`).join(' ')).join('\n\t\t\t')}
+			for (var u = tid; u < nU; u = u + 64u) {
+				let o = u * 4u;
+				${R.map((r) => `let x${r}_0 = a[${r}u * kv + o]; let x${r}_1 = a[${r}u * kv + o + 1u]; let x${r}_2 = a[${r}u * kv + o + 2u]; let x${r}_3 = a[${r}u * kv + o + 3u];
+				let sa${r} = dot(x${r}_0 + x${r}_1 + x${r}_2 + x${r}_3, vec4<f32>(1.0));
+				${J.map((j) => `let k${r}_${j} = vec4<f32>(x${r}_0[${j}], x${r}_1[${j}], x${r}_2[${j}], x${r}_3[${j}]) * ${scale(j)};`).join(' ')}`).join('\n\t\t\t\t')}
+				let ub = (u >> 3u) * 34u; let uw = 2u + (u & 7u) * 4u;
+				${Cs.map((c) => `{
+					let base = rb${c} + ub;
+					let dv = unpack2x16float(q[base >> 2u]);
+					let dh = select(dv.x, dv.y, (base & 2u) != 0u);
+					let w = vec4<u32>(word2(base + uw));
+					${J.map((j) => `let f${j} = vec4<f32>(w & ${mask(j)});`).join(' ')}
+					${R.map((r) => `a${r}_${c} = a${r}_${c} + dh * (dot(f0, k${r}_0) + dot(f1, k${r}_1) + dot(f2, k${r}_2) + dot(f3, k${r}_3) - sa${r});`).join('\n\t\t\t\t\t')}
+				}`).join('\n\t\t\t\t')}
+			}
+			${R.map((r) => Cs.map((c) => `part[tid * ${P}u + ${r * C + c}u] = a${r}_${c};`).join(' ')).join('\n\t\t\t')}
+			workgroupBarrier();
+			{
+				let oi = tid / ${TPO}u; let seg = tid % ${TPO}u;
+				var s = 0.0;
+				for (var i = 0u; i < ${MC}u; i = i + 1u) { s = s + part[(seg * ${MC}u + i) * ${P}u + oi]; }
+				workgroupBarrier();
+				part[oi * ${TPO}u + seg] = s;
+			}
+			workgroupBarrier();
+			if (tid < ${MC}u) {
+				var acc = 0.0;
+				for (var i = 0u; i < ${TPO}u; i = i + 1u) { acc = acc + part[tid * ${TPO}u + i]; }
+				let col = col0 + tid % ${C}u;
+				if (col < d.n) { y[(tid / ${C}u) * d.n + col] = acc; }
+			}
+		}`;
+}
+// Lignes par workgroup au décodage : 4 et 8 à égalité (banc isolé, formes du 27B), 16 perd ; 8
+// comme le fork. Au-delà de 8, les registres débordent (rt1x16 retombe au niveau de l'ancien kernel).
+export const PQ2_RT_COLS = 8;
+// Vérification MTP (m = 2) : 2×4 bat 2×2 et 2×8 sur toutes les formes du 27B (×1,6-2,1 contre vec2).
+export const PQ2_RT2_COLS = 4;
+export const pq2RtName = (m: number, cols: number): string => `matmul_t_pq2_rt${m}x${cols}`;
+
 // Shaders produits à la demande (kernels.ts : pipeline()) — les variantes tuilées ci-dessus.
 export function generatedShader(name: string): string | null {
+	const p = /^matmul_t_pq2_rt(\d+)x(\d+)$/.exec(name);
+	if (p) {
+		const M = Number(p[1]), C = Number(p[2]);
+		// MC divise 64 (réduction en deux temps) et la mémoire partagée reste sous les 16 Kio garantis.
+		if (M < 1 || C < 1 || M * C > 32 || 64 % (M * C) !== 0) return null;
+		return pq2RtWgsl(M, C);
+	}
 	const m = /^matmul_t_(q8|q4k)_rt(\d+)x(\d+)$/.exec(name);
 	if (!m) return null;
 	const M = Number(m[2]), C = Number(m[3]);
