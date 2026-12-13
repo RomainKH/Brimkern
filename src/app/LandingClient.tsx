@@ -611,13 +611,15 @@ export default function LandingClient() {
 
         {/* ── KERN 0 ─────────────────────────────────────────────────────────────────────────────
             Le modèle d'échecs maison : un renvoi vers /kern (partie en cours, mesures, résultats lus
-            en direct dans le dataset). Chiffres mesurés : 290 Ko sur disque, 244 K paramètres. */}
+            en direct dans le dataset). Chiffres mesurés : 290 Ko sur disque, 244 K paramètres.
+            Depuis le 2026-12-09 la boucle d'apprentissage est ARRÊTÉE (elle affaiblissait le réseau,
+            ROADMAP § 31) : plus de « apprend en public » ici tant qu'elle ne tourne pas. */}
         <section className="lp-section">
           <div className="lp-eyebrow"><span className="lp-quick-kicker">08</span> {t('our own chess model', 'notre modèle d’échecs')}</div>
-          <h2 className="lp-h2">{t('Kern 0, a 290 KB chess model that learns in public', 'Kern 0, un modèle d’échecs de 290 Ko qui apprend en public')}</h2>
+          <h2 className="lp-h2">{t('Kern 0, a 290 KB chess model that plays on Lichess', 'Kern 0, un modèle d’échecs de 290 Ko qui joue sur Lichess')}</h2>
           <p className="lp-strength-desc" style={{ maxWidth: 640 }}>
-            {t('One transformer block, looped six times, running in your tab on the same engine. It learns by playing Stockfish and Leela Chess Zero, Stockfish corrects every mistake, and every game is published as it is played.',
-               'Un seul bloc de transformeur, bouclé six fois, qui tourne dans votre onglet sur le même moteur. Il apprend en affrontant Stockfish et Leela Chess Zero, Stockfish corrige chaque erreur, et chaque partie est publiée pendant qu’elle se joue.')}
+            {t('One transformer block, looped six times, running in your tab on the same engine. It learned from 30 million positions analysed by Stockfish, and it plays humans and other bots on Lichess.',
+               'Un seul bloc de transformeur, bouclé six fois, qui tourne dans votre onglet sur le même moteur. Il a appris sur 30 millions de positions analysées par Stockfish, et il affronte humains et robots sur Lichess.')}
           </p>
           <Link href={href('/kern')} className="lp-cta-ghost">
             {t('Meet Kern 0', 'Découvrir Kern 0')} <ArrowRight size={14} />

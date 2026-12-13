@@ -97,13 +97,13 @@ function LiveGame({ t }: { t: T }) {
     return () => { alive = false; clearTimeout(timer); };
   }, []);
 
-  if (!s) return <p style={{ color: 'var(--text-muted)', fontSize: 14 }}>{t('Loading the game in progress…', 'Chargement de la partie en cours…')}</p>;
+  // Boucle arrêtée depuis le 2026-12-09 (elle affaiblissait le réseau) : son dernier échiquier, figé,
+  // ne disait plus rien. Le bloc ne réapparaît que si la boucle repart (statut frais).
+  if (!s || paused) return null;
   const isKern = (n?: string) => /^(Kern|brimkern|candidate)/.test(n || '');
   const opp = s.spec && s.phase === 'play' ? oppFromSpec(s.spec, t) : t('the champion', 'le champion');
   const who = (n?: string) => !n ? '' : isKern(n) ? (s.phase === 'gate' ? t('new version', 'nouvelle version') : 'Kern 0') : n === 'champion' ? t('champion', 'champion') : oppFromName(n, t);
-  const status = paused
-    ? t('The learning loop is paused (the machine may be off). Last position:', 'La boucle d’apprentissage est en pause (la machine est peut-être éteinte). Dernière position :')
-    : s.phase === 'play' ? t(`Generation ${s.gen}, game ${s.game} of ${s.games}: Kern 0 against ${opp}.`, `Génération ${s.gen}, partie ${s.game} sur ${s.games} : Kern 0 contre ${opp}.`)
+  const status = s.phase === 'play' ? t(`Generation ${s.gen}, game ${s.game} of ${s.games}: Kern 0 against ${opp}.`, `Génération ${s.gen}, partie ${s.game} sur ${s.games} : Kern 0 contre ${opp}.`)
     : s.phase === 'gate' ? t(`Generation ${s.gen}, gate game ${s.game} of ${s.games}: the new version must beat the champion to replace it.`, `Génération ${s.gen}, départage ${s.game} sur ${s.games} : la nouvelle version doit battre le champion pour le remplacer.`)
     : s.phase === 'annotate' ? t(`Generation ${s.gen}: the games are over, Stockfish is analysing the ${s.positions ?? ''} positions Kern 0 just played${s.analysed ? ` (${s.analysed} done)` : ''}. The board comes back with the gate games, after retraining.`,
                                  `Génération ${s.gen} : les parties sont finies, Stockfish analyse les ${s.positions ?? ''} positions que Kern 0 vient de jouer${s.analysed ? ` (${s.analysed} faites)` : ''}. L’échiquier reprend avec le départage, après le réentraînement.`)
@@ -141,8 +141,9 @@ interface LiGame { id: string; speed?: string; rated?: boolean; white?: LiPlayer
 // Sur Lichess : rien tant que le robot n'est pas connecté (demande de Romain) ; connecté, sa partie en
 // cours coup par coup (flux ndjson public /api/stream/game : d'abord la partie, puis {fen, lm, wc, bc}
 // à chaque coup), ou « en attente d'un adversaire ». Le statut est relu toutes les 20 s.
-function LichessLive({ t, h2 }: { t: T; h2: React.CSSProperties }) {
-  const [online, setOnline] = useState(false);
+function LichessLive({ t }: { t: T }) {
+  // null tant que Lichess n'a pas répondu : sans ça « pas connecté » clignotait au chargement.
+  const [online, setOnline] = useState<boolean | null>(null);
   const [gameId, setGameId] = useState<string | null>(null);
   const [g, setG] = useState<LiGame | null>(null);
   useEffect(() => {
@@ -183,20 +184,28 @@ function LichessLive({ t, h2 }: { t: T; h2: React.CSSProperties }) {
     return () => ctl.abort();
   }, [gameId]);
 
-  if (!online) return null;
+  if (online === null) return null;
+  if (!online) {
+    return (
+      <p style={{ color: 'var(--text-secondary)', fontSize: 15, lineHeight: 1.55, margin: 0 }}>
+        {t('Kern 0 is not connected to Lichess at the moment. ', 'Kern 0 n’est pas connecté à Lichess en ce moment. ')}
+        <a href={LICHESS} target="_blank" rel="noopener noreferrer">{t('Its games are on its profile.', 'Ses parties sont sur son profil.')}</a>
+      </p>
+    );
+  }
   const name = (p?: LiPlayer) => p?.user?.id === 'kern-0' ? 'Kern 0' : p?.user?.name ?? (p?.aiLevel ? `Stockfish (${t('level', 'niveau')} ${p.aiLevel})` : '?');
   const who = (p?: LiPlayer) => `${name(p)}${p?.rating ? ` (${p.rating})` : ''}`;
   const clock = (sec?: number) => sec === undefined ? '' : ` · ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
   const live = gameId && g?.id === gameId ? g : null;
   return (
     <>
-      <h2 style={h2}>{t('On Lichess, right now', 'Sur Lichess, en ce moment')}</h2>
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 300px) minmax(0, 1fr)', gap: 20, alignItems: 'start' }} className="kern-live">
-        {live?.fen ? (
+      {/* Sans partie en cours, pas de colonne d'échiquier : la case vide laissait un trou de 300 px. */}
+      <div style={{ display: 'grid', gridTemplateColumns: live?.fen ? 'minmax(0, 300px) minmax(0, 1fr)' : 'minmax(0, 1fr)', gap: 20, alignItems: 'start' }} className="kern-live">
+        {live?.fen && (
           <MiniBoard fen={live.fen} last={live.lm} flip={live.black?.user?.id === 'kern-0'}
             label={t(`Lichess game in progress: ${who(live.white)} (white) against ${who(live.black)} (black).`,
                      `Partie Lichess en cours : ${who(live.white)} (blancs) contre ${who(live.black)} (noirs).`)} />
-        ) : <div />}
+        )}
         <div>
           <p style={{ color: 'var(--text-primary)', fontSize: 15, lineHeight: 1.55, margin: '0 0 8px' }}>
             {live
@@ -278,7 +287,7 @@ export default function KernClient() {
 
   const versions: { name: string; what: string; params: string; size: string }[] = [
     { name: 'Kern 0 Nano', what: t('the lightest, for any machine; one block read four times', 'le plus léger, pour toute machine ; un bloc relu quatre fois'), params: t('69,000', '69 000'), size: t('90 KB', '90 Ko') },
-    { name: 'Kern 0', what: t('the one the learning loop improves, and the one playing on Lichess', 'celui que la boucle d’apprentissage fait progresser, et celui qui joue sur Lichess'), params: t('244,000', '244 000'), size: t('290 KB', '290 Ko') },
+    { name: 'Kern 0', what: t('the one playing on Lichess', 'celui qui joue sur Lichess'), params: t('244,000', '244 000'), size: t('290 KB', '290 Ko') },
     { name: 'Kern 0 Max', what: t('the strongest per position examined, and the slowest', 'le plus fort par position examinée, et le plus lent'), params: t('912,000', '912 000'), size: t('1.0 MB', '1,0 Mo') },
   ];
 
@@ -287,7 +296,7 @@ export default function KernClient() {
     { id: 'different', label: t('What makes it different', 'Ce qui le distingue') },
     { id: 'versions', label: t('Three versions', 'Trois versions') },
     { id: 'size', label: t('Size, measured', 'La taille, mesurée') },
-    { id: 'learns', label: t('How it learns', 'Comment il apprend') },
+    { id: 'learns', label: t('How it learned', 'Comment il a appris') },
     { id: 'results', label: t('Results', 'Résultats') },
     { id: 'open', label: t('Open', 'Ouvert') },
   ];
@@ -295,22 +304,22 @@ export default function KernClient() {
   return (
     <DocsShell toc={toc}>
       <style>{'@media (max-width: 640px) { .kern-live { grid-template-columns: minmax(0, 1fr) !important; } }'}</style>
-      <PageTitle title={t('Kern 0, a 290 KB chess model that learns in public', 'Kern 0, un modèle d’échecs de 290 Ko qui apprend en public')}>
-        {t('Kern 0 is brimkern’s chess model. It fits in 290 KB, plays in your browser tab on your GPU, and learns by playing Stockfish and Leela Chess Zero. Every game it plays is published as it happens.',
-           'Kern 0 est le modèle d’échecs de brimkern. Il tient dans 290 Ko, joue dans votre onglet sur votre GPU, et apprend en affrontant Stockfish et Leela Chess Zero. Chacune de ses parties est publiée au moment où elle se joue.')}
+      <PageTitle title={t('Kern 0, a 290 KB chess model that plays on Lichess', 'Kern 0, un modèle d’échecs de 290 Ko qui joue sur Lichess')}>
+        {t('Kern 0 is brimkern’s chess model. It fits in 290 KB, plays in your browser tab on your GPU, and learned from 30 million positions analysed by Stockfish. It plays humans and other bots on Lichess.',
+           'Kern 0 est le modèle d’échecs de brimkern. Il tient dans 290 Ko, joue dans votre onglet sur votre GPU, et a appris sur 30 millions de positions analysées par Stockfish. Il affronte humains et robots sur Lichess.')}
       </PageTitle>
       <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginTop: 4 }}>
         <Link href={href('/chess')} className="btn btn-primary" style={{ textDecoration: 'none', fontSize: 14, padding: '9px 16px' }}>
           {t('Play against Kern 0', 'Jouer contre Kern 0')} <ArrowRight size={15} />
         </Link>
-        <a href={SPACE} target="_blank" rel="noopener noreferrer" className="btn btn-secondary" style={{ textDecoration: 'none', fontSize: 14, padding: '9px 16px' }}>
-          {t('Watch it learn, live', 'Le regarder apprendre en direct')}
+        <a href={LICHESS} target="_blank" rel="noopener noreferrer" className="btn btn-secondary" style={{ textDecoration: 'none', fontSize: 14, padding: '9px 16px' }}>
+          {t('Its games on Lichess', 'Ses parties sur Lichess')}
         </a>
       </div>
 
       <h2 id="live" style={h2}>{t('Playing right now', 'En ce moment')}</h2>
+      <LichessLive t={t} />
       <LiveGame t={t} />
-      <LichessLive t={t} h2={h2} />
 
       <h2 id="different" style={h2}>{t('What makes it different', 'Ce qui le distingue')}</h2>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 14 }}>
@@ -330,9 +339,9 @@ export default function KernClient() {
                               'Rien à installer, aucun serveur : il tourne sur le moteur WebGPU de brimkern, environ 140 positions par seconde dans Chrome sur un Apple M4, avec un repli sur le processeur quand WebGPU manque.')}</p>
         </div>
         <div className="card" style={card}>
-          <h3 style={h3}>{t('Taught by stronger engines', 'Formé par plus fort que lui')}</h3>
-          <p style={cardP}>{t('AlphaZero and Leela learned alone, against themselves, on thousands of machines. Kern 0 plays engines stronger than itself, Stockfish corrects each of its mistakes, and it all runs on one laptop.',
-                              'AlphaZero et Leela ont appris seuls, contre eux-mêmes, sur des milliers de machines. Kern 0 affronte des moteurs plus forts que lui, Stockfish corrige chacune de ses erreurs, et tout tourne sur un seul portable.')}</p>
+          <h3 style={h3}>{t('Taught by Stockfish', 'Formé par Stockfish')}</h3>
+          <p style={cardP}>{t('AlphaZero and Leela learned alone, against themselves, on thousands of machines. Kern 0 learned from positions Stockfish had already analysed, on one laptop.',
+                              'AlphaZero et Leela ont appris seuls, contre eux-mêmes, sur des milliers de machines. Kern 0 a appris sur des positions déjà analysées par Stockfish, sur un seul portable.')}</p>
         </div>
         <div className="card" style={card}>
           <h3 style={h3}>{t('A style of its own', 'Un style à lui')}</h3>
@@ -393,30 +402,37 @@ export default function KernClient() {
         </table>
       </div>
 
-      <h2 id="learns" style={h2}>{t('How it learns', 'Comment il apprend')}</h2>
-      <ol style={{ color: 'var(--text-secondary)', fontSize: 15, lineHeight: 1.7, margin: 0, paddingLeft: 22, maxWidth: 720 }}>
-        <li><strong style={{ color: 'var(--text-primary)' }}>{t('It plays', 'Il joue')}</strong>{t(' 20 games against Stockfish or Leela, at the level where games stay close: the opponent gets stronger when Kern 0 wins, weaker when it loses.',
-          ' 20 parties contre Stockfish ou Leela, au niveau où les parties restent serrées : l’adversaire monte quand Kern 0 gagne, descend quand il perd.')}</li>
-        <li><strong style={{ color: 'var(--text-primary)' }}>{t('Stockfish analyses', 'Stockfish analyse')}</strong>{t(' every position, at full strength. Kern 0’s mistakes, the moves that cost it at least 10% of its winning chances, count three times.',
-          ' chaque position, à pleine puissance. Les erreurs de Kern 0, les coups qui lui coûtent au moins 10 % de ses chances de gain, comptent trois fois.')}</li>
-        <li><strong style={{ color: 'var(--text-primary)' }}>{t('It retrains', 'Il se réentraîne')}</strong>{t(' on its own corrected games, mixed with the positions it learned first, so it does not forget.',
-          ' sur ses propres parties corrigées, mêlées aux positions apprises au départ, pour ne rien oublier.')}</li>
-        <li><strong style={{ color: 'var(--text-primary)' }}>{t('The new version must win', 'La nouvelle version doit gagner')}</strong>{t(': it plays the champion in pairs of games, up to 400, and replaces it only once the score proves it is stronger.',
-          ' : elle affronte le champion par paires de parties, jusqu’à 400, et ne le remplace que si le score prouve qu’elle est plus forte.')}</li>
+      <h2 id="learns" style={h2}>{t('How it learned', 'Comment il a appris')}</h2>
+      <p style={p}>{t('From 30 million positions of the Lichess evaluation database (CC0), each one analysed by Stockfish: for every position, Kern 0 learns the moves Stockfish rates best and how good the position is. That network is the one playing on Lichess.',
+        'Sur 30 millions de positions de la base d’évaluations de Lichess (CC0), chacune analysée par Stockfish : pour chaque position, Kern 0 apprend les coups que Stockfish juge les meilleurs et ce que vaut la position. C’est ce réseau qui joue sur Lichess.')}</p>
+      <p style={{ ...p, marginTop: 14 }}>{t('When it hesitates between moves, it searches four times longer. Against the same engine without this rule, in timed games, it scored 76 out of 124.',
+        'Quand il hésite entre plusieurs coups, il cherche quatre fois plus longtemps. Contre le même moteur sans cette règle, en parties chronométrées, il a marqué 76 points sur 124.')}</p>
+      <h3 style={{ ...h3, marginTop: 22 }}>{t('A learning loop, stopped', 'Une boucle d’apprentissage, arrêtée')}</h3>
+      <p style={p}>{t('Until 9 December 2026, a loop tried to make it stronger by playing:',
+        'Jusqu’au 9 décembre 2026, une boucle a tenté de le rendre plus fort en jouant :')}</p>
+      <ol style={{ color: 'var(--text-secondary)', fontSize: 15, lineHeight: 1.7, margin: '8px 0 0', paddingLeft: 22, maxWidth: 720 }}>
+        <li><strong style={{ color: 'var(--text-primary)' }}>{t('It played', 'Il jouait')}</strong>{t(' 20 games against Stockfish or Leela, at the level where games stay close.',
+          ' 20 parties contre Stockfish ou Leela, au niveau où les parties restent serrées.')}</li>
+        <li><strong style={{ color: 'var(--text-primary)' }}>{t('Stockfish analysed', 'Stockfish analysait')}</strong>{t(' every position at full strength; the moves that cost Kern 0 at least 10% of its winning chances counted three times.',
+          ' chaque position à pleine puissance ; les coups qui coûtaient à Kern 0 au moins 10 % de ses chances de gain comptaient trois fois.')}</li>
+        <li><strong style={{ color: 'var(--text-primary)' }}>{t('It retrained', 'Il se réentraînait')}</strong>{t(' on its corrected games, mixed with the positions it learned first.',
+          ' sur ses parties corrigées, mêlées aux positions apprises au départ.')}</li>
+        <li><strong style={{ color: 'var(--text-primary)' }}>{t('The new version had to win', 'La nouvelle version devait gagner')}</strong>{t(' against the champion to replace it.',
+          ' contre le champion pour le remplacer.')}</li>
       </ol>
-      <p style={{ ...p, marginTop: 14 }}>{t('Each pair of games starts from the same opening, once with Kern 0 as white and once as black. In critical moments, when it thinks it is better but hesitates, it searches four times longer: on seven moves where it had thrown away a winning position, a search four times longer finds a sound move in six instead of one.',
-        'Chaque paire de parties part de la même ouverture, une fois avec Kern 0 aux Blancs, une fois aux Noirs. Dans les moments critiques, quand il se croit mieux mais hésite, il cherche quatre fois plus longtemps : sur sept coups où il avait gâché une position gagnante, une recherche quatre fois plus longue trouve un bon coup dans six cas au lieu d’un.')}</p>
+      <p style={{ ...p, marginTop: 14 }}>{t('Measured afterwards, it made Kern 0 weaker: after 19 generations, the champion scored 122.5 out of 300 against the starting network in timed games, about 64 Elo less (95% interval: 25 to 105). The loop was stopped and the starting network went back on Lichess.',
+        'Mesurée après coup, elle a affaibli Kern 0 : après 19 générations, le champion a marqué 122,5 points sur 300 contre le réseau de départ en parties chronométrées, environ 64 Elo de moins (intervalle à 95 % : 25 à 105). La boucle a été arrêtée et le réseau de départ est revenu sur Lichess.')}</p>
 
-      <h2 id="results" style={h2}>{t('Results, generation by generation', 'Résultats, génération par génération')}</h2>
-      <p style={p}>{t('Read live from the public dataset. Stockfish is limited by its UCI_Elo setting and plays 0.1 s per move, which makes it weaker than its label: these are not FIDE ratings. Stockfish at full strength and Leela’s large networks remain out of reach.',
-        'Lu en direct dans le dataset public. Stockfish est bridé par son réglage UCI_Elo et joue 0,1 s par coup, ce qui le rend plus faible que son étiquette : ce ne sont pas des Elo FIDE. Stockfish à pleine puissance et les grands réseaux de Leela restent hors de portée.')}</p>
+      <h2 id="results" style={h2}>{t('The loop’s results, generation by generation', 'Les résultats de la boucle, génération par génération')}</h2>
+      <p style={p}>{t('Read from the public dataset. Stockfish is limited by its UCI_Elo setting and plays 0.1 s per move, which makes it weaker than its label: these are not FIDE ratings. Stockfish at full strength and Leela’s large networks remain out of reach.',
+        'Lu dans le dataset public. Stockfish est bridé par son réglage UCI_Elo et joue 0,1 s par coup, ce qui le rend plus faible que son étiquette : ce ne sont pas des Elo FIDE. Stockfish à pleine puissance et les grands réseaux de Leela restent hors de portée.')}</p>
       <History t={t} />
 
       <h2 id="open" style={h2}>{t('Open', 'Ouvert')}</h2>
       <ul style={{ color: 'var(--text-secondary)', fontSize: 15, lineHeight: 1.8, margin: 0, paddingLeft: 20 }}>
         <li><a href="/models/chess/brimkern-chess-q8_0.gguf" download>{t('Weights, GGUF (351 KB)', 'Poids, GGUF (351 Ko)')}</a> · <a href="/models/chess/brimkern-chess-q8.brik" download>{t('BRIK (290 KB)', 'BRIK (290 Ko)')}</a></li>
         <li><a href={DATASET} target="_blank" rel="noopener noreferrer">{t('Every game, and the best ones as PGN', 'Toutes les parties, et les meilleures en PGN')}</a></li>
-        <li><a href={SPACE} target="_blank" rel="noopener noreferrer">{t('The live page of the learning loop', 'La page en direct de la boucle d’apprentissage')}</a></li>
+        <li><a href={SPACE} target="_blank" rel="noopener noreferrer">{t('The live page of the learning loop (stopped since 9 December 2026)', 'La page en direct de la boucle d’apprentissage (arrêtée depuis le 9 décembre 2026)')}</a></li>
         <li><a href={CODE} target="_blank" rel="noopener noreferrer">{t('Training, learning loop and UCI engine: scripts/chess', 'Entraînement, boucle d’apprentissage et moteur UCI : scripts/chess')}</a></li>
       </ul>
 
