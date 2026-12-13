@@ -36,6 +36,15 @@ const RELEASES: Release[] = [
         ],
       },
       {
+        title: { en: 'SDK 0.8.10: loading overlaps the startup checks', fr: 'SDK 0.8.10 : le chargement chevauche les contrôles de démarrage' },
+        items: [
+          {
+            en: 'The startup self-checks now run while the engine probes the file, reads the manifest, builds the tokenizer and uploads the layers whose upload depends on no check: BRIK int4, int8 and 3-bit matrices loaded as they are. Every other layer still waits for the checks. Qwen 3 4B on a Mac M4, alternated arms, identical text: 4.2–4.4 → 4.0–4.1 s in the browser engine, unchanged in the native one (3.2–3.4 s). The gain stays small because both share the GPU queue and the JavaScript thread: the checks slow down by about what the upload saves. Kill-switch ?loadahead=0.',
+            fr: 'Les contrôles de démarrage tournent désormais pendant que le moteur sonde le fichier, lit le manifeste, construit le tokenizer et envoie les couches dont l’envoi ne dépend d’aucun contrôle : matrices BRIK int4, int8 et 3 bits chargées telles quelles. Toute autre couche attend toujours les contrôles. Qwen 3 4B sur un Mac M4, bras alternés, texte identique : 4,2–4,4 → 4,0–4,1 s dans le moteur navigateur, inchangé dans le moteur natif (3,2–3,4 s). Le gain reste modeste parce que les deux partagent la file GPU et le fil JavaScript : les contrôles ralentissent à peu près de ce que l’envoi fait gagner. Kill-switch ?loadahead=0.',
+          },
+        ],
+      },
+      {
         title: { en: 'SDK 0.8.9: NVIDIA decoding, fewer GPU passes, faster startup, Bonsai 2.5 27B kernel, Windows checks', fr: 'SDK 0.8.9 : décodage sur NVIDIA, moins de passes GPU, démarrage plus court, kernel de Bonsai 2.5 27B, contrôles sous Windows' },
         items: [
           {
