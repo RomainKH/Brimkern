@@ -41,13 +41,16 @@ jobs:
 
       - name: brimkern gpu (WARP)
         shell: cmd
+        timeout-minutes: 5
         env:
           BRIMKERN_GPU_FALLBACK: '1'
         run: '"%USERPROFILE%\.local\bin\brimkern.cmd" gpu'
 
+      # `< NUL`: a one-shot run reads stdin when it is a pipe, and a runner's pipe may never close.
       - name: A short answer from a 230M model on WARP
         shell: cmd
+        timeout-minutes: 15
         env:
           BRIMKERN_GPU_FALLBACK: '1'
           BRIMKERN_FORCE_NATIVE: '1'
-        run: '"%USERPROFILE%\.local\bin\brimkern.cmd" --model=romainkh14/LFM2.5-230M_BRIK --max-tokens=24 "Say hello in French."'
+        run: '"%USERPROFILE%\.local\bin\brimkern.cmd" --model=romainkh14/LFM2.5-230M_BRIK --max-tokens=24 "Say hello in French." < NUL'

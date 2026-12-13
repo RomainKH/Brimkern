@@ -79,7 +79,9 @@ writeFileSync(figeFile, nouveau);
 
 // Types émis depuis le source. `--declaration --emitDeclarationOnly` produit l'arbre complet des
 // modules touchés ; l'entrée du paquet pointe dessus.
-execFileSync('npx', ['tsc', r('src/sdk/index.ts'),
+// tsc lancé par node lui-même, pas par `npx` : sous Windows `npx` est un `npx.cmd`, qu'execFileSync
+// sans shell ne trouve pas (ENOENT, l'installation Windows s'arrêtait ici).
+execFileSync(process.execPath, [r('node_modules/typescript/bin/tsc'), r('src/sdk/index.ts'),
   '--declaration', '--emitDeclarationOnly', '--outDir', path.join(DIST, 'types'),
   '--target', 'es2022', '--module', 'esnext', '--moduleResolution', 'bundler', '--skipLibCheck', '--strict'],
   { cwd: ROOT, stdio: 'inherit' });
