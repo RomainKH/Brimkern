@@ -36,11 +36,19 @@ const RELEASES: Release[] = [
         ],
       },
       {
-        title: { en: 'SDK 0.8.9: NVIDIA decoding, Bonsai 2.5 27B kernel, Windows checks', fr: 'SDK 0.8.9 : décodage sur NVIDIA, kernel de Bonsai 2.5 27B, contrôles sous Windows' },
+        title: { en: 'SDK 0.8.9: NVIDIA decoding, fewer GPU passes, faster startup, Bonsai 2.5 27B kernel, Windows checks', fr: 'SDK 0.8.9 : décodage sur NVIDIA, moins de passes GPU, démarrage plus court, kernel de Bonsai 2.5 27B, contrôles sous Windows' },
         items: [
           {
             en: 'The per-kernel profile of a GeForce RTX 3060 put 77.6 % of the GPU time in the matrix-vector product of decoding: one workgroup per weight row, about 1.26 million tiny workgroups per token, each re-reading the activations. A Mac absorbs that; an NVIDIA card does not. Decoding now handles 8 weight rows per workgroup and reads the activations once, for int4, int8 and Q4_K weights. Qwen 3 4B on that RTX 3060 (Edge, Windows), same answer in both runs: 8.0 → 22.3 tok/s. Unchanged on a Mac M4 (alternated arms, identical text in 10 runs).',
             fr: 'Le profil par kernel d’une GeForce RTX 3060 mettait 77,6 % du temps GPU dans le produit matrice-vecteur du décodage : un groupe de threads par ligne de poids, environ 1,26 million de petits groupes par jeton, chacun relisant les activations. Un Mac l’absorbe, pas une carte NVIDIA. Le décodage traite désormais 8 lignes de poids par groupe et lit les activations une seule fois, pour les poids int4, int8 et Q4_K. Qwen 3 4B sur cette RTX 3060 (Edge, Windows), même réponse dans les deux tirs : 8,0 → 22,3 jetons/s. Inchangé sur un Mac M4 (bras alternés, texte identique sur 10 tirs).',
+          },
+          {
+            en: 'Fewer GPU passes per token: bind groups are reused from one token to the next, consecutive dispatches share one compute pass (651 → 39 passes per token), and the forward is submitted in parts so the GPU runs the first layers while the CPU records the rest. Native engine (the CLI on a Mac M4), alternated arms, identical text: Qwen 3 4B 21.7–22.4 → 26.9–28.0 tok/s, Qwen 3.5 0.8B 48.1 → 81.6 tok/s; in Chrome, Qwen 3.5 0.8B 61.7 → 81.3 tok/s. Kill-switches ?bgcache=0, ?onepass=0, ?chunksubmit=0.',
+            fr: 'Moins de passes GPU par jeton : les groupes de liaison sont réutilisés d’un jeton au suivant, les dispatchs consécutifs partagent une seule passe de calcul (651 → 39 passes par jeton), et le forward part en plusieurs soumissions pour que le GPU exécute les premières couches pendant que le CPU enregistre la suite. Moteur natif (la CLI sur un Mac M4), bras alternés, texte identique : Qwen 3 4B 21,7–22,4 → 26,9–28,0 jetons/s, Qwen 3.5 0.8B 48,1 → 81,6 jetons/s ; dans Chrome, Qwen 3.5 0.8B 61,7 → 81,3 jetons/s. Kill-switches ?bgcache=0, ?onepass=0, ?chunksubmit=0.',
+          },
+          {
+            en: 'Faster startup: the self-checks for mixture-of-experts and ternary PQ2_0 weights (1.4 of the 2.5 s of startup checks on a Mac M4) now run when a model that needs them loads, still before its first use, instead of at every start. Qwen 3 4B through the CLI loads in 3.4–3.8 s instead of 4.8–6.0 s. The CLI prints where the load time goes after each one-shot answer.',
+            fr: 'Démarrage plus court : les contrôles des modèles à experts et des poids ternaires PQ2_0 (1,4 des 2,5 s de contrôles au démarrage sur un Mac M4) tournent désormais au chargement d’un modèle qui en a besoin, toujours avant le premier usage, au lieu de chaque démarrage. Qwen 3 4B se charge par la CLI en 3,4 à 3,8 s au lieu de 4,8 à 6,0. La CLI affiche où passe le temps de chargement après chaque réponse ponctuelle.',
           },
           {
             en: 'The matrix-vector product on Bonsai’s ternary weights (PQ2_0) re-read the whole activation vector for every weight row and reached under half the memory bandwidth of a Mac M4. It now handles 8 rows per workgroup and reads the activations once. Native engine on the M4, alternated arms, 5 runs each, identical text: 5.8 → 8.3 to 8.5 tok/s without MTP, about 4.7 → 7.7 with it. The 3.7 tok/s quoted for 0.8.8 below was measured on a Mac already hot.',
