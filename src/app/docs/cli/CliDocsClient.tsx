@@ -201,15 +201,15 @@ export default function CliDocsClient() {
       <CopySnippet text="curl -fsSL https://brimkern.com/install.sh | bash" label={t('Copy the install command', 'Copier la commande d’installation')} />
       <P>
         {t(
-          'On Windows (beta), in PowerShell, with Node.js 24+ and git (winget install Git.Git OpenJS.NodeJS.LTS): the same steps, into ~\\.brimkern, with a brimkern command added to your PATH. Windows support is new and has not yet been confirmed on a real graphics card; if it fails, the output of brimkern gpu says what the engine sees.',
-          'Sous Windows (bêta), dans PowerShell, avec Node.js 24+ et git (winget install Git.Git OpenJS.NodeJS.LTS) : les mêmes étapes, dans ~\\.brimkern, avec une commande brimkern ajoutée au PATH. La prise en charge de Windows est récente et n’a pas encore été confirmée sur une vraie carte graphique ; si elle échoue, la sortie de brimkern gpu dit ce que le moteur voit.'
+          'On Windows (beta), in PowerShell (not cmd): the same steps, into ~\\.brimkern, with a brimkern command added to your PATH. If Node.js 24+ or git is missing, the script offers to install it with winget. Windows support is new and has not yet been confirmed on a real graphics card; if it fails, the output of brimkern gpu says what the engine sees.',
+          'Sous Windows (bêta), dans PowerShell (pas cmd) : les mêmes étapes, dans ~\\.brimkern, avec une commande brimkern ajoutée au PATH. S’il manque Node.js 24+ ou git, le script propose de les installer avec winget. La prise en charge de Windows est récente et n’a pas encore été confirmée sur une vraie carte graphique ; si elle échoue, la sortie de brimkern gpu dit ce que le moteur voit.'
         )}
       </P>
       <CopySnippet text="irm https://brimkern.com/install.ps1 | iex" label={t('Copy the Windows install command', 'Copier la commande d’installation Windows')} />
       <P>
         {t(
-          'Then run brimkern chat in any project folder. The GPU is used directly: Metal on macOS, Vulkan on Linux, D3D12 on Windows. The first launch downloads the default model once (2.53 GB); the next launches read it from ~/.cache/brimkern (measured on the 491 MB model: 35.4 s the first time, 3.4 s the second).',
-          'Lancez ensuite brimkern chat dans n’importe quel dossier de projet. Le GPU est utilisé directement : Metal sur macOS, Vulkan sur Linux, D3D12 sous Windows. Le premier lancement télécharge le modèle par défaut une fois (2,53 Go) ; les suivants le relisent depuis ~/.cache/brimkern (mesuré sur le modèle de 491 Mo : 35,4 s la première fois, 3,4 s la seconde).'
+          'Then run brimkern chat in any project folder. The GPU is used directly: Metal on macOS, Vulkan on Linux, D3D12 on Windows (Vulkan when it offers shader-f16 and subgroups, which D3D12 lacks there). The first launch downloads the default model once (2.53 GB); the next launches read it from ~/.cache/brimkern (measured on the 491 MB model: 35.4 s the first time, 3.4 s the second).',
+          'Lancez ensuite brimkern chat dans n’importe quel dossier de projet. Le GPU est utilisé directement : Metal sur macOS, Vulkan sur Linux, D3D12 sous Windows (Vulkan quand il offre shader-f16 et subgroups, qui manquent là à D3D12). Le premier lancement télécharge le modèle par défaut une fois (2,53 Go) ; les suivants le relisent depuis ~/.cache/brimkern (mesuré sur le modèle de 491 Mo : 35,4 s la première fois, 3,4 s la seconde).'
         )}
       </P>
       <P>

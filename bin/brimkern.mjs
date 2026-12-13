@@ -1614,6 +1614,26 @@ function dawnBackendLabel() {
   return process.platform === 'darwin' ? 'Metal' : process.platform === 'win32' ? 'D3D12' : 'Vulkan';
 }
 
+// Windows : D3D12, le backend par défaut de Dawn, n'a ni shader-f16 ni subgroups dans le paquet npm
+// (pas de DXC) — vu sur la RTX 3060 de Romain. Les pilotes NVIDIA/AMD livrent souvent Vulkan, qui les
+// a. Quand Vulkan les offre sur une vraie carte, la CLI le prend d'elle-même, sans variable à poser :
+// les kernels rapides du moteur en dépendent, et selfValidate juge ceux qui tournent. Sondé seulement
+// si le chargeur Vulkan existe (sinon Dawn se plaint de vulkan-1.dll à chaque lancement).
+// BRIMKERN_GPU_BACKEND garde la main.
+async function pickWindowsBackend() {
+  if (process.platform !== 'win32' || process.env.BRIMKERN_GPU_BACKEND) return;
+  if (!existsSync(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'vulkan-1.dll'))) return;
+  try {
+    const { create } = await import('webgpu');
+    const vk = create(['backend=vulkan']);
+    const a = vk && await vk.requestAdapter({ powerPreference: 'high-performance' });
+    if (!a) return;
+    const i = a.info || {};
+    const software = a.isFallbackAdapter || i.isFallbackAdapter || /swiftshader|llvmpipe|basic render/i.test(`${i.description} ${i.device}`);
+    if (!software && a.features.has('shader-f16') && a.features.has('subgroups')) process.env.BRIMKERN_GPU_BACKEND = 'vulkan';
+  } catch { /* Vulkan indisponible : D3D12 */ }
+}
+
 function createDawnGpu(create) {
   const gpu = create(dawnFlags());
   if (!gpu) return null;
@@ -3823,6 +3843,8 @@ async function main() {
       `Node.js ${process.version} : Brimkern demande Node.js 24 ou plus récent. Avant, le tokenizer des modèles Qwen et LFM ne compile pas.`
     )}${C.reset}`);
   }
+
+  await pickWindowsBackend();
 
   let model = resolveModelKey(cfg.lastModel || 'coder');
   let system = null;
