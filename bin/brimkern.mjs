@@ -2108,6 +2108,12 @@ class BrimkernChromiumEngine {
       }
       this.timings.clear();
     }
+    // ?gpuprofile=1 : temps GPU par kernel. Les horodatages isolent chaque passe et SURESTIMENT les
+    // passes courtes : un classement, pas un pourcentage (AGENTS.md §1).
+    if (/[?&]gpuprofile=1/.test(process.env.BRIMKERN_FLAGS || '')) {
+      const prof = await this.page.evaluate(() => globalThis.__brimkernProfile?.(true)).catch(() => null);
+      process.stderr.write(`${C.dim}${prof || t('gpuprofile: no measurement (timestamp-query missing?)', 'gpuprofile : aucune mesure (timestamp-query absente ?)')}${C.reset}\n`);
+    }
     return result;
   }
 

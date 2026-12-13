@@ -7,6 +7,7 @@
 // worker) — le moteur était donc DÉJÀ compatible worker, ce qui manquait n'était qu'une frontière.
 
 import { WebGpuEngine } from '../lib/webgpu/kernels';
+import { formatProfile } from '../lib/webgpu/gpuProfile';
 import { Lfm2Model } from '../lib/webgpu/lfm2Model';
 import { RwkvModel } from '../lib/webgpu/rwkvModel';
 import { CustomWebModel, type TensorSource } from '../lib/webgpu/model';
@@ -476,6 +477,15 @@ async function buildModel(url: string, onProgress: (s: LoadPhase, p?: LoadProgre
     models.delete(url);
   };
   await engine.selfValidate();
+  // ?gpuprofile=1 : le budget GPU par passe, lisible hors du site (la CLI l'imprime après la
+  // réponse) — c'est l'instrument qui manquait pour un GPU qu'on n'a pas sous la main.
+  const profiler = engine.profiler;
+  profiler?.reset(); // sans ça, les ~200 passes des tests de démarrage noient celles du modèle
+  if (profiler) (globalThis as { __brimkernProfile?: (reset?: boolean) => Promise<string> }).__brimkernProfile = async (reset = false) => {
+    const r = await profiler.report();
+    if (reset) profiler.reset();
+    return formatProfile(r);
+  };
 
   // Sonde des premiers octets pour détecter le format du fichier (BRIK vs GGUF)
   const probe = await fetchRange(url, 0, 12).catch(() => null);
