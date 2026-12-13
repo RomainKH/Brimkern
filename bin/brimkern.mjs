@@ -374,11 +374,17 @@ function savingsLabel(x) {
 }
 
 // ── Utilitaires Git ──────────────────────────────────────────────────────────────────
+// Toujours execFileSync, sans shell : « 2>/dev/null » n'existe pas sous cmd.exe (Windows), où la
+// commande échouait à chaque fois et la CLI perdait la branche et l'état du dépôt sans le dire.
+function git(args, opts = {}) {
+  return execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], ...opts }).trim();
+}
+
 function getGitInfo() {
   try {
-    const branch = execSync('git rev-parse --abbrev-ref HEAD 2>/dev/null', { encoding: 'utf8' }).trim();
+    const branch = git(['rev-parse', '--abbrev-ref', 'HEAD']);
     if (!branch) return null;
-    const status = execSync('git status --porcelain 2>/dev/null', { encoding: 'utf8' }).trim();
+    const status = git(['status', '--porcelain']);
     return { branch, dirty: status.length > 0 };
   } catch {
     return null;
@@ -405,7 +411,7 @@ function getGitDiff(args = '') {
 
 function getGitStatusSummary() {
   try {
-    return execSync('git status -s 2>/dev/null', { encoding: 'utf8' }).trim();
+    return git(['status', '-s']);
   } catch {
     return null;
   }
@@ -1082,7 +1088,7 @@ function createStreamPrinter(spinner, onChunk, { markdown = process.stdout.isTTY
 function renderPromptStatus(engine, mode, thinkLevel) {
   const modeInfo = CLI_MODES[mode] || CLI_MODES.code;
   const thinkInfo = THINKING_LEVELS[thinkLevel] || THINKING_LEVELS.auto;
-  const gpuStr = engine.gpuBackend || (process.platform === 'darwin' ? 'Dawn (Metal)' : 'Dawn (Vulkan)');
+  const gpuStr = engine.gpuBackend || `Dawn (${dawnBackendLabel()})`;
   const modelShort = engine.displayName || engine.modelKey;
 
   return `${C.darkGray}┌─${C.reset} ${C.boldRed}Brimkern${C.reset} ${C.dim}·${C.reset} ${C.yellow}${modelShort}${C.reset} ${C.dim}·${C.reset} ${C.cyan}${gpuStr}${C.reset} ${C.dim}·${C.reset} ${modeInfo.color}${modeInfo.badge}${C.reset} ${C.dim}·${C.reset} ${C.dim}think:${C.reset}${thinkInfo.color}${thinkInfo.label}${C.reset}`;
@@ -1118,6 +1124,7 @@ function findChromium() {
   const pwDirs = [
     join(homedir(), 'Library', 'Caches', 'ms-playwright'),
     join(homedir(), '.cache', 'ms-playwright'),
+    ...(process.env.LOCALAPPDATA ? [join(process.env.LOCALAPPDATA, 'ms-playwright')] : []),
   ];
   for (const base of pwDirs) {
     if (existsSync(base)) {
@@ -1130,6 +1137,8 @@ function findChromium() {
             join(base, dir, 'chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'),
             join(base, dir, 'chrome-mac-x64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'),
             join(base, dir, 'chrome-linux', 'chrome'),
+            join(base, dir, 'chrome-win', 'chrome.exe'),
+            join(base, dir, 'chrome-win64', 'chrome.exe'),
           ];
           for (const cand of candidates) {
             if (existsSync(cand)) return cand;
@@ -1148,6 +1157,12 @@ function findChromium() {
     '/usr/bin/google-chrome',
     '/usr/bin/chromium-browser',
     '/usr/bin/chromium',
+    // Windows : Chrome, puis Edge — présent sur tout Windows 10/11 et doté de WebGPU (D3D12).
+    ...['PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA'].flatMap((v) => process.env[v] ? [
+      join(process.env[v], 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(process.env[v], 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      join(process.env[v], 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+    ] : []),
   ];
   for (const cand of sysCandidates) {
     if (existsSync(cand)) return cand;
@@ -1577,6 +1592,74 @@ async function withQuietSdkLogs(fn) {
   }
 }
 
+// ── Dawn : création de l'instance WebGPU ────────────────────────────────────────────
+// Un PC de bureau a souvent DEUX GPU (celui intégré au processeur + la carte) : sans préférence,
+// Dawn peut rendre l'intégré. On demande donc la carte puissante par défaut, et deux variables
+// permettent de forcer un choix quand un pilote se comporte mal :
+//   BRIMKERN_GPU_BACKEND=vulkan|d3d12|metal…  (backend Dawn ; Windows : D3D12 par défaut)
+//   BRIMKERN_GPU_ADAPTER=<morceau du nom>     (ex. « Radeon »)
+//   BRIMKERN_GPU_FALLBACK=1                   (adaptateur logiciel : tests sur une machine sans GPU)
+// `brimkern gpu` affiche ce que le moteur voit.
+function dawnFlags() {
+  const flags = [];
+  if (process.env.BRIMKERN_GPU_BACKEND) flags.push(`backend=${process.env.BRIMKERN_GPU_BACKEND}`);
+  if (process.env.BRIMKERN_GPU_ADAPTER) flags.push(`adapter=${process.env.BRIMKERN_GPU_ADAPTER}`);
+  return flags;
+}
+
+function dawnBackendLabel() {
+  const b = (process.env.BRIMKERN_GPU_BACKEND || '').toLowerCase();
+  const names = { vulkan: 'Vulkan', d3d12: 'D3D12', d3d11: 'D3D11', metal: 'Metal', opengl: 'OpenGL', opengles: 'OpenGL ES' };
+  if (names[b]) return names[b];
+  return process.platform === 'darwin' ? 'Metal' : process.platform === 'win32' ? 'D3D12' : 'Vulkan';
+}
+
+function createDawnGpu(create) {
+  const gpu = create(dawnFlags());
+  if (!gpu) return null;
+  const preferred = {
+    powerPreference: 'high-performance',
+    ...(process.env.BRIMKERN_GPU_FALLBACK === '1' ? { forceFallbackAdapter: true } : {}),
+  };
+  // Le moteur appelle navigator.gpu.requestAdapter() sans option : on y glisse la préférence.
+  return new Proxy(gpu, {
+    get(target, prop) {
+      if (prop === 'requestAdapter') return (opts) => target.requestAdapter({ ...preferred, ...(opts || {}) });
+      const v = target[prop];
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+}
+
+// `brimkern gpu` : ce que Dawn voit, pour diagnostiquer une machine qu'on n'a pas sous la main.
+async function printGpuInfo() {
+  let create;
+  try {
+    ({ create } = await import('webgpu'));
+  } catch (err) {
+    console.log(`${C.red}✗ ${t('Native WebGPU (Dawn) could not be loaded:', 'WebGPU natif (Dawn) n’a pas pu être chargé :')} ${err.message}${C.reset}`);
+    return;
+  }
+  const gpu = createDawnGpu(create);
+  console.log(`\n${C.boldRed}Brimkern CLI${C.reset} — GPU (Dawn ${dawnBackendLabel()}, ${process.platform}-${process.arch})\n`);
+  for (const powerPreference of ['high-performance', 'low-power']) {
+    const adapter = gpu && await gpu.requestAdapter({ powerPreference }).catch(() => null);
+    if (!adapter) {
+      const why = process.env.BRIMKERN_GPU_ADAPTER ? ` (BRIMKERN_GPU_ADAPTER=${process.env.BRIMKERN_GPU_ADAPTER})` : '';
+      console.log(`  ${powerPreference.padEnd(17)}: ${C.red}${t('no adapter', 'aucun adaptateur')}${why}${C.reset}`);
+      continue;
+    }
+    const i = adapter.info || {};
+    const name = [i.vendor, i.architecture, i.device, i.description].filter(Boolean).join(' · ') || '?';
+    const feats = ['shader-f16', 'subgroups', 'timestamp-query'].map((f) => `${f} ${adapter.features?.has(f) ? '✓' : '✗'}`).join('  ');
+    const gb = (n) => `${(Number(n) / 2 ** 30).toFixed(2)} ${t('GB', 'Go')}`;
+    console.log(`  ${powerPreference.padEnd(17)}: ${C.bold}${name}${C.reset}`);
+    console.log(`  ${''.padEnd(17)}  ${feats}`);
+    console.log(`  ${''.padEnd(17)}  maxBufferSize ${gb(adapter.limits.maxBufferSize)} · maxStorageBufferBindingSize ${gb(adapter.limits.maxStorageBufferBindingSize)}${i.subgroupMinSize ? ` · subgroups ${i.subgroupMinSize}-${i.subgroupMaxSize}` : ''}`);
+  }
+  console.log('');
+}
+
 // ── Moteur Natif Dawn (in-process, 0ms de démarrage, aucun navigateur requis) ────────
 class BrimkernNativeDawnEngine {
   constructor(options = {}) {
@@ -1595,13 +1678,13 @@ class BrimkernNativeDawnEngine {
     this.server = null;
     this.isReady = false;
     this.engineType = t('Native Dawn (in-process)', 'Natif Dawn (in-process)');
-    this.gpuBackend = process.platform === 'darwin' ? 'Dawn (Metal)' : 'Dawn (Vulkan)';
+    this.gpuBackend = `Dawn (${dawnBackendLabel()})`;
   }
 
   static async isAvailable() {
     try {
       const { create } = await import('webgpu');
-      const gpu = create([]);
+      const gpu = createDawnGpu(create);
       if (!gpu) return false;
       const adapter = await gpu.requestAdapter();
       return !!adapter;
@@ -1632,7 +1715,7 @@ class BrimkernNativeDawnEngine {
 
     const { create, globals } = await import('webgpu');
     Object.assign(globalThis, globals);
-    const gpu = create([]);
+    const gpu = createDawnGpu(create);
     try {
       Object.defineProperty(globalThis.navigator, 'gpu', { value: gpu, configurable: true, writable: true });
     } catch {
@@ -1652,7 +1735,8 @@ class BrimkernNativeDawnEngine {
       throw new Error(t('SDK ESM bundle not found (packages/sdk/dist/brimkern.mjs). Run npm run build:sdk.', 'Bundle ESM du SDK introuvable (packages/sdk/dist/brimkern.mjs). Exécutez npm run build:sdk.'));
     }
 
-    const sdk = await import(sdkPath);
+    // Par URL file:// : un chemin absolu Windows (C:\\…) n'est pas un spécifieur d'import valide.
+    const sdk = await import(pathToFileURL(sdkPath).href);
     if (typeof sdk.preload === 'function') {
       await withQuietSdkLogs(() => sdk.preload({
         model: targetUrl,
@@ -1753,7 +1837,7 @@ class BrimkernChromiumEngine {
     this.currentOnToken = null;
     this.currentOnProgress = null;
     this.engineType = 'Chromium headless';
-    this.gpuBackend = process.platform === 'darwin' ? 'Chromium (Metal)' : 'Chromium (Vulkan)';
+    this.gpuBackend = process.platform === 'darwin' ? 'Chromium (Metal)' : process.platform === 'win32' ? 'Chromium (D3D12)' : 'Chromium (Vulkan)';
   }
 
   resolveModelConfig() {
@@ -1819,8 +1903,10 @@ class BrimkernChromiumEngine {
       args: [
         '--enable-unsafe-webgpu',
         '--use-webgpu-adapter=default',
-        process.platform === 'darwin' ? '--use-angle=metal' : '--use-angle=vulkan',
-        '--enable-features=Vulkan,DefaultANGLEVulkan',
+        // Windows : WebGPU passe par D3D12 de lui-même ; forcer Vulkan y est une source de pannes.
+        ...(process.platform === 'darwin' ? ['--use-angle=metal']
+          : process.platform === 'win32' ? ['--use-angle=d3d11', '--use-webgpu-power-preference=default-high-performance']
+          : ['--use-angle=vulkan', '--enable-features=Vulkan,DefaultANGLEVulkan']),
         '--disable-gpu-watchdog',
         '--no-sandbox',
         '--disable-setuid-sandbox',
@@ -2201,7 +2287,11 @@ async function runCliUpdate() {
   // Cas installation hors git : réexécution du script officiel
   try {
     process.stdout.write(`${C.dim}▸ ${t('Running official installer...', 'Exécution du script d’installation officiel...')}${C.reset}\n`);
-    execSync('curl -fsSL https://brimkern.com/install.sh | bash', { stdio: 'inherit' });
+    if (process.platform === 'win32') {
+      execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://brimkern.com/install.ps1 | iex'], { stdio: 'inherit' });
+    } else {
+      execSync('curl -fsSL https://brimkern.com/install.sh | bash', { stdio: 'inherit' });
+    }
     console.log(`\n${C.boldGreen}✓ ${t('Brimkern CLI updated successfully!', 'Brimkern CLI mis à jour avec succès !')}${C.reset}\n`);
     saveCliConfig({
       updateInfo: { available: false, checkedAt: new Date().toISOString() },
@@ -2218,7 +2308,7 @@ async function runCliUpdate() {
 function printBrandBanner(engine, mode = 'code', think = 'auto') {
   const git = getGitInfo();
   const gitStr = git ? `  ${C.dim}·${C.reset}  Git${t(':', ' :')} ${C.sand}${git.branch}${git.dirty ? '*' : ''}${C.reset}` : '';
-  const gpuStr = engine.gpuBackend || (process.platform === 'darwin' ? 'Dawn (Metal)' : 'Dawn (Vulkan)');
+  const gpuStr = engine.gpuBackend || `Dawn (${dawnBackendLabel()})`;
   const engineStr = engine.engineType || t('Native Dawn (in-process)', 'Natif Dawn (in-process)');
   const modeBadge = CLI_MODES[mode]?.badge || '[CODE]';
   const cfg = loadCliConfig();
@@ -2334,7 +2424,7 @@ function printModels() {
   console.log(`${C.gray}${t('You can also pass a local file: --model=/path/to/model.brik', 'Vous pouvez aussi spécifier un fichier local : --model=/chemin/vers/modele.brik')}${C.reset}\n`);
 }
 
-const KNOWN_COMMANDS = ['chat', 'models', 'list', 'cache', 'update', 'upgrade', 'help', 'version', 'config', 'status', 'mcp', 'serve-mcp', 'serve'];
+const KNOWN_COMMANDS = ['chat', 'models', 'list', 'cache', 'update', 'upgrade', 'help', 'version', 'config', 'status', 'mcp', 'serve-mcp', 'serve', 'gpu'];
 const COMMON_ALIASES = {
   'run': 'chat',
   'start': 'chat',
@@ -3719,6 +3809,10 @@ async function main() {
       printModels();
       return;
     }
+    if (a === 'gpu') {
+      await printGpuInfo();
+      return;
+    }
     if (a === 'cache') {
       const sub = args[i + 1] && !args[i + 1].startsWith('-') ? args[i + 1] : 'status';
       const filter = args[i + 2] && !args[i + 2].startsWith('-') ? args.slice(i + 2).filter((x) => !x.startsWith('-')).join(' ') : '';
@@ -3733,7 +3827,7 @@ async function main() {
       const cfg = loadCliConfig();
       const cacheInfo = inspectDiskCache();
       console.log(`\n${C.boldRed}Brimkern CLI${C.reset} — ${t('Status & Configuration', 'Statut & Configuration')}\n`);
-      console.log(`  • ${t('Config file', 'Fichier config').padEnd(18)}: ${join(homedir(), '.config', 'brimkern', 'config.json')}`);
+      console.log(`  • ${t('Config file', 'Fichier config').padEnd(18)}: ${getCliConfigPath()}`);
       const effectiveModel = resolveModelKey(cfg.lastModel || 'coder');
       console.log(`  • ${t('Default model', 'Modèle par défaut').padEnd(18)}: ${effectiveModel} (${PRESET_CLI_MODELS[effectiveModel]?.shortName || 'custom'})`);
       console.log(`  • ${t('Disk cache', 'Cache disque').padEnd(18)}: ${formatCacheBytes(cacheInfo.totalBytes)} / ${formatCacheBytes(getDiskCacheMaxBytes())} (${getDiskCacheDir()})`);

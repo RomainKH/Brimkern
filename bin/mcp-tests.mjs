@@ -234,8 +234,25 @@ function runPython(code, tests, timeoutMs) {
   // standard reste.
   const body = tests.replace(/^\s*(?:from\s+([\w.]+)\s+import\s+[^\n]+|import\s+([\w.]+)[^\n]*)$/gm, (line, a, b) =>
     PY_STDLIB.has(String(a || b).split('.')[0]) ? line : '');
-  const r = spawnSync('python3', ['-c', `${PY_SHIM}\n${code}\n${body}\n${PY_RUN}`], { encoding: 'utf8', timeout: timeoutMs });
+  const py = pythonCommand();
+  if (!py) return { ran: false, why: 'no Python 3 interpreter found (python3, python or py)', cases: [] };
+  const r = spawnSync(py[0], [...py.slice(1), '-c', `${PY_SHIM}\n${code}\n${body}\n${PY_RUN}`], { encoding: 'utf8', timeout: timeoutMs });
   return parseResults(r, timeoutMs);
+}
+
+// Windows n'a en général pas de `python3` : c'est `python` ou le lanceur `py -3`. Et le `python3`
+// du Microsoft Store peut n'être qu'un alias qui ouvre la boutique : on exige une vraie réponse
+// « Python 3.x » avant de retenir une commande.
+let pythonCmd;
+function pythonCommand() {
+  if (pythonCmd !== undefined) return pythonCmd;
+  const candidates = process.platform === 'win32' ? [['python'], ['py', '-3'], ['python3']] : [['python3'], ['python']];
+  pythonCmd = null;
+  for (const c of candidates) {
+    const r = spawnSync(c[0], [...c.slice(1), '--version'], { encoding: 'utf8', timeout: 5000 });
+    if (r.status === 0 && /^Python 3\./.test(`${r.stdout}${r.stderr}`.trim())) { pythonCmd = c; break; }
+  }
+  return pythonCmd;
 }
 
 // Étendue de chaque fonction / méthode `test_*` dans un source Python (par l'indentation).
@@ -296,7 +313,7 @@ export function verifyTests({ lang, code, testsText, timeoutMs = 20_000 }) {
       for (const s of drop) kept = kept.slice(0, s.start) + kept.slice(s.end);
     }
   }
-  const head = [`${c} Brimkern: ${passed}/${res.cases.length} generated tests pass (executed${lang === 'python' ? ' with python3' : ` with node ${process.versions.node}`}, code under test inlined)`];
+  const head = [`${c} Brimkern: ${passed}/${res.cases.length} generated tests pass (executed${lang === 'python' ? ` with ${(pythonCommand() || ['python3']).join(' ')}` : ` with node ${process.versions.node}`}, code under test inlined)`];
   if (failed.length) {
     head.push(`${c} ${removable ? 'Removed' : 'FAILING (could not be removed automatically — delete them)'}:`);
     for (const f of failed) head.push(`${c}  - ${f.name}: ${f.err}`);

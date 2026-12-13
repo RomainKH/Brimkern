@@ -1,0 +1,53 @@
+# The CLI on Windows, checked on a real Windows machine: nobody on the project has one.
+# GitHub's runners have no GPU, so the model runs on WARP, Windows' software D3D12 adapter
+# (BRIMKERN_GPU_FALLBACK=1). Slow, but it goes through the same path as a real card: the
+# PowerShell installer, Dawn's win32 build, the engine import and a generated answer.
+name: CLI on Windows
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'bin/**'
+      - 'public/install.ps1'
+      - 'scripts/build-sdk.mjs'
+      - 'src/sdk/**'
+      - 'src/lib/webgpu/**'
+      - '.github/workflows/cli-windows.yml'
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install with install.ps1 (from this commit)
+        shell: powershell
+        env:
+          BRIMKERN_REPO: ${{ github.workspace }}
+          BRIMKERN_REF: ${{ github.ref_name }}
+        run: Get-Content public/install.ps1 -Raw | Invoke-Expression
+
+      - name: brimkern --version
+        shell: cmd
+        run: '"%USERPROFILE%\.local\bin\brimkern.cmd" --version'
+
+      - name: brimkern gpu (WARP)
+        shell: cmd
+        env:
+          BRIMKERN_GPU_FALLBACK: '1'
+        run: '"%USERPROFILE%\.local\bin\brimkern.cmd" gpu'
+
+      - name: A short answer from a 230M model on WARP
+        shell: cmd
+        env:
+          BRIMKERN_GPU_FALLBACK: '1'
+          BRIMKERN_FORCE_NATIVE: '1'
+        run: '"%USERPROFILE%\.local\bin\brimkern.cmd" --model=romainkh14/LFM2.5-230M_BRIK --max-tokens=24 "Say hello in French."'

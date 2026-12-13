@@ -36,7 +36,7 @@ main() {
   local OS; OS="$(uname -s)"
   case "$OS" in
     Darwin|Linux) ok "System: $OS ($(uname -m))" ;;
-    *) fail "Unsupported system: $OS" "macOS and Linux only for now (on Windows, use WSL)." ;;
+    *) fail "Unsupported system: $OS" "On Windows, in PowerShell: irm https://brimkern.com/install.ps1 | iex" ;;
   esac
   command -v git >/dev/null 2>&1 || fail "git is not installed." "macOS: xcode-select --install · Debian/Ubuntu: sudo apt-get install -y git"
   command -v node >/dev/null 2>&1 || fail "Node.js is not installed." "Install Node.js 20 or newer: https://nodejs.org (macOS: brew install node)"
