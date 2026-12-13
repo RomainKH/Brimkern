@@ -25,6 +25,7 @@ import { createHash } from 'node:crypto';
 import { format } from 'node:util';
 import { chromium } from 'playwright-core';
 import { readSource, languageOf, verifyTests } from './mcp-tests.mjs';
+import { runAgentTask, agentSystemPrompt, toolFormatFor, streamView } from './agent.mjs';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const ROOT = resolve(__dirname, '..');
@@ -105,6 +106,7 @@ const PRESET_CLI_MODELS = {
     needGB: 3.5, // mémoire GPU estimée (poids + cache + tampons), cf. modelFit
     badge: t('Recommended', 'Recommandé'),
     qwen3Think: true,
+    toolFormat: 'json', // agent : le JSON Hermes de son gabarit Qwen 3
     ...CODE_SAMPLING,
     defaultSystem: 'You are Brimkern Code, an expert software engineer. Answer the question asked, with correct code and concise explanations. Format code blocks using markdown.',
     // Chiffres : matrice à cinq suites du 2026-09-25 (scripts/bench-code.mjs, docs/ROADMAP.md § 20).
@@ -120,6 +122,7 @@ const PRESET_CLI_MODELS = {
     // Graphe Qwen 3.5 validé contre llama.cpp dans Dawn natif (docs/ROADMAP.md § 17).
     engine: 'native',
     opensThink: true,
+    toolFormat: 'xml', // agent : le XML Qwen3-Coder de son gabarit Qwen 3.5
     ...CODE_SAMPLING,
     runtime: t('WebGPU (native Dawn)', 'WebGPU (Natif Dawn)'),
     size: t('2.61 GB', '2,61 Go'),
@@ -141,6 +144,7 @@ const PRESET_CLI_MODELS = {
     // « /no_think » le ferme, comme coder-max.
     engine: 'native',
     noThink: true,
+    toolFormat: 'xml',
     ...CODE_SAMPLING,
     runtime: t('WebGPU (native Dawn)', 'WebGPU (Natif Dawn)'),
     size: t('7.49 GB', '7,49 Go'),
@@ -161,6 +165,7 @@ const PRESET_CLI_MODELS = {
     // ouvre <think> d'office, « /no_think » (chatFormat) le ferme — toujours, /think deep compris.
     engine: 'native',
     noThink: true,
+    toolFormat: 'xml',
     ...CODE_SAMPLING,
     // ~12 Go en régime : en dessous de 20 Go de mémoire unifiée, la machine swappe (voire plante).
     minMemGB: 20,
@@ -620,6 +625,7 @@ const SLASH_COMMANDS = [
   ['/help', t('List commands', 'Liste des commandes')],
   ['/model', t('Pick the model (↑/↓ selector)', 'Choisir le modèle (sélecteur ↑/↓)')],
   ['/models', t('Pick the model (↑/↓ selector)', 'Choisir le modèle (sélecteur ↑/↓)')],
+  ['/agent', t('Agent mode on/off (creates and edits files, runs commands)', 'Mode agent on/off (crée et modifie des fichiers, lance des commandes)')],
   ['/mode', t('Mode: code, plan, review, auto', 'Mode : code, plan, review, auto')],
   ['/think', t('Reasoning: off, auto, deep', 'Réflexion : off, auto, deep')],
   ['/status', t('Session status', 'État de la session')],
@@ -1139,8 +1145,8 @@ function loadLabel(marks) {
 }
 
 // ── Génération de la ligne d'état dynamique au-dessus du prompt ─────────────────────
-function renderPromptStatus(engine, mode, thinkLevel) {
-  const modeInfo = CLI_MODES[mode] || CLI_MODES.code;
+function renderPromptStatus(engine, mode, thinkLevel, agent = false) {
+  const modeInfo = agent ? { color: C.green, badge: '[AGENT]' } : (CLI_MODES[mode] || CLI_MODES.code);
   const thinkInfo = THINKING_LEVELS[thinkLevel] || THINKING_LEVELS.auto;
   const gpuStr = engine.gpuBackend || `Dawn (${dawnBackendLabel()})`;
   const modelShort = engine.displayName || engine.modelKey;
@@ -1857,7 +1863,7 @@ class BrimkernNativeDawnEngine {
     this.isReady = true;
   }
 
-  async ask(prompt, { onToken = null, signal = null } = {}) {
+  async ask(prompt, { onToken = null, signal = null, maxTokens } = {}) {
     if (!this.isReady) {
       await this.init();
     }
@@ -1867,6 +1873,7 @@ class BrimkernNativeDawnEngine {
     try {
       const text = await withQuietSdkLogs(() => this.session.ask(prompt, {
         signal,
+        maxTokens,
         onToken: (acc) => {
           if (!firstTokenMs && acc) firstTokenMs = performance.now() - t0;
           if (onToken) {
@@ -1894,6 +1901,18 @@ class BrimkernNativeDawnEngine {
     if (this.session) {
       this.session.reset();
     }
+  }
+
+  // Agent (bin/agent.mjs) : la boucle pilote elle-même la conversation et la consigne.
+  async setHistory(msgs) {
+    if (!this.isReady) await this.init();
+    this.session.setHistory(msgs);
+  }
+
+  async setSystem(system, opts) {
+    if (!this.isReady) await this.init();
+    if (typeof this.session.setSystem !== 'function') throw new Error(t('this SDK build has no setSystem: run brimkern update', 'ce build du SDK n’a pas setSystem : lancez brimkern update'));
+    this.session.setSystem(system, opts);
   }
 
   // Questions indépendantes servies ENSEMBLE (SDK session.askBatch, ≥ 0.5.0) : une passe pour toutes
@@ -2103,7 +2122,7 @@ class BrimkernChromiumEngine {
     this.isReady = true;
   }
 
-  async ask(prompt, { onToken = null, onProgress = null, signal = null } = {}) {
+  async ask(prompt, { onToken = null, onProgress = null, signal = null, maxTokens } = {}) {
     if (!this.isReady) {
       await this.init({ onProgress });
     }
@@ -2124,7 +2143,7 @@ class BrimkernChromiumEngine {
       }, { once: true });
     }
 
-    const result = await this.page.evaluate(async (p) => {
+    const result = await this.page.evaluate(async ({ p, maxTokens }) => {
       window._currentAbort = new AbortController();
       let lastLen = 0;
       // Chaque appel de pont est asynchrone : on attend qu'ils soient tous livrés avant de
@@ -2135,6 +2154,7 @@ class BrimkernChromiumEngine {
       try {
         const text = await window.session.ask(p, {
           signal: window._currentAbort.signal,
+          maxTokens,
           onToken: (acc) => {
             if (!firstTokenMs && acc) firstTokenMs = performance.now() - t0;
             // Queue « \uFFFD » retenue jusqu'à résolution (emoji sur plusieurs tokens).
@@ -2154,7 +2174,7 @@ class BrimkernChromiumEngine {
         }
         throw err;
       }
-    }, prompt);
+    }, { p: prompt, maxTokens });
 
     // ?timing=1 : médiane par segment sur la réponse — la part CPU (enregistrement) contre l'attente
     // du GPU, ce qui sépare un GPU lent d'un surcoût autour des kernels.
@@ -2180,6 +2200,22 @@ class BrimkernChromiumEngine {
     await this.page.evaluate(() => {
       if (window.session) window.session.reset();
     });
+  }
+
+  // Agent (bin/agent.mjs) : mêmes méthodes que le moteur natif, servies dans la page.
+  async setHistory(msgs) {
+    if (!this.isReady) await this.init();
+    await this.page.evaluate((m) => window.session.setHistory(m), msgs);
+  }
+
+  async setSystem(system, opts) {
+    if (!this.isReady) await this.init();
+    const ok = await this.page.evaluate(({ s, o }) => {
+      if (typeof window.session.setSystem !== 'function') return false;
+      window.session.setSystem(s, o);
+      return true;
+    }, { s: system, o: opts || {} });
+    if (!ok) throw new Error(t('this SDK build has no setSystem: run brimkern update', 'ce build du SDK n’a pas setSystem : lancez brimkern update'));
   }
 
   async close() {
@@ -2590,6 +2626,7 @@ ${row('/status', t('Full status (model, GPU, mode, git)', 'État complet (modèl
 
 ${head(t('CONVERSATION & SESSION', 'CONVERSATION & SESSION'))}
 ${row('/model, /models', t('Interactive model selector (↑/↓ arrows) or hot switch', 'Sélecteur interactif de modèles (flèches ↑/↓) ou changement à chaud'))}
+${row('/agent [on|off]', t('Agent mode (default): the model creates and edits files here and runs commands, each after your OK', 'Mode agent (défaut) : le modèle crée et modifie des fichiers ici et lance des commandes, chacun après votre accord'))}
 ${row('/reset', t('Clears the history and frees the GPU KV cache', "Efface l'historique et libère le cache KV GPU"))}
 ${row('/stats', t('Session stats (tokens, tok/s, estimated savings)', 'Statistiques de session (tokens, tok/s, économies estimées)'))}
 ${row('/clear', t('Clears the terminal screen', "Efface l'écran du terminal"))}
@@ -2634,6 +2671,9 @@ ${opt('-n, --max-tokens=<n>', t('Max generated tokens (default: 512)', 'Plafond 
 ${opt('-t, --temperature=<val>', t('Temperature (default: 0 = greedy for the code presets, 0.3 otherwise)', 'Température (défaut : 0 = glouton pour les presets de code, 0.3 sinon)'))}
 ${opt('--mode=<code|plan|review|auto>', t('AI mode (default: code)', "Mode d'intervention IA (défaut : code)"))}
 ${opt('--think=<off|auto|deep>', t('Step-by-step reasoning level (default: auto)', 'Niveau de réflexion pas à pas (défaut : auto)'))}
+${opt('--agent', t('Run the prompt as an agent task (files and commands), then exit', 'Exécute le prompt comme une tâche d’agent (fichiers et commandes), puis quitte'))}
+${opt('-y, --yes', t('Agent: allow every change and command without asking', 'Agent : autorise chaque modification et commande sans demander'))}
+${opt('--no-agent', t('Start the chat without agent mode', 'Démarre le chat sans le mode agent'))}
 ${opt('--lang=<en|fr>', t('Interface language (default: en; also BRIMKERN_LANG)', 'Langue de l’interface (défaut : en ; aussi BRIMKERN_LANG)'))}
 ${opt('--native', t('Forces the native Dawn engine (in-process)', "Force l'exécution native Dawn (in-process)"))}
 ${opt('--chromium, --headless', t('Forces headless Chromium (universal fallback)', "Force l'exécution via Chromium headless (repli universel)"))}
@@ -3015,7 +3055,190 @@ async function selectModelInteractive(currentModelKey) {
 }
 
 // ── Mode REPL interactif ──────────────────────────────────────────────────────────────
-async function runInteractiveChat(initialEngine) {
+// ── Agent : affichage et confirmations (la boucle vit dans bin/agent.mjs) ────────────────
+function agentToolTitle(call) {
+  const a = call.args || {};
+  switch (call.name) {
+    case 'write_file': return `Write(${a.path ?? '?'})`;
+    case 'edit_file': return `Edit(${a.path ?? '?'})`;
+    case 'read_file': return `Read(${a.path ?? '?'})`;
+    case 'list_files': return `List(${a.path || '.'})`;
+    case 'run_command': return `Bash(${String(a.command ?? '').split('\n')[0].slice(0, 90)})`;
+    default: return call.name;
+  }
+}
+
+function printAgentPreview(kind, info) {
+  const lines = [];
+  if (kind === 'write') {
+    const body = info.content.replace(/\n$/, '').split('\n');
+    if (info.before !== null) {
+      const was = info.before.replace(/\n$/, '').split('\n').length;
+      lines.push(`${C.yellow}${t(`replaces the current file (${was} lines → ${body.length})`, `remplace le fichier actuel (${was} lignes → ${body.length})`)}${C.reset}`);
+    }
+    body.slice(0, 12).forEach((l, i) => lines.push(`${C.dim}${String(i + 1).padStart(4)} │${C.reset} ${l.slice(0, 110)}`));
+    if (body.length > 12) lines.push(`${C.dim}     … ${t(`${body.length - 12} more lines`, `${body.length - 12} lignes de plus`)}${C.reset}`);
+  } else if (kind === 'edit') {
+    info.oldText.split('\n').slice(0, 10).forEach((l) => lines.push(`${C.red}- ${l.slice(0, 110)}${C.reset}`));
+    info.newText.split('\n').slice(0, 10).forEach((l) => lines.push(`${C.green}+ ${l.slice(0, 110)}${C.reset}`));
+  }
+  if (lines.length) process.stdout.write(lines.map((l) => `    ${l}`).join('\n') + '\n');
+}
+
+// Une touche : o/y oui · t/a toujours (pour cette session) · n non · Échap/Ctrl+C arrête l'agent.
+// Même prise de stdin que le sélecteur de modèles : readline ne doit pas recevoir ces touches.
+function askAgentKey(kind, { pauseAfter = false } = {}) {
+  const what = kind === 'run' ? t('Run this command?', 'Lancer cette commande ?') : t('Apply this change?', 'Appliquer cette modification ?');
+  process.stdout.write(`    ${C.bold}${what}${C.reset} ${C.dim}${t('[y] yes · [a] always (this session) · [n] no · [Esc] stop', '[o] oui · [t] toujours (cette session) · [n] non · [Échap] arrêter')}${C.reset} `);
+  return new Promise((done) => {
+    const wasRaw = process.stdin.isRaw;
+    const foreign = process.stdin.listeners('keypress');
+    process.stdin.removeAllListeners('keypress');
+    readline.emitKeypressEvents(process.stdin);
+    if (process.stdin.setRawMode) process.stdin.setRawMode(true);
+    process.stdin.resume();
+    // Les touches tapées PENDANT que l'agent travaillait attendent dans le tampon et arrivent d'un
+    // bloc à la reprise : sans ce délai, un « ok » tapé en avance valait « oui » à la question.
+    const shownAt = Date.now();
+    const onKey = (ch, key) => {
+      if (Date.now() - shownAt < 300) return;
+      const c = String(ch || '').toLowerCase();
+      let ans = null;
+      if (c === 'y' || c === 'o' || key?.name === 'return' || key?.name === 'enter') ans = 'yes';
+      else if (c === 'a' || c === 't') ans = 'always';
+      else if (c === 'n') ans = 'no';
+      else if (key?.name === 'escape' || (key?.ctrl && key?.name === 'c')) ans = 'stop';
+      if (!ans) return;
+      process.stdin.removeListener('keypress', onKey);
+      for (const l of foreign) process.stdin.on('keypress', l);
+      if (process.stdin.setRawMode) process.stdin.setRawMode(wasRaw);
+      if (pauseAfter) process.stdin.pause();
+      const label = { yes: t('yes', 'oui'), always: t('always', 'toujours'), no: t('no', 'non'), stop: t('stop', 'arrêt') }[ans];
+      process.stdout.write(`${ans === 'no' || ans === 'stop' ? C.red : C.green}${label}${C.reset}\n`);
+      done(ans);
+    };
+    process.stdin.on('keypress', onKey);
+  });
+}
+
+// allow : { write, run } — « toujours » vaut pour la session. auto : --yes.
+function makeAgentApprover({ allow, auto = false, interactive = true, quiet = false, onPrompt, pauseAfter = false }) {
+  return async (kind, info) => {
+    if (!quiet) printAgentPreview(kind, info);
+    const group = kind === 'run' ? 'run' : 'write';
+    if (auto || allow[group]) return 'yes';
+    if (!interactive) return 'no';
+    onPrompt?.(true);
+    const ans = await askAgentKey(kind, { pauseAfter });
+    onPrompt?.(false);
+    if (ans === 'always') { allow[group] = true; return 'yes'; }
+    return ans;
+  };
+}
+
+function makeAgentUi(spinner, { opensThink = false } = {}) {
+  let printed = 0;
+  let inCall = false;
+  let tokens = 0;
+  let stepN = 1;
+  const phase = () => `${inCall ? t('Writing the next action', 'Rédaction de l’action') : t('Thinking', 'Réflexion')} · ${tokens} tokens`;
+  return {
+    stepStart(step) { printed = 0; inCall = false; tokens = 0; stepN = step; spinner.start(t('Thinking...', 'Réflexion...')); },
+    stepToken(acc) {
+      tokens++;
+      const v = streamView(acc, { opensThink });
+      if (v.prose.length > printed) {
+        spinner.stop(true);
+        if (!printed && stepN > 1) process.stdout.write('\n'); // décolle la prose du résultat d'outil
+        process.stdout.write(v.prose.slice(printed));
+        printed = v.prose.length;
+      }
+      if (v.inCall && !inCall) {
+        inCall = true;
+        if (printed) process.stdout.write('\n');
+        // start() sur un spinner actif lançait un second minuteur, jamais arrêté : il tournait encore
+        // pendant la question d'accord et effaçait la réponse affichée.
+        if (spinner.active) spinner.setPhase(phase()); else spinner.start(phase());
+      } else if (spinner.active && tokens % 8 === 0) {
+        spinner.setPhase(phase());
+      }
+    },
+    stepEnd() { spinner.stop(true); if (printed && !inCall) process.stdout.write('\n'); },
+    toolStart(call) { process.stdout.write(`\n${C.boldRed}●${C.reset} ${C.bold}${agentToolTitle(call)}${C.reset}\n`); },
+    toolEnd(call, r) {
+      const d = r.display || {};
+      for (const line of d.detail || []) process.stdout.write(`  ${C.dim}⎿${C.reset}  ${d.error ? C.yellow : C.dim}${line}${C.reset}\n`);
+      for (const line of d.tail || []) process.stdout.write(`     ${C.dim}${line.slice(0, 140)}${C.reset}\n`);
+    },
+    note(text) { process.stdout.write(`  ${C.yellow}⚠ ${text}${C.reset}\n`); },
+  };
+}
+
+function printAgentStats(res, engine) {
+  const st = res.stats;
+  const secs = (Date.now() - st.started) / 1000;
+  const dur = secs >= 60 ? `${Math.floor(secs / 60)} min ${String(Math.round(secs % 60)).padStart(2, '0')} s` : `${secs.toFixed(1)} s`;
+  const status = {
+    done: '',
+    aborted: `${C.yellow}${t('interrupted', 'interrompu')}${C.reset}${C.gray} · `,
+    stopped: `${C.yellow}${t('stopped', 'arrêté')}${C.reset}${C.gray} · `,
+    'max-steps': `${C.yellow}${t('step limit reached', 'limite d’étapes atteinte')}${C.reset}${C.gray} · `,
+    refused: `${C.yellow}${t('paused: tell the agent what to do instead', 'en pause : dites à l’agent quoi faire à la place')}${C.reset}${C.gray} · `,
+  }[res.status] ?? '';
+  const steps = st.steps === 1 ? t('step', 'étape') : t('steps', 'étapes');
+  const acts = st.calls === 1 ? 'action' : 'actions';
+  console.log(`\n${C.gray}⏱ ${status}${dur} · ${st.steps} ${steps} · ${st.calls} ${acts} · ${st.tokens} tokens${C.reset} ${C.dim}(${engine.gpuBackend})${C.reset}\n`);
+}
+
+// Suffixe de réflexion d'un tour d'agent : seulement l'interrupteur (/no_think) du modèle, jamais une
+// consigne en clair (« Answer directly… ») qui finirait collée à chaque <tool_response>.
+function agentThinkSuffix(modelKey) {
+  const sfx = thinkSuffixFor(modelKey, 'auto');
+  return /\/(no_)?think\s*$/.test(sfx) ? sfx : '';
+}
+
+function agentSystemFor(engine) {
+  return agentSystemPrompt({ format: toolFormatFor(engine.modelKey, PRESET_CLI_MODELS[engine.modelKey]), cwd: process.cwd(), platform: process.platform });
+}
+
+// `brimkern --agent "…"` : une tâche, puis sortie (code 0 si l'agent a conclu). --yes : tout autorisé.
+async function runAgentOneShot(engine, task, { autoYes = false, maxSteps, json = false } = {}) {
+  if (!task) {
+    console.error(`${C.red}${t('--agent needs a task: brimkern --agent "create a todo app in Python"', '--agent demande une tâche : brimkern --agent "crée une appli todo en Python"')}${C.reset}`);
+    return 2;
+  }
+  const spinner = new ActivitySpinner();
+  if (!engine.isReady) {
+    if (!json) spinner.start(t('Loading the model...', 'Chargement du modèle...'));
+    await engine.init({
+      onProgress: (phase, loaded, total) => {
+        if (!json && total) spinner.setPhase(`${t('Loading the model...', 'Chargement du modèle...')} ${Math.round((loaded / total) * 100)}%`);
+      },
+    });
+    spinner.stop(true);
+  }
+  await engine.setSystem(agentSystemFor(engine), { guardrails: false });
+  const interactive = !!process.stdin.isTTY && !json;
+  if (!autoYes && !interactive && !json) {
+    process.stderr.write(`${C.yellow}ℹ ${t('Not an interactive terminal: file changes and commands will be refused. Add --yes to allow them.', 'Terminal non interactif : modifications et commandes seront refusées. Ajoutez --yes pour les autoriser.')}${C.reset}\n`);
+  }
+  const approve = makeAgentApprover({ allow: { write: false, run: false }, auto: autoYes, interactive, quiet: json, pauseAfter: true });
+  const ac = new AbortController();
+  process.once('SIGINT', () => ac.abort());
+  const res = await runAgentTask({
+    engine, task, cwd: process.cwd(), approve, ui: json ? {} : makeAgentUi(spinner, { opensThink: MODEL_OPENS_THINK }),
+    signal: ac.signal, suffix: agentThinkSuffix(engine.modelKey), memory: { earlier: [] }, ...(maxSteps ? { maxSteps } : {}),
+  });
+  if (json) {
+    const st = res.stats;
+    console.log(JSON.stringify({ status: res.status, answer: res.answer ?? '', steps: st.steps, actions: st.calls, tokens: st.tokens, seconds: Math.round((Date.now() - st.started) / 100) / 10, genSeconds: Math.round(st.genMs / 100) / 10, model: engine.modelKey }));
+  } else {
+    printAgentStats(res, engine);
+  }
+  return res.status === 'done' ? 0 : 1;
+}
+
+async function runInteractiveChat(initialEngine, chatOpts = {}) {
   let engine = initialEngine;
   let currentMode = 'code';
   let thinkLevel = 'auto';
@@ -3050,6 +3273,29 @@ async function runInteractiveChat(initialEngine) {
   process.stderr.write(`\r\x1b[2K${C.green}✓ ${t('WebGPU engine ready', 'Moteur WebGPU prêt et connecté')} [${engine.engineType}].${C.reset}\n`);
   { const load = loadLabel(engine.loadMarks); process.stderr.write(load ? `${C.dim}  ${load}${C.reset}\n\n` : '\n'); }
 
+  // Mode agent (défaut, comme un agent de code) : le modèle crée et modifie les fichiers du dossier
+  // courant et lance des commandes, chaque action soumise à l'accord de l'utilisateur.
+  let agentMode = chatOpts.agent !== false;
+  const agentAllow = { write: !!chatOpts.autoYes, run: !!chatOpts.autoYes };
+  const agentMemory = { earlier: [] };
+  async function applyAgentMode(on) {
+    if (on) await engine.setSystem(agentSystemFor(engine), { guardrails: false });
+    else await engine.setSystem(engine.systemPrompt, { guardrails: true });
+    await engine.setHistory([]);
+  }
+  if (agentMode) {
+    try {
+      await applyAgentMode(true);
+      console.log(`${C.green}● ${t('Agent mode', 'Mode agent')}${C.reset} ${C.dim}${t(
+        `— describe what to build: the model creates and edits files in ${process.cwd()} and runs commands, each one after your OK. /agent off for plain chat.`,
+        `— décrivez ce qu’il faut construire : le modèle crée et modifie les fichiers de ${process.cwd()} et lance des commandes, chacune après votre accord. /agent off pour le chat simple.`,
+      )}${C.reset}\n`);
+    } catch (e) {
+      agentMode = false;
+      console.log(`${C.yellow}ℹ ${t('Agent mode unavailable:', 'Mode agent indisponible :')} ${e.message}${C.reset}\n`);
+    }
+  }
+
   // État de session (stats, lastResponse)
   const sessionState = {
     totalTokens: 0,
@@ -3067,7 +3313,7 @@ async function runInteractiveChat(initialEngine) {
   });
 
   function updatePrompt() {
-    rl.setPrompt(`${renderPromptStatus(engine, currentMode, thinkLevel)}\n${C.boldRed}kern ›${C.reset} `);
+    rl.setPrompt(`${renderPromptStatus(engine, currentMode, thinkLevel, agentMode)}\n${C.boldRed}kern ›${C.reset} `);
   }
 
   updatePrompt();
@@ -3194,6 +3440,7 @@ async function runInteractiveChat(initialEngine) {
     if (input === '/reset') {
       await engine.reset();
       sessionState.historyChars = 0;
+      agentMemory.earlier.length = 0;
       console.log(`${C.yellow}✓ ${t('Conversation history and KV cache reset.', 'Historique conversationnel et cache KV réinitialisés.')}${C.reset}\n`);
       resumeAndPrompt();
       return;
@@ -3315,6 +3562,21 @@ ${C.bold}${t('Brimkern session stats:', 'Statistiques de session Brimkern :')}${
       resumeAndPrompt();
       return;
     }
+    if (input === '/agent' || input.startsWith('/agent ')) {
+      const arg = input.slice(6).trim().toLowerCase();
+      const next = arg === 'on' ? true : arg === 'off' ? false : !agentMode;
+      try {
+        await applyAgentMode(next);
+        agentMode = next;
+        console.log(next
+          ? `${C.green}● ${t('Agent mode on: the model can create and edit files here and run commands (with your OK).', 'Mode agent activé : le modèle peut créer et modifier des fichiers ici et lancer des commandes (avec votre accord).')}${C.reset}\n`
+          : `${C.yellow}○ ${t('Agent mode off: plain chat, no file is touched.', 'Mode agent désactivé : chat simple, aucun fichier n’est touché.')}${C.reset}\n`);
+      } catch (e) {
+        console.log(`${C.red}✗ ${e.message}${C.reset}\n`);
+      }
+      resumeAndPrompt();
+      return;
+    }
     if (input === '/model' || input.startsWith('/model ') || input === '/models' || input.startsWith('/models ')) {
       let targetModel = input.startsWith('/models') ? input.slice(7).trim() : input.slice(6).trim();
       if (!targetModel) {
@@ -3368,6 +3630,9 @@ ${C.bold}${t('Brimkern session stats:', 'Statistiques de session Brimkern :')}${
         });
         saveCliConfig({ lastModel: engine.modelKey });
         sessionState.historyChars = 0; // nouveau moteur = nouvelle conversation
+        if (agentMode) {
+          try { await applyAgentMode(true); } catch { agentMode = false; }
+        }
         process.stderr.write(`\r\x1b[2K${C.green}✓ ${t('Active model:', 'Modèle actif :')} ${engine.displayName} [${engine.engineType}] ${C.dim}(${t('saved as default', 'mémorisé par défaut')})${C.reset}\n\n`);
       } catch (err) {
         process.stderr.write(`\r\x1b[2K${C.red}✗ ${t('Model switch failed:', 'Échec du changement de modèle :')} ${err.message}${C.reset}\n\n`);
@@ -3431,6 +3696,32 @@ ${C.bold}${t('Brimkern session stats:', 'Statistiques de session Brimkern :')}${
         console.log(`${C.dim}📎 ${t('Context loaded:', 'Contexte chargé :')} @${f.path} (${f.lineCount} ${t('lines', 'lignes')})${C.reset}`);
       }
       console.log('');
+    }
+
+    // 5 bis. Mode agent : la boucle d'outils (bin/agent.mjs) remplace le tour de chat.
+    if (agentMode) {
+      isGenerating = true;
+      currentAbortController = new AbortController();
+      const approve = makeAgentApprover({ allow: agentAllow, interactive: !!process.stdin.isTTY, onPrompt: (on) => { inInteractiveMenu = on; } });
+      try {
+        const res = await runAgentTask({
+          engine, task: finalPrompt, cwd: process.cwd(), approve, ui: makeAgentUi(spinner, { opensThink: MODEL_OPENS_THINK }),
+          signal: currentAbortController.signal, suffix: agentThinkSuffix(engine.modelKey), memory: agentMemory,
+        });
+        if (res.status === 'done') sessionState.lastResponse = res.answer;
+        sessionState.totalTokens += res.stats.tokens;
+        sessionState.totalElapsedMs += res.stats.genMs;
+        printAgentStats(res, engine);
+      } catch (e) {
+        spinner.stop(true);
+        if (!currentAbortController?.signal.aborted) console.error(`\n${C.red}${t('Error:', 'Erreur :')} ${e.message}${C.reset}\n`);
+      } finally {
+        isGenerating = false;
+        currentAbortController = null;
+        inInteractiveMenu = false;
+      }
+      resumeAndPrompt();
+      return;
     }
 
     // 5. Exécution de l'inférence WebGPU avec feedback visuel & annulation
@@ -4066,6 +4357,10 @@ async function main() {
   let isChat = false;
   let isMcp = false;
   let isServe = false;
+  let agentFlag = false; // --agent : une tâche d'agent en one-shot
+  let autoYes = false;   // --yes : l'agent agit sans demander
+  let noAgent = false;   // --no-agent : le REPL démarre en chat simple
+  let maxSteps;
   let servePort = 11435;
   let serveHost = '127.0.0.1';
 
@@ -4171,6 +4466,14 @@ async function main() {
       chromium = true;
     } else if (a === '--raw') {
       raw = true;
+    } else if (a === '--agent') {
+      agentFlag = true;
+    } else if (a === '--yes' || a === '-y') {
+      autoYes = true;
+    } else if (a === '--no-agent') {
+      noAgent = true;
+    } else if (a.startsWith('--max-steps=')) {
+      maxSteps = parseInt(a.split('=')[1], 10) || undefined;
     } else if (a.startsWith('--lang=')) {
       // Lu au chargement (LANG, en tête de fichier) : rien à faire ici.
     } else if (a.startsWith('-')) {
@@ -4291,8 +4594,14 @@ async function main() {
   // Si chat explicite ou aucun prompt en terminal interactif -> REPL chat
   if (isChat || (!prompt && process.stdin.isTTY)) {
     scheduleBackgroundUpdateCheck();
-    await runInteractiveChat(engine);
+    await runInteractiveChat(engine, { agent: !noAgent, autoYes });
     return;
+  }
+
+  if (agentFlag) {
+    const code = await runAgentOneShot(engine, prompt, { autoYes, maxSteps, json: isJson });
+    await engine.close();
+    process.exit(code);
   }
 
   if (!raw && !isQuiet && !isJson && process.stdout.isTTY) {
