@@ -1084,6 +1084,14 @@ function createStreamPrinter(spinner, onChunk, { markdown = process.stdout.isTTY
   };
 }
 
+// Vitesse de génération SEULE, hors lecture du prompt et démarrage : le « ~x tok/s » du total les
+// mêlait, et sur un PC lent à démarrer il ne disait rien du décodage (2026-12-13, RTX 3060).
+function decodeLabel(res, tokenCount) {
+  const ms = res.elapsedMs - (res.firstTokenMs || 0);
+  if (!res.firstTokenMs || tokenCount < 8 || ms <= 0) return '';
+  return ` (${t('decode', 'décodage')} ${(((tokenCount - 1) / ms) * 1000).toFixed(1)} tok/s, ${t('1st token', '1er token')} ${(res.firstTokenMs / 1000).toFixed(2)}s)`;
+}
+
 // ── Génération de la ligne d'état dynamique au-dessus du prompt ─────────────────────
 function renderPromptStatus(engine, mode, thinkLevel) {
   const modeInfo = CLI_MODES[mode] || CLI_MODES.code;
@@ -1801,10 +1809,12 @@ class BrimkernNativeDawnEngine {
     }
     const t0 = performance.now();
     let lastLen = 0;
+    let firstTokenMs = 0;
     try {
       const text = await withQuietSdkLogs(() => this.session.ask(prompt, {
         signal,
         onToken: (acc) => {
+          if (!firstTokenMs && acc) firstTokenMs = performance.now() - t0;
           if (onToken) {
             // Un emoji découpé en plusieurs tokens arrive d'abord en « \uFFFD » que le SDK remplace
             // au token suivant : on retient la queue non résolue, sinon « �� » restait à l'écran.
@@ -1817,7 +1827,7 @@ class BrimkernNativeDawnEngine {
         },
       }));
       const t1 = performance.now();
-      return { text: text || '', elapsedMs: t1 - t0, aborted: !!signal?.aborted };
+      return { text: text || '', elapsedMs: t1 - t0, firstTokenMs, aborted: !!signal?.aborted };
     } catch (err) {
       if (signal?.aborted) {
         return { text: '', elapsedMs: performance.now() - t0, aborted: true };
@@ -1954,8 +1964,27 @@ class BrimkernChromiumEngine {
     this.page = await this.browserCtx.newPage();
     this.currentOnProgress = onProgress;
     await this.ensureBridges();
+    // Les lignes [selfValidate] du moteur, qui restaient muettes dans la page.
+    this.page.on('console', (msg) => {
+      const text = msg.text();
+      if (text.startsWith('[selfValidate]') && (msg.type() === 'error' || msg.type() === 'warning')) process.stderr.write(`${C.dim}${text}${C.reset}\n`);
+    });
 
-    await this.page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
+    // BRIMKERN_FLAGS ('?validateall=1&gemv=0') : les commutateurs d'URL du moteur, comme sur le site.
+    await this.page.goto(`http://127.0.0.1:${port}/${process.env.BRIMKERN_FLAGS || ''}`, { waitUntil: 'domcontentloaded' });
+
+    // Ce que le navigateur donne au moteur : sous Windows, Chrome et Edge compilent les shaders avec
+    // DXC (f16, subgroups), là où le Dawn natif n'a que FXC, qui casse plusieurs kernels.
+    const gi = await this.page.evaluate(async () => {
+      const a = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
+      if (!a) return null;
+      const i = a.info || {};
+      return { name: [i.vendor, i.architecture, i.description].filter(Boolean).join(' · '), f16: a.features.has('shader-f16'), sg: a.features.has('subgroups') };
+    }).catch(() => null);
+    if (gi && !this.raw) {
+      const mark = (ok) => (ok ? `${C.green}✓${C.reset}${C.dim}` : '✗');
+      process.stderr.write(`${C.dim}GPU : ${gi.name || '?'} · shader-f16 ${mark(gi.f16)} subgroups ${mark(gi.sg)}${C.reset}\n`);
+    }
 
     // Initialisation de la session Brimkern dans le contexte WebGPU et préchauffage en VRAM
     await this.page.evaluate(async ({ modelUrl, maxTokens, temperature, repeatPenalty, systemPrompt }) => {
@@ -2031,10 +2060,12 @@ class BrimkernChromiumEngine {
       // rendre la main, sinon les derniers tokens s'impriment après la ligne de stats.
       let pending = Promise.resolve();
       const t0 = performance.now();
+      let firstTokenMs = 0;
       try {
         const text = await window.session.ask(p, {
           signal: window._currentAbort.signal,
           onToken: (acc) => {
+            if (!firstTokenMs && acc) firstTokenMs = performance.now() - t0;
             // Queue « \uFFFD » retenue jusqu'à résolution (emoji sur plusieurs tokens).
             const stable = acc.replace(/\uFFFD+$/, '');
             if (stable.length > lastLen) {
@@ -2045,7 +2076,7 @@ class BrimkernChromiumEngine {
         });
         await pending;
         const t1 = performance.now();
-        return { text: text || '', elapsedMs: t1 - t0, aborted: window._currentAbort.signal.aborted };
+        return { text: text || '', elapsedMs: t1 - t0, firstTokenMs, aborted: window._currentAbort.signal.aborted };
       } catch (err) {
         if (window._currentAbort && window._currentAbort.signal.aborted) {
           return { text: '', elapsedMs: performance.now() - t0, aborted: true };
@@ -2142,6 +2173,15 @@ async function createCliEngine(options = {}) {
   const isGguf = modelKey.endsWith('.gguf') || PRESET_CLI_MODELS[modelKey]?.format === 'gguf';
 
   if (forceChromium) {
+    return new BrimkernChromiumEngine(options);
+  }
+
+  // Windows : le navigateur (Chrome, sinon Edge, présent sur tout Windows 10/11) passe AVANT Dawn
+  // natif. Leur Dawn compile les shaders avec DXC ; celui du paquet `webgpu` n'a que FXC, et sans le
+  // chargeur de DXC (aucun moyen de l'activer) : sept familles de kernels y sortent fausses
+  // (?validateall=1, RTX 3060 et WARP, 2026-12-13), avec des replis justes mais lents, et les modèles
+  // MoE refusés. Sur la 3060, même réponse en 7,90 s contre 9,62 s (un tir chacun). --native garde Dawn.
+  if (process.platform === 'win32' && !forceNative && findChromium()) {
     return new BrimkernChromiumEngine(options);
   }
 
@@ -3267,7 +3307,7 @@ ${C.bold}${t('Brimkern session stats:', 'Statistiques de session Brimkern :')}${
 
         console.log('\n');
         const speed = res.elapsedMs > 0 ? ((tokenCount / res.elapsedMs) * 1000).toFixed(1) : '—';
-        console.log(`${C.gray}⏱ ${(res.elapsedMs / 1000).toFixed(2)}s · ~${speed} tok/s · ${tokenCount} tokens · ${savingsLabel(turnSaved)}${C.gray} (session${t(':', ' :')} ${fmtUsd(sessionSaved)})${C.reset} ${C.dim}(${engine.gpuBackend})${C.reset}\n`);
+        console.log(`${C.gray}⏱ ${(res.elapsedMs / 1000).toFixed(2)}s · ~${speed} tok/s${decodeLabel(res, tokenCount)} · ${tokenCount} tokens · ${savingsLabel(turnSaved)}${C.gray} (session${t(':', ' :')} ${fmtUsd(sessionSaved)})${C.reset} ${C.dim}(${engine.gpuBackend})${C.reset}\n`);
       }
     } catch (e) {
       spinner.stop(true);
@@ -4154,7 +4194,7 @@ async function main() {
       console.log('\n');
       const speed = res.elapsedMs > 0 ? ((tokenCount / res.elapsedMs) * 1000).toFixed(1) : '—';
       const saved = estimateSavings(engine.systemPrompt.length + prompt.length, tokenCount);
-      process.stderr.write(`${C.gray}⏱ ${(res.elapsedMs / 1000).toFixed(2)}s · ~${speed} tok/s · ${tokenCount} ${t('tokens generated', 'tokens générés')} · ${savingsLabel(saved)} ${C.dim}(${engine.gpuBackend})${C.reset}\n`);
+      process.stderr.write(`${C.gray}⏱ ${(res.elapsedMs / 1000).toFixed(2)}s · ~${speed} tok/s${decodeLabel(res, tokenCount)} · ${tokenCount} ${t('tokens generated', 'tokens générés')} · ${savingsLabel(saved)} ${C.dim}(${engine.gpuBackend})${C.reset}\n`);
     } else {
       process.stdout.write('\n');
     }
