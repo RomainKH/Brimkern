@@ -45,8 +45,19 @@ export async function checkDequant(eng: WebGpuEngine, kit: Kit): Promise<boolean
 		const nb = 4;
 		const q8 = withScale(randBytes(nb * 34), 34);
 		if (!closeRel(await eng.dequantizeByType('Q8_0', q8, nb * 32), dequantQ8_0Cpu(q8, nb), 1e-4)) return fail('dequant.Q8_0');
-		const q5 = withScale(randBytes(nb * 22), 22);
-		if (!closeRel(await eng.dequantizeByType('Q5_0', q5, nb * 32), dequantQ5_0Cpu(q5, nb), 1e-4)) return fail('dequant.Q5_0');
+		// Q5_0 : gate NON BLOQUANT (cf. dequantQ50Ok) — il tombe sous D3D12 sans cause trouvée, et son
+		// échec ne doit plus masquer les tests qui suivent. L'indice du premier écart est consigné :
+		// sous 16 (quartet bas) ou au-dessus (quartet haut) dit quelle moitié du kernel diverge.
+		if (eng.dequantQ50Ok) {
+			const q5 = withScale(randBytes(nb * 22), 22);
+			const got5 = await eng.dequantizeByType('Q5_0', q5, nb * 32);
+			const ref5 = dequantQ5_0Cpu(q5, nb);
+			if (!closeRel(got5, ref5, 1e-4)) {
+				eng.dequantQ50Ok = false;
+				const i = ref5.findIndex((v, k) => !(Math.abs(got5[k] - v) <= 1e-4 * (1 + Math.abs(v))));
+				console.warn(`[selfValidate] dequant.Q5_0 en échec (indice ${i} : GPU ${got5[i]}, CPU ${ref5[i]}), repli sur CPU`);
+			}
+		}
 		const q6 = withScale(randBytes(nb * 210), 210);
 		if (!closeRel(await eng.dequantizeByType('Q6_K', q6, nb * 256), dequantQ6KCpu(q6, nb), 1e-4)) return fail('dequant.Q6_K');
 

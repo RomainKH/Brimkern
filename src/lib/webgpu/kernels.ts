@@ -345,6 +345,12 @@ export class WebGpuEngine {
 	// Déquantification GPU Q4_1 (20 octets/bloc) : gate NON BLOQUANT posé par
 	// selfValidate, ou forcé par ?dequantq41=0 → repli CPU (dequantQ4_1Cpu).
 	dequantQ41Ok = true;
+	// Déquantification GPU Q5_0 (22 octets/bloc) : gate NON BLOQUANT posé par selfValidate, ou forcé
+	// par ?dequantq50=0 → repli CPU (dequantQ5_0Cpu). Bloquant jusqu'au 2026-12-13 : il tombait sous
+	// D3D12 (RTX 3060 de Romain, WARP de la CI ; passe sur Metal même f16/subgroups cachés), et son
+	// échec arrêtait selfValidate AVANT Qwen 3.5, PQ2_0 et le chemin de décodage — que la CLI
+	// utilisait alors sans les avoir testés sur cette carte.
+	dequantQ50Ok = true;
 	// Déquantification GPU PQ2_0 (ternaire PrismML/Bonsai, 34 octets pour 128 poids) : gate NON
 	// BLOQUANT posé par selfValidate, ou forcé par ?dequantpq2=0 → repli CPU (dequantPQ2_0Cpu).
 	dequantPq2Ok = true;
@@ -580,6 +586,10 @@ export class WebGpuEngine {
 				this.dequantQ3kOk = false;
 				console.warn('[webgpu] déquantification GPU Q3_K COUPÉE par ?dequantq3k=0 : repli CPU');
 			}
+			if (urlFlag('dequantq50') === '0') {
+				this.dequantQ50Ok = false;
+				console.warn('[webgpu] déquantification GPU Q5_0 COUPÉE par ?dequantq50=0 : repli CPU');
+			}
 			if (urlFlag('dequantq41') === '0') {
 				this.dequantQ41Ok = false;
 				console.warn('[webgpu] déquantification GPU Q4_1 COUPÉE par ?dequantq41=0 : repli CPU');
@@ -601,6 +611,10 @@ export class WebGpuEngine {
 			this.onLost?.(info);
 		});
 		for (const [name, code] of Object.entries(SHADERS)) {
+			// Pas de module pour un shader `enable subgroups;` sur un device sans la feature : il ne
+			// compile pas, et Dawn affichait deux erreurs de validation à CHAQUE lancement (D3D12 sans
+			// DXC sous Windows). Ses appelants testent déjà hasSubgroups avant de le choisir.
+			if (!this.hasSubgroups && /^\s*enable subgroups;/m.test(code)) continue;
 			this.modules[name] = this.device.createShaderModule({ code });
 		}
 		// The f16 module only compiles where `enable f16;` is supported.

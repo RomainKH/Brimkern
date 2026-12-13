@@ -8,7 +8,7 @@
 import { dequantizeQ4, unpackQ4 } from '../../brik/q4web';
 import { dequantizeQ8, unpackQ8 } from '../../brik/q8web';
 import { dequantizeQ3, unpackQ3 } from '../../brik/q3web';
-import { f16ToF32, f32ToF16, dequantQ3KCpu, dequantQ4_1Cpu } from '../cpuRef';
+import { f16ToF32, f32ToF16, dequantQ3KCpu, dequantQ4_1Cpu, dequantQ5_0Cpu } from '../cpuRef';
 import { bf16ToF32, dequantPQ2_0Cpu } from '../cpuRef';
 import { WebGpuEngine } from '../kernels';
 import type { F16Bytes } from '../kernels';
@@ -57,6 +57,7 @@ export async function dequantizeByType(this: WebGpuEngine, type: string, data: U
 	if (type === 'Q3W') return dequantizeQ3(unpackQ3(data, nElems));
 	if (type === 'Q3_K' && !this.dequantQ3kOk) return dequantQ3KCpu(data, Math.floor(nElems / 256));
 	if (type === 'Q4_1' && !this.dequantQ41Ok) return dequantQ4_1Cpu(data, Math.floor(nElems / 32));
+	if (type === 'Q5_0' && !this.dequantQ50Ok) return dequantQ5_0Cpu(data, Math.floor(nElems / 32));
 	if (type === 'PQ2_0' && !this.dequantPq2Ok) return dequantPQ2_0Cpu(data, Math.floor(nElems / 128));
 	const shader = WebGpuEngine.DEQUANT_SHADER[type];
 	const blockElems = WebGpuEngine.BLOCK_ELEMS[type];
@@ -112,6 +113,7 @@ export function dequantizeToGpu(this: WebGpuEngine, type: string, data: Uint8Arr
 	if (type === 'Q3W') return this.buf(dequantizeQ3(unpackQ3(data, nElems)), ST);
 	if (type === 'Q3_K' && !this.dequantQ3kOk) return this.buf(dequantQ3KCpu(data, Math.floor(nElems / 256)), ST);
 	if (type === 'Q4_1' && !this.dequantQ41Ok) return this.buf(dequantQ4_1Cpu(data, Math.floor(nElems / 32)), ST);
+	if (type === 'Q5_0' && !this.dequantQ50Ok) return this.buf(dequantQ5_0Cpu(data, Math.floor(nElems / 32)), ST);
 	if (type === 'PQ2_0' && !this.dequantPq2Ok) return this.buf(dequantPQ2_0Cpu(data, Math.floor(nElems / 128)), ST);
 	const shader = WebGpuEngine.DEQUANT_SHADER[type];
 	const blockElems = WebGpuEngine.BLOCK_ELEMS[type];
@@ -126,6 +128,10 @@ export function dequantizeToGpu(this: WebGpuEngine, type: string, data: Uint8Arr
 export function dequantizeIntoGpu(this: WebGpuEngine, type: string, data: Uint8Array, nElems: number, into: GPUAny): void {
 	if (type === 'PQ2_0' && !this.dequantPq2Ok) {
 		this.device.queue.writeBuffer(into, 0, dequantPQ2_0Cpu(data, Math.floor(nElems / 128)));
+		return;
+	}
+	if (type === 'Q5_0' && !this.dequantQ50Ok) {
+		this.device.queue.writeBuffer(into, 0, dequantQ5_0Cpu(data, Math.floor(nElems / 32)));
 		return;
 	}
 	const shader = WebGpuEngine.DEQUANT_SHADER[type];
