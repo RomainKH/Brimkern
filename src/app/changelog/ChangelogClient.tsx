@@ -22,8 +22,8 @@ const RELEASES: Release[] = [
   {
     date: { en: 'December 13, 2026', fr: '13 décembre 2026' },
     tagline: {
-      en: 'The CLI installs on Windows (beta) and finds a real NVIDIA card, the site shows the install command for your system, and SDK 0.8.7 fixes what that card revealed.',
-      fr: 'La CLI s’installe sous Windows (bêta) et trouve une vraie carte NVIDIA, le site affiche la commande d’installation de votre système, et le SDK 0.8.7 corrige ce que cette carte a révélé.',
+      en: 'The CLI installs on Windows (beta) and finds a real NVIDIA card, the site shows the install command for your system, SDK 0.8.7 fixes what that card revealed, and SDK 0.8.8 makes Bonsai 2.5 27B decode faster with its MTP layer.',
+      fr: 'La CLI s’installe sous Windows (bêta) et trouve une vraie carte NVIDIA, le site affiche la commande d’installation de votre système, le SDK 0.8.7 corrige ce que cette carte a révélé, et le SDK 0.8.8 accélère Bonsai 2.5 27B avec sa couche MTP.',
     },
     groups: [
       {
@@ -32,6 +32,15 @@ const RELEASES: Release[] = [
           {
             en: 'In PowerShell: irm https://brimkern.com/install.ps1 | iex, with Node.js 24+ and git. The engine uses the GPU through D3D12; brimkern gpu finds a GeForce RTX 3060. The home page and /cli now detect Windows and show that command instead of the macOS and Linux one. The installers no longer download a browser: the three presets run without one.',
             fr: 'Dans PowerShell : irm https://brimkern.com/install.ps1 | iex, avec Node.js 24+ et git. Le moteur passe par le GPU en D3D12 ; brimkern gpu trouve une GeForce RTX 3060. L’accueil et /cli détectent désormais Windows et affichent cette commande au lieu de celle de macOS et Linux. Les installeurs ne téléchargent plus de navigateur : les trois presets n’en ont pas besoin.',
+          },
+        ],
+      },
+      {
+        title: { en: 'SDK 0.8.8: speculative decoding on Bonsai 2.5 27B', fr: 'SDK 0.8.8 : décodage spéculatif sur Bonsai 2.5 27B' },
+        items: [
+          {
+            en: 'The -mtp GGUF of Ternary Bonsai 2.5 27B (7.49 GB) now decodes with its MTP layer: it proposes the next token and the model checks two positions in one pass, keeping the proposal only if it would have chosen it. Greedy, the text is identical with and without it. Native engine on a Mac M4, 3 prompts × 160 tokens, alternated arms: 3.7 → 4.8 to 5.1 tok/s, 85 % of proposals kept.',
+            fr: 'Le GGUF -mtp de Ternary Bonsai 2.5 27B (7,49 Go) décode désormais avec sa couche MTP : elle propose le jeton suivant et le modèle vérifie deux positions en une passe, en ne gardant la proposition que s’il l’aurait choisie. En glouton, le texte est identique avec et sans elle. Moteur natif sur un Mac M4, 3 prompts × 160 jetons, bras alternés : 3,7 → 4,8 à 5,1 jetons/s, 85 % des propositions gardées.',
           },
         ],
       },
