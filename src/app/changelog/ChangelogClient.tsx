@@ -22,8 +22,8 @@ const RELEASES: Release[] = [
   {
     date: { en: 'December 13, 2026', fr: '13 décembre 2026' },
     tagline: {
-      en: 'The CLI installs on Windows (beta) and answers on a real NVIDIA card, the site shows the install command for your system, SDK 0.8.7 and 0.8.9 fix what that card revealed, SDK 0.8.8 makes Bonsai 2.5 27B decode faster with its MTP layer, and SDK 0.8.9 rewrites its main kernel.',
-      fr: 'La CLI s’installe sous Windows (bêta) et répond sur une vraie carte NVIDIA, le site affiche la commande d’installation de votre système, les SDK 0.8.7 et 0.8.9 corrigent ce que cette carte a révélé, le SDK 0.8.8 accélère Bonsai 2.5 27B avec sa couche MTP, et le SDK 0.8.9 réécrit son kernel principal.',
+      en: 'The CLI installs on Windows (beta) and answers on a real NVIDIA card, the site shows the install command for your system, SDK 0.8.7 and 0.8.9 fix what that card revealed, SDK 0.8.8 makes Bonsai 2.5 27B decode faster with its MTP layer, and SDK 0.8.9 rewrites its main kernel and makes decoding 2.8× faster on that NVIDIA card.',
+      fr: 'La CLI s’installe sous Windows (bêta) et répond sur une vraie carte NVIDIA, le site affiche la commande d’installation de votre système, les SDK 0.8.7 et 0.8.9 corrigent ce que cette carte a révélé, le SDK 0.8.8 accélère Bonsai 2.5 27B avec sa couche MTP, et le SDK 0.8.9 réécrit son kernel principal et décode 2,8× plus vite sur cette carte NVIDIA.',
     },
     groups: [
       {
@@ -36,8 +36,12 @@ const RELEASES: Release[] = [
         ],
       },
       {
-        title: { en: 'SDK 0.8.9: Bonsai 2.5 27B kernel, Windows checks', fr: 'SDK 0.8.9 : kernel de Bonsai 2.5 27B, contrôles sous Windows' },
+        title: { en: 'SDK 0.8.9: NVIDIA decoding, Bonsai 2.5 27B kernel, Windows checks', fr: 'SDK 0.8.9 : décodage sur NVIDIA, kernel de Bonsai 2.5 27B, contrôles sous Windows' },
         items: [
+          {
+            en: 'The per-kernel profile of a GeForce RTX 3060 put 77.6 % of the GPU time in the matrix-vector product of decoding: one workgroup per weight row, about 1.26 million tiny workgroups per token, each re-reading the activations. A Mac absorbs that; an NVIDIA card does not. Decoding now handles 8 weight rows per workgroup and reads the activations once, for int4, int8 and Q4_K weights. Qwen 3 4B on that RTX 3060 (Edge, Windows), same answer in both runs: 8.0 → 22.3 tok/s. Unchanged on a Mac M4 (alternated arms, identical text in 10 runs).',
+            fr: 'Le profil par kernel d’une GeForce RTX 3060 mettait 77,6 % du temps GPU dans le produit matrice-vecteur du décodage : un groupe de threads par ligne de poids, environ 1,26 million de petits groupes par jeton, chacun relisant les activations. Un Mac l’absorbe, pas une carte NVIDIA. Le décodage traite désormais 8 lignes de poids par groupe et lit les activations une seule fois, pour les poids int4, int8 et Q4_K. Qwen 3 4B sur cette RTX 3060 (Edge, Windows), même réponse dans les deux tirs : 8,0 → 22,3 jetons/s. Inchangé sur un Mac M4 (bras alternés, texte identique sur 10 tirs).',
+          },
           {
             en: 'The matrix-vector product on Bonsai’s ternary weights (PQ2_0) re-read the whole activation vector for every weight row and reached under half the memory bandwidth of a Mac M4. It now handles 8 rows per workgroup and reads the activations once. Native engine on the M4, alternated arms, 5 runs each, identical text: 5.8 → 8.3 to 8.5 tok/s without MTP, about 4.7 → 7.7 with it. The 3.7 tok/s quoted for 0.8.8 below was measured on a Mac already hot.',
             fr: 'Le produit matrice-vecteur sur les poids ternaires de Bonsai (PQ2_0) relisait tout le vecteur d’activations pour chaque ligne de poids et n’atteignait pas la moitié de la bande passante mémoire d’un Mac M4. Il traite désormais 8 lignes par groupe de threads et lit les activations une seule fois. Moteur natif sur le M4, bras alternés, 5 tirs chacun, texte identique : 5,8 → 8,3 à 8,5 jetons/s sans MTP, environ 4,7 → 7,7 avec. Les 3,7 jetons/s cités pour la 0.8.8 plus bas ont été mesurés sur un Mac déjà chaud.',
