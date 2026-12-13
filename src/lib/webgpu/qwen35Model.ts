@@ -233,8 +233,13 @@ export class Qwen35Model extends GraphModel<null> {
 		}
 		// Le décodage spéculatif exige les GEMV à deux lignes (sinon une passe de 2 tokens coûte 5×).
 		// MTP : couche dense seulement pour l'instant (celle d'un qwen35moe a elle aussi des experts).
-		// Pas de MTP sur un modèle à poids repliés : la couche nextn aurait ses propres transformations.
-		if (Qwen35Model.mtpOn && this.engine.gemvMOk && !this.q.moe && !this.hd) {
+		// Poids repliés (Hadamard, Bonsai) : MTP permis si la couche nextn ne l'est PAS. C'est le cas de
+		// Ternary-Bonsai-2.5-27B-PQ2_0-mtp (blk.64 en Q4_0, absent de prism.hadamard.weight_names) : ses
+		// entrées sont déjà dans la base d'origine (embed() défait la table latente, H sort de la norme
+		// finale) et la tête partagée output.weight est tournée par recordHead. Une couche nextn repliée
+		// exigerait de tourner l'entrée de eh_proj (largeur 2·d, sans signes publiés) et de la FFN.
+		const nextnFolded = !!this.hd && [...this.hd.rot, ...this.hd.inv].some((n) => n.startsWith(`blk.${this.nLayer}.`));
+		if (Qwen35Model.mtpOn && this.engine.gemvMOk && !this.q.moe && !nextnFolded) {
 			this.mtp = await this.loadMtp().catch((e) => { console.warn('[qwen35] couche MTP illisible, décodage classique :', e); return null; });
 			await this.engine.settleGpu();
 		}
