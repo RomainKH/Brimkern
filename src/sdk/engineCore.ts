@@ -476,15 +476,32 @@ async function buildModel(url: string, onProgress: (s: LoadPhase, p?: LoadProgre
     console.warn('[brimkern] device GPU perdu (' + (info?.reason || 'unknown') + '): rechargement au prochain appel');
     models.delete(url);
   };
-  await engine.selfValidate();
-  // ?gpuprofile=1 : le budget GPU par passe, lisible hors du site (la CLI l'imprime après la
-  // réponse) — c'est l'instrument qui manquait pour un GPU qu'on n'a pas sous la main.
-  const profiler = engine.profiler;
-  profiler?.reset(); // sans ça, les ~200 passes des tests de démarrage noient celles du modèle
-  if (profiler) (globalThis as { __brimkernProfile?: (reset?: boolean) => Promise<string> }).__brimkernProfile = async (reset = false) => {
-    const r = await profiler.report();
-    if (reset) profiler.reset();
-    return formatProfile(r);
+  // Les tests de démarrage tournent PENDANT la sonde du fichier, le manifeste, le préchargement
+  // (téléchargement au premier lancement), le tokenizer et l'envoi des couches qui ne dépendent
+  // d'aucun gate (CustomWebModel.loadAhead). `ready()` attend les tests avant la première étape qui
+  // en dépend (le reste des poids) — l'ordre des phases annoncées ('tokenizer', 'gpu') reste celui
+  // d'avant. Mesure du
+  // 2026-12-13 : sur une RTX 3060, « moteur + tests » 2,5 s puis « poids → GPU » 2,4 s, en série.
+  let validated = false;
+  const validating = engine.selfValidate().finally(() => { validated = true; });
+  validating.catch(() => { /* rejet relu par ready() ; évite un rejet non géré si la branche parallèle échoue d'abord */ });
+  const ready = async (): Promise<void> => {
+    await validating;
+    // ?gpuprofile=1 : le budget GPU par passe, lisible hors du site (la CLI l'imprime après la
+    // réponse) — c'est l'instrument qui manquait pour un GPU qu'on n'a pas sous la main.
+    const profiler = engine.profiler;
+    profiler?.reset(); // sans ça, les ~200 passes des tests de démarrage noient celles du modèle
+    if (profiler) (globalThis as { __brimkernProfile?: (reset?: boolean) => Promise<string> }).__brimkernProfile = async (reset = false) => {
+      const r = await profiler.report();
+      if (reset) profiler.reset();
+      return formatProfile(r);
+    };
+  };
+  // Chargement anticipé (CustomWebModel.loadAhead) : les couches sans gate partent vers le GPU
+  // pendant les tests, le reste attend ready().
+  const loadAheadThenReady = async (model: CustomWebModel): Promise<void> => {
+    await model.loadAhead(() => validated).catch(() => 0);
+    await ready();
   };
 
   // Sonde des premiers octets pour détecter le format du fichier (BRIK vs GGUF)
@@ -523,7 +540,6 @@ async function buildModel(url: string, onProgress: (s: LoadPhase, p?: LoadProgre
 
     const archType = inferArchType(manifest);
 
-    onProgress('tokenizer');
     // Gemma 4 : BPE de style SentencePiece, que tokenizerFromGguf (byte-level) segmenterait faux.
     const ggTok = archType === 'gemma4' ? gemma4TokenizerFromGguf(manifest) : tokenizerFromGguf(manifest);
     let tok: { encode(s: string): number[]; decode(ids: number[]): string };
@@ -567,6 +583,8 @@ async function buildModel(url: string, onProgress: (s: LoadPhase, p?: LoadProgre
       : archType === 'spark' ? new SparkModel(engine, source, manifest)
       : archType === 'k2h' ? new K2hModel(engine, source, manifest)
       : new CustomWebModel(engine, source, manifest);
+    await loadAheadThenReady(customModel);
+    onProgress('tokenizer');
     onProgress('gpu');
     await customModel.prewarmGpu((done, total) => {
       onProgress('gpu', { loaded: done, total });
@@ -595,7 +613,6 @@ async function buildModel(url: string, onProgress: (s: LoadPhase, p?: LoadProgre
         console.warn('[brik] préchargement par plages indisponible :', e);
       });
     }
-    onProgress('tokenizer');
     let tok: { encode(s: string): number[]; decode(ids: number[]): string };
     if (loadable.tokenizer?.json) {
       try {
@@ -622,6 +639,8 @@ async function buildModel(url: string, onProgress: (s: LoadPhase, p?: LoadProgre
     }
 
     const customModel = new CustomWebModel(engine, loadable.source, m);
+    await loadAheadThenReady(customModel);
+    onProgress('tokenizer');
     onProgress('gpu');
     await customModel.prewarmGpu((done, total) => {
       onProgress('gpu', { loaded: done, total });
@@ -666,6 +685,7 @@ async function buildModel(url: string, onProgress: (s: LoadPhase, p?: LoadProgre
     onProgress('download', { loaded: loadedBytes, total: totalBytes });
     return bytes;
   };
+  await ready();
   onProgress('tokenizer');
   if (kind === 'rwkv7') {
     // RWKV : le .brik embarque le VOCAB World ({ tokens, eosId }), pas un tokenizer.json BPE —

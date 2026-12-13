@@ -555,6 +555,35 @@ export class CustomWebModel {
 	// secondes avec trois points de frappe pour seul feedback. Progression en OCTETS (tailles du
 	// manifeste) pour brancher la barre de chargement existante. Batch de 4 : assez pour recouvrir
 	// fetch/déquant/upload, sans le pic mémoire d'un Promise.all sur toutes les couches.
+	// CHARGEMENT ANTICIPÉ (2026-12-13) : pendant que selfValidate tourne, les couches dont l'envoi ne
+	// consulte AUCUN gate partent déjà vers le GPU — matrices BRIK natives chargées telles quelles
+	// (Q4W/Q8W/Q3W en précision native : unpack + uploadGpuRaw) et tenseurs F32. Toute autre couche
+	// (K-quant GGUF, PQ2_0, conversion de précision, déquantification) attend la fin des tests : son
+	// chemin dépend de gates (kqOk, pq2NativeOk, dequant*). Lire seul ne suffisait pas (A/B, M4, coder :
+	// −0,15 s en navigateur, 0 en natif) : la lecture du cache est rapide, c'est l'ENVOI qui coûte
+	// (~1,1 Go/s dans Chrome). Les octets partent en VRAM et sont purgés aussitôt (layerWeightsGpu) :
+	// pas de pic dans le tas JS. S'arrête dès que `stop()` est vrai ; prewarmGpu reprend la suite
+	// (layerGpuCache). ?loadahead=0 → rien (bras témoin du banc).
+	public async loadAhead(stop: () => boolean): Promise<number> {
+		try { if (urlFlag('loadahead') === '0') return 0; } catch { /* hors navigateur */ }
+		const { blockCount } = this.manifest.config;
+		let n = 0;
+		for (let i = 0; i < blockCount && !stop() && this.layerGateFree(i); i++) {
+			await this.layerWeightsGpu(i);
+			if (++n % 4 === 0) await this.engine.settleGpu(); // même vidange que prewarmGpu
+		}
+		return n;
+	}
+	private layerGateFree(idx: number): boolean {
+		const prefix = `blk.${idx}.`;
+		for (const [name, t] of Object.entries(this.manifest.tensors)) {
+			if (!name.startsWith(prefix) || t.type === 'F32') continue;
+			const mp = this.matPrecision(name);
+			if (!((mp === 'q4' && t.type === 'Q4W') || (mp === 'q8' && t.type === 'Q8W') || (mp === 'q3' && t.type === 'Q3W'))) return false;
+		}
+		return true;
+	}
+
 	public async prewarmGpu(onProgress?: (doneBytes: number, totalBytes: number) => void): Promise<void> {
 		const { blockCount, d } = this.manifest.config;
 		const layerBytes = new Array<number>(blockCount).fill(0);

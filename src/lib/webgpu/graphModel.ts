@@ -17,6 +17,9 @@ import { urlFlag } from './urlFlags';
 export type Gpu = any;
 
 export abstract class GraphModel<Extra> extends CustomWebModel {
+	// Chargeur de couches propre (prewarmGpu/mat ci-dessous) : le chargement anticipé de
+	// CustomWebModel remplirait un layerGpuCache que ce graphe ne lit jamais (VRAM perdue).
+	override async loadAhead(): Promise<number> { return 0; }
 	protected kv = new Map<number, { k: Gpu; v: Gpu; cap: number }>();
 	protected kvSession = '';
 
