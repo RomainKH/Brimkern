@@ -3811,6 +3811,9 @@ Provide concise, actionable findings and corrected code blocks where applicable.
 
 // ── Point d'entrée principal ──────────────────────────────────────────────────────────
 async function main() {
+  // BRIMKERN_FLAGS='?validateall=1&gemv=0' : les commutateurs d'URL du moteur, que la CLI ne pouvait pas
+  // passer (pas de barre d'adresse). Posé avant le chargement du SDK : certains sont lus à l'import.
+  if (process.env.BRIMKERN_FLAGS) globalThis.__brimkernSearch = process.env.BRIMKERN_FLAGS;
   const args = process.argv.slice(2);
   const cfg = loadCliConfig();
   // Node 20 et 22 refusent « (?i:…) » dans une regex : le pré-tokeniseur des tokenizer.json Qwen et

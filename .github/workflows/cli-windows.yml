@@ -62,6 +62,8 @@ jobs:
             $label = if ($set.Count) { ($set.Keys | ForEach-Object { "$_=$($set[$_])" }) -join ' ' } else { 'default' }
             Write-Host "=== $label ==="
             $env:BRIMKERN_FORCE_NATIVE = '1'
+            # Every engine self-test, even after a failure: one run lists all that breaks under D3D12.
+            $env:BRIMKERN_FLAGS = '?validateall=1'
             $null | & $exe --model=romainkh14/LFM2.5-230M_BRIK --max-tokens=24 'Say hello in French.'
             if ($LASTEXITCODE -eq 0) { Write-Host "=== answered with: $label ==="; exit 0 }
           }

@@ -9,6 +9,7 @@ import { quantizeQ8, dequantizeQ8 } from '../brik/q8web';
 import { f16ToF32, f32ToF16, conv3dCpu, ltxNormActCpu, ltxD2sCpu, ltxUnpatchifyCpu, convTranspose2dCpu, pixelShuffle2Cpu, resizeBilinearCpu, warpCpu } from './cpuRef';
 import type { WebGpuEngine } from './kernels';
 import { makeKit, type Kit } from './validate/kit';
+import { urlFlag } from './urlFlags';
 import { checkMatmul, checkGemvMulti, checkGemvTiled } from './validate/matmul';
 import { checkDsparkMarkov } from './validate/dspark';
 import { checkElementwise, checkRope, checkAttention, checkAttentionSplit, checkRmsnormVec, checkLayerForward, checkAttentionWide } from './validate/transformer';
@@ -34,31 +35,47 @@ export async function selfValidate(eng: WebGpuEngine): Promise<boolean> {
 }
 
 async function selfValidateSections(eng: WebGpuEngine, kit: Kit, gemvRtWanted: boolean): Promise<boolean> {
-	if (!(await checkMatmul(eng, kit))) return false;
-	if (!(await checkElementwise(eng, kit))) return false;
-	if (!(await checkRope(eng, kit))) return false;
-	if (!(await checkAttention(eng, kit))) return false;
-	if (!(await checkAttentionSplit(eng, kit))) return false;
-	if (!(await checkRmsnormVec(eng, kit))) return false;
-	if (!(await checkTopKPar(eng, kit))) return false;
-	if (!(await checkLayerForward(eng, kit))) return false;
-	if (!(await checkDequant(eng, kit))) return false;
-	if (!(await checkDecodePath(eng, kit))) return false;
-	if (!(await checkRwkv(eng, kit))) return false;
-	if (!(await checkLfm2(eng, kit))) return false;
-	if (!(await checkQwen35(eng, kit))) return false;
-	if (!(await checkGemma4(eng, kit))) return false;
-	if (!(await checkMoe(eng, kit))) return false;
-	if (!(await checkK2h(eng, kit))) return false;
-	if (!(await checkSpark(eng, kit))) return false;
-	if (!(await checkLfm3(eng, kit))) return false;
-	if (!(await checkAttentionWide(eng, kit))) return false;
-	if (!(await checkNativeKQuant(eng, kit))) return false;
-	if (!(await checkPq2(eng, kit))) return false;
-	if (!(await checkGemvMulti(eng, kit))) return false;
+	// ?validateall=1 (diagnostic) : un échec bloquant est consigné et la validation CONTINUE, pour
+	// voir en un seul lancement TOUT ce qui tombe sur un GPU qu'on n'a pas sous la main (sous D3D12,
+	// chaque passage de la CI ne montrait que le premier échec : Q5_0, puis Q6_K…).
+	const all = urlFlag('validateall') === '1';
+	const failures: string[] = [];
+	const go = async (p: Promise<boolean>): Promise<boolean> => {
+		if (await p) return true;
+		if (!all) return false;
+		failures.push(eng.validationFailure || '?');
+		return true;
+	};
+	if (!(await go(checkMatmul(eng, kit)))) return false;
+	if (!(await go(checkElementwise(eng, kit)))) return false;
+	if (!(await go(checkRope(eng, kit)))) return false;
+	if (!(await go(checkAttention(eng, kit)))) return false;
+	if (!(await go(checkAttentionSplit(eng, kit)))) return false;
+	if (!(await go(checkRmsnormVec(eng, kit)))) return false;
+	if (!(await go(checkTopKPar(eng, kit)))) return false;
+	if (!(await go(checkLayerForward(eng, kit)))) return false;
+	if (!(await go(checkDequant(eng, kit)))) return false;
+	if (!(await go(checkDecodePath(eng, kit)))) return false;
+	if (!(await go(checkRwkv(eng, kit)))) return false;
+	if (!(await go(checkLfm2(eng, kit)))) return false;
+	if (!(await go(checkQwen35(eng, kit)))) return false;
+	if (!(await go(checkGemma4(eng, kit)))) return false;
+	if (!(await go(checkMoe(eng, kit)))) return false;
+	if (!(await go(checkK2h(eng, kit)))) return false;
+	if (!(await go(checkSpark(eng, kit)))) return false;
+	if (!(await go(checkLfm3(eng, kit)))) return false;
+	if (!(await go(checkAttentionWide(eng, kit)))) return false;
+	if (!(await go(checkNativeKQuant(eng, kit)))) return false;
+	if (!(await go(checkPq2(eng, kit)))) return false;
+	if (!(await go(checkGemvMulti(eng, kit)))) return false;
 	eng.gemvRtOk = gemvRtWanted;
-	if (!(await checkGemvTiled(eng, kit))) return false;
-	if (!(await checkDsparkMarkov(eng, kit))) return false;
+	if (!(await go(checkGemvTiled(eng, kit)))) return false;
+	if (!(await go(checkDsparkMarkov(eng, kit)))) return false;
+	if (failures.length) {
+		eng.validationFailure = failures.join(', ');
+		console.error(`[selfValidate] validateall : ${failures.length} échec(s) bloquant(s) : ${failures.join(', ')}`);
+		return false;
+	}
 	return true;
 }
 
