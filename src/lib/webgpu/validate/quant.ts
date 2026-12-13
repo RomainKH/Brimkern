@@ -1,6 +1,6 @@
 // selfValidate — les formats de poids : déquantification GPU, K-quant natifs, PQ2_0 natif et ses GEMM.
 // Sections appelées DANS L'ORDRE par ../selfValidate.ts ; `false` = échec bloquant déjà consigné par
-// kit.fail (le corps de chaque section est celui de l'ancienne fonction unique, déplacé tel quel).
+// kit.fail. checkDequant n'a plus de test bloquant depuis le 2026-12-13 (replis CPU par type).
 
 import { f32ToF16, dequantQ8_0Cpu, dequantQ5_0Cpu, dequantQ4_0Cpu, dequantQ5_KCpu, dequantQ3KCpu, dequantQ4_1Cpu } from '../cpuRef';
 import { dequantQ4KCpu, dequantQ6KCpu, hadamardRowsCpu, dequantPQ2_0Cpu } from '../cpuRef';
@@ -11,7 +11,17 @@ type GPUAny = any;
 
 // déquantification GPU Q4_K, Q8_0, Q5_0, Q6_K, Q4_0, Q5_K, Q3_K, Q4_1, PQ2_0.
 export async function checkDequant(eng: WebGpuEngine, kit: Kit): Promise<boolean> {
-	const { fail, closeRel } = kit;
+	const { closeRel } = kit;
+	// Chaque type est un gate NON BLOQUANT (repli CPU, cf. dequantGpuOff) : sous D3D12 (FXC), Q5_0 puis
+	// Q6_K tombaient, et un échec bloquant arrêtait selfValidate avant les archis. L'indice du premier
+	// écart est consigné, pour remonter à la ligne du kernel qui diverge.
+	const firstDiff = (got: Float32Array, ref: Float32Array) => ref.findIndex((v, k) => !(Math.abs(got[k] - v) <= 1e-4 * (1 + Math.abs(v))));
+	const gate = (type: string, got: Float32Array, ref: Float32Array) => {
+		if (closeRel(got, ref, 1e-4)) return;
+		eng.dequantGpuOff.add(type);
+		const i = firstDiff(got, ref);
+		console.warn(`[selfValidate] dequant.${type} en échec (indice ${i} : GPU ${got[i]}, CPU ${ref[i]}), repli sur CPU`);
+	};
 	// Q4_K dequantization: build random valid super-blocks (controlled fp16 d/dmin so
 	// no inf/nan, random 6-bit scales + 4-bit quants) and check the GPU dequant against
 	// the CPU reference that mirrors llama.cpp. This is the gate for streaming real
@@ -26,8 +36,7 @@ export async function checkDequant(eng: WebGpuEngine, kit: Kit): Promise<boolean
 			dv.setUint16(b + 2, f32ToF16(0.001 + Math.random() * 0.02), true); // dmin
 			for (let i = 4; i < 144; i++) bytes[b + i] = (Math.random() * 256) | 0;
 		}
-		const got = await eng.dequantizeQ4K(bytes, nBlocks * 256);
-		if (!closeRel(got, dequantQ4KCpu(bytes, nBlocks), 1e-4)) return fail('dequant.Q4_K');
+		if (!eng.dequantGpuOff.has('Q4_K')) gate('Q4_K', await eng.dequantizeQ4K(bytes, nBlocks * 256), dequantQ4KCpu(bytes, nBlocks));
 	}
 
 	// Q8_0 / Q5_0 / Q6_K dequant — the other quant types a real Qwen2 Q4_K_M model
@@ -44,7 +53,7 @@ export async function checkDequant(eng: WebGpuEngine, kit: Kit): Promise<boolean
 		};
 		const nb = 4;
 		const q8 = withScale(randBytes(nb * 34), 34);
-		if (!closeRel(await eng.dequantizeByType('Q8_0', q8, nb * 32), dequantQ8_0Cpu(q8, nb), 1e-4)) return fail('dequant.Q8_0');
+		gate('Q8_0', await eng.dequantizeByType('Q8_0', q8, nb * 32), dequantQ8_0Cpu(q8, nb));
 		// Q5_0 : gate NON BLOQUANT (cf. dequantQ50Ok) — il tombe sous D3D12 sans cause trouvée, et son
 		// échec ne doit plus masquer les tests qui suivent. L'indice du premier écart est consigné :
 		// sous 16 (quartet bas) ou au-dessus (quartet haut) dit quelle moitié du kernel diverge.
@@ -54,16 +63,16 @@ export async function checkDequant(eng: WebGpuEngine, kit: Kit): Promise<boolean
 			const ref5 = dequantQ5_0Cpu(q5, nb);
 			if (!closeRel(got5, ref5, 1e-4)) {
 				eng.dequantQ50Ok = false;
-				const i = ref5.findIndex((v, k) => !(Math.abs(got5[k] - v) <= 1e-4 * (1 + Math.abs(v))));
+				const i = firstDiff(got5, ref5);
 				console.warn(`[selfValidate] dequant.Q5_0 en échec (indice ${i} : GPU ${got5[i]}, CPU ${ref5[i]}), repli sur CPU`);
 			}
 		}
 		const q6 = withScale(randBytes(nb * 210), 210);
-		if (!closeRel(await eng.dequantizeByType('Q6_K', q6, nb * 256), dequantQ6KCpu(q6, nb), 1e-4)) return fail('dequant.Q6_K');
+		gate('Q6_K', await eng.dequantizeByType('Q6_K', q6, nb * 256), dequantQ6KCpu(q6, nb));
 
 		// Q4_0 (18-byte blocks): controlled f16 d at offset 0.
 		const q40 = withScale(randBytes(nb * 18), 18);
-		if (!closeRel(await eng.dequantizeByType('Q4_0', q40, nb * 32), dequantQ4_0Cpu(q40, nb), 1e-4)) return fail('dequant.Q4_0');
+		gate('Q4_0', await eng.dequantizeByType('Q4_0', q40, nb * 32), dequantQ4_0Cpu(q40, nb));
 
 		// Q5_K (176-byte super-blocks): controlled f16 d (offset 0) + dmin (offset 2).
 		const q5k = randBytes(nb * 176);
@@ -72,7 +81,7 @@ export async function checkDequant(eng: WebGpuEngine, kit: Kit): Promise<boolean
 			dv5.setUint16(blk * 176, f32ToF16(0.005 + Math.random() * 0.05), true);
 			dv5.setUint16(blk * 176 + 2, f32ToF16(0.001 + Math.random() * 0.02), true);
 		}
-		if (!closeRel(await eng.dequantizeByType('Q5_K', q5k, nb * 256), dequantQ5_KCpu(q5k, nb), 1e-4)) return fail('dequant.Q5_K');
+		gate('Q5_K', await eng.dequantizeByType('Q5_K', q5k, nb * 256), dequantQ5_KCpu(q5k, nb));
 
 		// Q3_K (110-byte super-blocks): controlled f16 d at offset 108.
 		if (eng.dequantQ3kOk) {

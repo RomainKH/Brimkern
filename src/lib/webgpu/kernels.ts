@@ -354,6 +354,11 @@ export class WebGpuEngine {
 	// échec arrêtait selfValidate AVANT Qwen 3.5, PQ2_0 et le chemin de décodage — que la CLI
 	// utilisait alors sans les avoir testés sur cette carte.
 	dequantQ50Ok = true;
+	// Déquantification GPU de Q4_K, Q8_0, Q6_K, Q4_0 et Q5_K : un type dans ce set passe par le CPU.
+	// Posé par selfValidate quand le GPU diverge de la référence, ou par ?dequantcpu=Q6_K,Q4_0. Ces
+	// tests étaient BLOQUANTS jusqu'au 2026-12-13 : sous D3D12 (FXC), Q6_K tombe juste après Q5_0, et
+	// chaque échec arrêtait selfValidate avant les archis, que la CLI utilisait alors sans test.
+	dequantGpuOff = new Set<string>();
 	// Déquantification GPU PQ2_0 (ternaire PrismML/Bonsai, 34 octets pour 128 poids) : gate NON
 	// BLOQUANT posé par selfValidate, ou forcé par ?dequantpq2=0 → repli CPU (dequantPQ2_0Cpu).
 	dequantPq2Ok = true;
@@ -596,6 +601,10 @@ export class WebGpuEngine {
 			if (urlFlag('dequantq50') === '0') {
 				this.dequantQ50Ok = false;
 				console.warn('[webgpu] déquantification GPU Q5_0 COUPÉE par ?dequantq50=0 : repli CPU');
+			}
+			for (const ty of (urlFlag('dequantcpu') || '').split(',').map((x) => x.trim()).filter(Boolean)) {
+				this.dequantGpuOff.add(ty);
+				console.warn(`[webgpu] déquantification GPU ${ty} COUPÉE par ?dequantcpu : repli CPU`);
 			}
 			if (urlFlag('dequantq41') === '0') {
 				this.dequantQ41Ok = false;

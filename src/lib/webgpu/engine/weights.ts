@@ -8,7 +8,7 @@
 import { dequantizeQ4, unpackQ4 } from '../../brik/q4web';
 import { dequantizeQ8, unpackQ8 } from '../../brik/q8web';
 import { dequantizeQ3, unpackQ3 } from '../../brik/q3web';
-import { f16ToF32, f32ToF16, dequantQ3KCpu, dequantQ4_1Cpu, dequantQ5_0Cpu } from '../cpuRef';
+import { f16ToF32, f32ToF16, dequantQ3KCpu, dequantQ4_1Cpu, dequantQ5_0Cpu, dequantQ4KCpu, dequantQ8_0Cpu, dequantQ6KCpu, dequantQ4_0Cpu, dequantQ5_KCpu } from '../cpuRef';
 import { bf16ToF32, dequantPQ2_0Cpu } from '../cpuRef';
 import { WebGpuEngine } from '../kernels';
 import type { F16Bytes } from '../kernels';
@@ -39,6 +39,23 @@ export async function dequantBlocked(this: WebGpuEngine, shader: string, data: U
 
 export async function dequantizeQ4K(this: WebGpuEngine, data: Uint8Array, nElems: number) { return this.dequantBlocked('dequant_q4k', data, nElems, 256); }
 
+// Repli CPU d'une déquantification dont le gate GPU est tombé (selfValidate) ou coupé par URL ;
+// null = le GPU fait le travail. UN SEUL endroit pour les trois chemins (lecture, tampon persistant,
+// tampon fourni) : dequantizeIntoGpu ignorait jusqu'ici les replis Q3_K et Q4_1.
+function cpuDequant(eng: WebGpuEngine, type: string, data: Uint8Array, nElems: number): Float32Array | null {
+	if (type === 'Q3_K' && !eng.dequantQ3kOk) return dequantQ3KCpu(data, Math.floor(nElems / 256));
+	if (type === 'Q4_1' && !eng.dequantQ41Ok) return dequantQ4_1Cpu(data, Math.floor(nElems / 32));
+	if (type === 'Q5_0' && !eng.dequantQ50Ok) return dequantQ5_0Cpu(data, Math.floor(nElems / 32));
+	if (type === 'PQ2_0' && !eng.dequantPq2Ok) return dequantPQ2_0Cpu(data, Math.floor(nElems / 128));
+	if (!eng.dequantGpuOff.has(type)) return null;
+	if (type === 'Q4_K') return dequantQ4KCpu(data, Math.floor(nElems / 256));
+	if (type === 'Q8_0') return dequantQ8_0Cpu(data, Math.floor(nElems / 32));
+	if (type === 'Q6_K') return dequantQ6KCpu(data, Math.floor(nElems / 256));
+	if (type === 'Q4_0') return dequantQ4_0Cpu(data, Math.floor(nElems / 32));
+	if (type === 'Q5_K') return dequantQ5_KCpu(data, Math.floor(nElems / 256));
+	return null;
+}
+
 // Dequantize a tensor of any supported GGML type to f32, given the manifest's `type`
 // string. F32 is returned as-is; F16 is decoded on the CPU (cheap, only norms/biases).
 export async function dequantizeByType(this: WebGpuEngine, type: string, data: Uint8Array, nElems: number): Promise<Float32Array> {
@@ -55,10 +72,8 @@ export async function dequantizeByType(this: WebGpuEngine, type: string, data: U
 	if (type === 'Q4W') return dequantizeQ4(unpackQ4(data, nElems));
 	if (type === 'Q8W') return dequantizeQ8(unpackQ8(data, nElems));
 	if (type === 'Q3W') return dequantizeQ3(unpackQ3(data, nElems));
-	if (type === 'Q3_K' && !this.dequantQ3kOk) return dequantQ3KCpu(data, Math.floor(nElems / 256));
-	if (type === 'Q4_1' && !this.dequantQ41Ok) return dequantQ4_1Cpu(data, Math.floor(nElems / 32));
-	if (type === 'Q5_0' && !this.dequantQ50Ok) return dequantQ5_0Cpu(data, Math.floor(nElems / 32));
-	if (type === 'PQ2_0' && !this.dequantPq2Ok) return dequantPQ2_0Cpu(data, Math.floor(nElems / 128));
+	const cpu = cpuDequant(this, type, data, nElems);
+	if (cpu) return cpu;
 	const shader = WebGpuEngine.DEQUANT_SHADER[type];
 	const blockElems = WebGpuEngine.BLOCK_ELEMS[type];
 	if (!shader || !blockElems) throw new Error(`dequant: unsupported GGML type ${type}`);
@@ -111,10 +126,8 @@ export function dequantizeToGpu(this: WebGpuEngine, type: string, data: Uint8Arr
 	if (type === 'Q4W') return this.buf(dequantizeQ4(unpackQ4(data, nElems)), ST);
 	if (type === 'Q8W') return this.buf(dequantizeQ8(unpackQ8(data, nElems)), ST);
 	if (type === 'Q3W') return this.buf(dequantizeQ3(unpackQ3(data, nElems)), ST);
-	if (type === 'Q3_K' && !this.dequantQ3kOk) return this.buf(dequantQ3KCpu(data, Math.floor(nElems / 256)), ST);
-	if (type === 'Q4_1' && !this.dequantQ41Ok) return this.buf(dequantQ4_1Cpu(data, Math.floor(nElems / 32)), ST);
-	if (type === 'Q5_0' && !this.dequantQ50Ok) return this.buf(dequantQ5_0Cpu(data, Math.floor(nElems / 32)), ST);
-	if (type === 'PQ2_0' && !this.dequantPq2Ok) return this.buf(dequantPQ2_0Cpu(data, Math.floor(nElems / 128)), ST);
+	const cpu = cpuDequant(this, type, data, nElems);
+	if (cpu) return this.buf(cpu, ST);
 	const shader = WebGpuEngine.DEQUANT_SHADER[type];
 	const blockElems = WebGpuEngine.BLOCK_ELEMS[type];
 	if (!shader || !blockElems) throw new Error(`dequant: unsupported GGML type ${type}`);
@@ -126,12 +139,9 @@ export function dequantizeToGpu(this: WebGpuEngine, type: string, data: Uint8Arr
 // tampons détruits qu'à ses « ticks », et la tête de Qwen 3.5 9B (15 tuiles de 256 Mo) faisait
 // ainsi monter l'empreinte de 5,8 à 12 Go en fin de chargement.
 export function dequantizeIntoGpu(this: WebGpuEngine, type: string, data: Uint8Array, nElems: number, into: GPUAny): void {
-	if (type === 'PQ2_0' && !this.dequantPq2Ok) {
-		this.device.queue.writeBuffer(into, 0, dequantPQ2_0Cpu(data, Math.floor(nElems / 128)));
-		return;
-	}
-	if (type === 'Q5_0' && !this.dequantQ50Ok) {
-		this.device.queue.writeBuffer(into, 0, dequantQ5_0Cpu(data, Math.floor(nElems / 32)));
+	const cpu = cpuDequant(this, type, data, nElems);
+	if (cpu) {
+		this.device.queue.writeBuffer(into, 0, cpu);
 		return;
 	}
 	const shader = WebGpuEngine.DEQUANT_SHADER[type];
