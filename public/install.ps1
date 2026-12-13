@@ -51,15 +51,40 @@
   # 1. Prerequisites
   if ($env:OS -ne 'Windows_NT') { Fail 'This installer is for Windows.' 'macOS and Linux: curl -fsSL https://brimkern.com/install.sh | bash' }
   Ok "System: Windows ($env:PROCESSOR_ARCHITECTURE)"
-  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Fail 'git is not installed.' 'Install it with: winget install Git.Git   (then open a new terminal)' }
-  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Fail 'Node.js is not installed.' 'Install Node.js 24 or newer: winget install OpenJS.NodeJS.LTS   (then open a new terminal)' }
+  # Missing tools: installed with winget after ONE confirmation, then the PATH is reread from the
+  # registry so this same window finds them. Before, the script stopped and left the user to
+  # install each one by hand and open a new terminal. BRIMKERN_YES=1 answers yes (automation).
+  function NodeMajor {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { return 0 }
+    # No quotes inside: Windows PowerShell 5.1 strips embedded double quotes from native arguments.
+    try { [int](Native node @('-p', 'parseInt(process.versions.node)')) } catch { 0 }
+  }
+  $missing = @()
+  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { $missing += ,@('Git', 'Git.Git') }
+  if ((NodeMajor) -lt 24) { $missing += ,@('Node.js 24+', 'OpenJS.NodeJS.LTS') }
+  if ($missing.Count) {
+    $names = ($missing | ForEach-Object { $_[0] }) -join ' and '
+    $ids = ($missing | ForEach-Object { $_[1] }) -join ' '
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { Fail "$names missing." "Install them, then run this command again: winget install $ids" }
+    $answer = if ($env:BRIMKERN_YES -eq '1') { 'y' } else { Read-Host "$names missing. Install with winget now? [Y/n]" }
+    if ($answer -match '^\s*(n|no|non)\s*$') { Fail "$names missing." "Install them, then run this command again: winget install $ids" }
+    foreach ($m in $missing) {
+      Step "Installing $($m[0]) with winget (Windows may ask for permission)"
+      # Exit code not checked: winget fails on an already installed package (an old Node.js from the
+      # same package); the version check below is what decides.
+      Native winget @('install', '--id', $m[1], '-e', '--silent', '--accept-source-agreements', '--accept-package-agreements') | Out-Host
+    }
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Fail 'git is still not found.' 'Open a new terminal and run this command again.' }
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Fail 'Node.js is still not found.' 'Open a new terminal and run this command again.' }
+  }
   # npm.cmd, not npm: under the default execution policy, PowerShell refuses npm.ps1.
   if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) { Fail 'npm is not installed.' 'It ships with Node.js: https://nodejs.org' }
   $nodeVersion = Native node @('-v')
   # No quotes inside: Windows PowerShell 5.1 strips embedded double quotes from native arguments
   # (node received `split(.)` and the check failed on Node 22).
   $nodeMajor = [int](Native node @('-p', 'parseInt(process.versions.node)'))
-  if ($nodeMajor -lt 24) { Fail "Node.js $nodeVersion is too old." 'Brimkern needs Node.js 24 or newer (older versions cannot compile the tokenizer of Qwen and LFM models): winget install OpenJS.NodeJS.LTS' }
+  if ($nodeMajor -lt 24) { Fail "Node.js $nodeVersion is too old." 'Brimkern needs Node.js 24 or newer (older versions cannot compile the tokenizer of Qwen and LFM models): winget upgrade OpenJS.NodeJS.LTS, then open a new terminal' }
   Ok "Node.js $nodeVersion, npm $(Native npm.cmd @('-v'))"
 
   # 2. Source: fresh clone, or update of an existing install.
@@ -124,9 +149,8 @@
 
   Write-Host ''
   Write-Host 'Done.' -NoNewline
-  Write-Host ' Check which GPU the engine sees, then start it in any project folder:'
+  Write-Host ' Start it in any project folder:'
   Write-Host ''
-  Write-Host '  brimkern gpu'
   Write-Host '  brimkern chat'
   Write-Host ''
   Write-Host 'The first launch downloads the default model once (2.53 GB), then it is read from ~\.cache\brimkern.' -ForegroundColor DarkGray
