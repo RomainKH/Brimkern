@@ -750,7 +750,7 @@ export async function runAgentTask({ engine, task, cwd = process.cwd(), approve,
     // Sortie en boucle : rejouée tronquée (le modèle qui relit sa boucle la reprend) ; deux fois
     // dans la même tâche, on s'arrête.
     if (degenerate && ++degenerateSteps >= 2) {
-      ui.note?.('the model went into a loop twice');
+      ui.note?.('the model went into a loop twice', 'stuck:loop');
       return { status: 'stuck', stats };
     }
     const assistant = (echo.assistantPrefix || '') + (degenerate ? `${text.slice(0, 1200)}…` : text);
@@ -760,7 +760,7 @@ export async function runAgentTask({ engine, task, cwd = process.cwd(), approve,
     sameText = norm && norm === lastText ? sameText + 1 : 0;
     lastText = norm;
     if (sameText >= 2) {
-      ui.note?.('the model keeps repeating the same reply');
+      ui.note?.('the model keeps repeating the same reply', 'stuck:same');
       return { status: 'stuck', stats };
     }
     if (sameText === 1) parsed.items.push({ error: 'this reply is exactly the same as your previous one, which already failed. Do NOT repeat it: change your approach (for example write the file with write_file instead of edit_file, or split it in smaller parts).' });
@@ -771,7 +771,7 @@ export async function runAgentTask({ engine, task, cwd = process.cwd(), approve,
       const n = (changesSeen.get(norm) || 0) + 1;
       changesSeen.set(norm, n);
       if (n >= 3) {
-        ui.note?.('the model keeps making the same change');
+        ui.note?.('the model keeps making the same change', 'stuck:change');
         return { status: 'stuck', stats };
       }
       if (n === 2) parsed.items.push({ error: 'you already made exactly this change earlier in this task, and it did not fix the problem. Read the error output again and try a different change.' });
@@ -793,7 +793,7 @@ export async function runAgentTask({ engine, task, cwd = process.cwd(), approve,
       const hit = step < maxSteps ? reasons.find(([id, cond]) => cond && (nudged.get(id) || 0) < (NUDGE_MAX[id] ?? 1)) : null;
       if (hit) {
         nudged.set(hit[0], (nudged.get(hit[0]) || 0) + 1);
-        ui.note?.(hit[2].split('.')[0]);
+        ui.note?.(hit[2].split('.')[0], `nudge:${hit[0]}`);
         rounds.push({ assistant, user: `<tool_response>\nNote: ${hit[2]}\n</tool_response>`, summary: [`(reminder sent: ${hit[0]})`] });
         continue;
       }

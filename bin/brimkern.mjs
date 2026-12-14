@@ -3170,7 +3170,19 @@ function makeAgentUi(spinner, { opensThink = false } = {}) {
       for (const line of d.detail || []) process.stdout.write(`  ${C.dim}⎿${C.reset}  ${d.error ? C.yellow : C.dim}${line}${C.reset}\n`);
       for (const line of d.tail || []) process.stdout.write(`     ${C.dim}${line.slice(0, 140)}${C.reset}\n`);
     },
-    note(text) { process.stdout.write(`  ${C.yellow}⚠ ${text}${C.reset}\n`); },
+    // Les relances parlent AU modèle : l'utilisateur voit ce que l'agent fait, pas la consigne.
+    note(text, kind) {
+      const label = {
+        'nudge:code': t('code shown without being written: asking the model to write the file', 'code montré sans être écrit : on demande au modèle d’écrire le fichier'),
+        'nudge:failed': t('the last command failed: asking the model to fix it', 'la dernière commande a échoué : on demande au modèle de corriger'),
+        'nudge:intent': t('action announced but not done: asking the model to do it', 'action annoncée mais pas faite : on demande au modèle de la faire'),
+        'nudge:untested': t('nothing was run yet: asking the model to test its work', 'rien n’a encore été lancé : on demande au modèle de tester'),
+        'stuck:loop': t('the model went into a loop twice', 'le modèle est parti en boucle deux fois'),
+        'stuck:same': t('the model keeps giving the same reply', 'le modèle redonne la même réponse'),
+        'stuck:change': t('the model keeps making the same change', 'le modèle refait la même modification'),
+      }[kind] ?? text;
+      process.stdout.write(`  ${C.yellow}⚠ ${label}${C.reset}\n`);
+    },
   };
 }
 
