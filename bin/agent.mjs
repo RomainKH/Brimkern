@@ -554,20 +554,56 @@ export function announcesAction(answer) {
 }
 const NUDGE_MAX = { code: 1, failed: 1, intent: 3, untested: 1 };
 
-// Sortie qui tourne en boucle (le même bloc de 8 à 160 caractères CINQ fois de suite en fin de
-// texte) : un petit modèle peut répéter une ligne jusqu'au plafond de tokens — des minutes perdues.
-// Cinq et pas trois : trois lignes identiques se voient dans du code légitime (séparateurs, asserts).
-export function looksDegenerate(text, reps = 5) {
-  const tail = text.slice(-800);
+// Sortie qui tourne en boucle : un petit modèle peut répéter une ligne jusqu'au plafond de tokens
+// — des minutes perdues. Même bloc de 8 à 160 caractères répété en fin de texte (au moins 5 fois et
+// 160 caractères), ou lignes qui se répètent / grandissent d'un caractère (looksDegenerateLines).
+// Zéro déclenchement sur les 11 745 fenêtres de 3 000 caractères du code du dépôt (2026-12-14) ;
+// la première version, sans le seuil de caractères distincts, coupait « // ── Titre ──────── ».
+export function looksDegenerate(text, minReps = 5) {
+  const tail = text.slice(-1600);
   for (let p = 8; p <= 160; p++) {
+    // Au moins 160 caractères de répétition, et un motif d'au moins 4 caractères distincts : une
+    // ligne de séparation « ──────── » ou un tableau « 0.0, 0.0, … » n'est pas une boucle.
+    const reps = Math.max(minReps, Math.ceil(160 / p));
     if (tail.length < reps * p) break;
     const a = tail.slice(-p);
-    if (a.trim().length < 4) continue;
+    if (new Set(a.replace(/\s/g, '')).size < 4) continue;
     let k = 1;
     while (k < reps && tail.slice(-(k + 1) * p, -k * p) === a) k++;
     if (k === reps) return true;
   }
-  return false;
+  return looksDegenerateLines(text);
+}
+
+// Boucle « qui grandit » : chaque ligne reprend la précédente avec un ou deux caractères de plus
+// (banc, slugify : « expect(slugify('Hello-World-!-!-!-…')) » ×40, 117 à 234 s de génération par
+// pas avant la coupe exacte). Lignes réelles ET « \n » échappés d'une chaîne JSON.
+function looksDegenerateLines(text) {
+  const lines = text.slice(-3000).split(/\n|\\n/).map((l) => l.trim()).filter((l) => l.length >= 12);
+  lines.pop(); // la dernière ligne est en cours d'écriture
+  if (lines.length < 8) return false;
+  let same = 0;
+  let grow = 0;
+  for (let i = lines.length - 1; i > 0; i--) {
+    const a = lines[i - 1];
+    const b = lines[i];
+    if (a === b) same++;
+    else break;
+  }
+  if (same >= 6) return true;
+  for (let i = lines.length - 1; i > 0; i--) {
+    const a = lines[i - 1];
+    const b = lines[i];
+    const d = b.length - a.length;
+    if (d < 1 || d > 4) break;
+    let pre = 0;
+    while (pre < a.length && a[pre] === b[pre]) pre++;
+    let suf = 0;
+    while (suf < a.length - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
+    if (pre + suf < a.length) break; // b n'est pas a + une insertion
+    grow++;
+  }
+  return grow >= 8;
 }
 
 // BRIMKERN_AGENT_LOG=fichier.jsonl : une ligne par pas (prompt, durée, sortie brute, résultats).
@@ -604,6 +640,7 @@ export async function runAgentTask({ engine, task, cwd = process.cwd(), approve,
   let ran = false;
   let lastText = '';
   let sameText = 0;
+  let degenerateSteps = 0;
 
   for (let step = 1; step <= maxSteps; step++) {
     if (signal?.aborted) return { status: 'aborted', stats };
@@ -662,7 +699,13 @@ export async function runAgentTask({ engine, task, cwd = process.cwd(), approve,
     if (degenerate) parsed.items.push({ error: 'your reply started repeating the same text over and over, so it was stopped. Make one short step at a time.' });
     ui.stepEnd?.(parsed);
     logStep({ step, promptChars: prompt.length + history.reduce((n, m) => n + m.content.length, 0), genMs: Date.now() - t0, firstTokenMs: res?.firstTokenMs ?? null, degenerate, text, calls: parsed.calls.map((c) => c.name), errors: parsed.items.filter((x) => x.error).map((x) => x.error) });
-    const assistant = (echo.assistantPrefix || '') + text;
+    // Sortie en boucle : rejouée tronquée (le modèle qui relit sa boucle la reprend) ; deux fois
+    // dans la même tâche, on s'arrête.
+    if (degenerate && ++degenerateSteps >= 2) {
+      ui.note?.('the model went into a loop twice');
+      return { status: 'stuck', stats };
+    }
+    const assistant = (echo.assistantPrefix || '') + (degenerate ? `${text.slice(0, 1200)}…` : text);
     // Réponse identique à la précédente : en glouton, le même contexte redonne la même sortie —
     // le banc a vu 27 fois le même appel illisible, jusqu'au délai. Une note à la 2e, arrêt à la 3e.
     const norm = stripThinking(text).trim();
