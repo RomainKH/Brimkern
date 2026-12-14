@@ -68,7 +68,7 @@ const ARCHS_A_REFLEXION = new Set<string>(['qwen3', 'qwen35', 'spark', 'k2h', 'm
 export function sansReflexion<M extends { role: string; content: string }>(msgs: M[], arch: string): M[] {
   if (!ARCHS_A_REFLEXION.has(arch)) return msgs;
   // Qwen 3.5 / MiniCPM5 : formatPrompt retire le suffixe de CHAQUE message et rend la réponse qui suit
-  // avec le bloc vide préremplie à sa génération — marquer tous les tours rend l'historique tel qu'il a
+  // avec le bloc vide prérempli à sa génération — marquer tous les tours rend l'historique tel qu'il a
   // été lu, donc réutilisable par l'état récurrent (le texte utilisateur rendu, lui, ne change pas).
   if (arch === 'qwen35' || arch === 'minicpm') {
     return msgs.map((m) => m.role === 'user' && !/\/no_think\s*$/.test(m.content) ? { ...m, content: `${m.content} /no_think` } : m);

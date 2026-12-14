@@ -257,6 +257,12 @@ export default function CliDocsClient() {
           'Il n’écrit jamais hors du dossier où il a été lancé, et quelques commandes sont refusées même quand tout est autorisé (sudo, git push, suppression hors du projet…). brimkern --agent "…" exécute une tâche puis quitte ; ajoutez --yes pour tout autoriser sans question, dans un script. /agent off revient au chat simple, et --no-agent démarre sans.'
         )}
       </P>
+      <P>
+        {t(
+          'What it manages depends on the model. On a bench of ten small projects, each checked by a hidden test (a command-line tool, a to-do list kept in a JSON file, a roman-numeral converter with its tests, a static page, a bug to fix…; Mac M4, native engine), the default Qwen 3 4B completes 6 or 7 of them over five runs, in 16 to 31 minutes for the ten, and Bonsai 27B (--model=bonsai, a 7.5 GB download) completes 9, then 10 on the latest run, in 44 minutes for the ten. Keep projects small: a few files, a language the model knows, a test it can run. The bench is scripts/bench-agent.mjs in the repository.',
+          'Ce qu’il réussit dépend du modèle. Sur un banc de dix petits projets, chacun vérifié par un test caché (un outil en ligne de commande, une liste de tâches gardée dans un fichier JSON, un convertisseur de chiffres romains avec ses tests, une page statique, un bug à corriger… ; Mac M4, moteur natif), le Qwen 3 4B par défaut en mène 6 ou 7 à bien sur cinq passages, en 16 à 31 minutes pour les dix, et Bonsai 27B (--model=bonsai, 7,5 Go à télécharger) en mène 9, puis 10 au dernier passage, en 44 minutes pour les dix. Gardez des projets petits : quelques fichiers, un langage que le modèle connaît, un test qu’il peut lancer. Le banc est scripts/bench-agent.mjs dans le dépôt.'
+        )}
+      </P>
 
       {/* ── FICHIERS, GIT & SHELL ─────────────────────────────────────────────────────────── */}
       <H2 id="context" n="05">{t('Files, git & shell', 'Fichiers, git & shell')}</H2>

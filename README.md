@@ -55,6 +55,7 @@ brimkern gpu    # the GPU the engine sees: adapter, shader-f16, subgroups, buffe
 
 Features:
 - Fast startup via Google Dawn native engine (or headless Chromium fallback): Metal on macOS, Vulkan on Linux, D3D12 on Windows.
+- Agent mode: run `brimkern` in a folder, describe a small project, and the model writes the files, runs them and fixes what fails, each action waiting for your OK. On a bench of ten small projects checked by hidden tests (Mac M4), the default Qwen 3 4B completes 6 or 7, Bonsai 27B (`--model=bonsai`) 9 then 10 (`scripts/bench-agent.mjs`).
 - Multi-mode support: `/mode [code|plan|review|auto]`.
 - Native reasoning tokens (`/think [off|auto|deep]`).
 - Persistent local range cache in `~/.cache/brimkern/ranges/`.
