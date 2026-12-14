@@ -15,6 +15,7 @@
  */
 
 import { createServer } from 'node:http';
+import { createConnection } from 'node:net';
 import { readFileSync, existsSync, statSync, fstatSync, realpathSync, createReadStream, readdirSync, rmSync, mkdirSync, writeFileSync, renameSync, utimesSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -215,10 +216,30 @@ const RETIRED_MODELS = new Set([
   'coder-0.5b', 'qwen-0.5b', 'lfm2', 'rwkv', 'rwkv-0.4b', 'rwkv-0.1b'
 ]);
 
+// Un chemin de fichier (« /Users/… », « ./m.gguf », « ~/… », « C:\… »), jamais un dépôt du Hub.
+const looksLikePath = (m) => /^(\/|\.{1,2}[\\/]|~[\\/]|[A-Za-z]:[\\/])/.test(String(m || ''));
+
+// Jusqu'au 2026-12-14, un chemin local introuvable partait au résolveur du Hub, qui lisait
+// « /Users/romain/Desktop/x.gguf » comme le dépôt « Users/romain » : l'URL obtenue était enregistrée
+// comme modèle par défaut AVANT tout chargement, et chaque lancement repartait dessus. On reconnaît
+// cette URL et on retrouve le chemin d'origine ; s'il n'existe plus, retour au défaut, en le disant.
+function repairSavedModel(saved) {
+  const m = String(saved || '').match(/^https:\/\/huggingface\.co\/(Users|home|Volumes|mnt|private|tmp|var|opt|root)\/([^/]+)\/resolve\/main\/(.+)$/);
+  if (!m) return saved;
+  const path = `/${m[1]}/${m[2]}/${decodeURIComponent(m[3])}`;
+  if (existsSync(path)) return path;
+  process.stderr.write(`${C.yellow}ℹ ${t(
+    `The saved default model was a local file that no longer exists (${path}): using "coder". Pick another with /model.`,
+    `Le modèle par défaut enregistré était un fichier local qui n'existe plus (${path}) : utilisation de « coder ». Choisissez-en un autre avec /model.`,
+  )}${C.reset}\n`);
+  saveCliConfig({ lastModel: 'coder' });
+  return 'coder';
+}
+
 function resolveModelKey(key) {
   if (!key) {
     const cfg = loadCliConfig();
-    key = cfg.lastModel || 'coder';
+    key = repairSavedModel(cfg.lastModel) || 'coder';
   }
   if (MODEL_ALIASES[key]) return MODEL_ALIASES[key];
   if (RETIRED_MODELS.has(key)) {
@@ -243,6 +264,38 @@ function thinkSuffixFor(modelKey, level) {
     return level === 'deep' ? ' /think' : ' /no_think';
   }
   return (THINKING_LEVELS[level] || THINKING_LEVELS.auto).promptSuffix;
+}
+
+// ── herdr (multiplexeur de terminaux pour agents) ───────────────────────────────────────
+// herdr reconnaît Claude ou agy dans un onglet et affiche leur état (au travail, en attente, au
+// repos) ; brimkern n'y apparaissait pas. herdr expose pour ça `pane.report_agent` sur sa socket
+// (HERDR_SOCKET_PATH, posée dans chaque onglet avec HERDR_PANE_ID) : la CLI s'y déclare elle-même.
+// Seulement en session interactive ou en tâche d'agent, jamais pour serve / mcp (lancés par un autre
+// agent, ils hériteraient de SON onglet). `release` à la sortie rend l'onglet à la détection d'herdr.
+const HERDR = process.env.HERDR_ENV === '1' && process.env.HERDR_SOCKET_PATH && process.env.HERDR_PANE_ID
+  ? { socket: process.env.HERDR_SOCKET_PATH, pane: process.env.HERDR_PANE_ID } : null;
+let herdrState = null;
+let herdrCount = 0;
+function herdrReport(state) {
+  if (!HERDR || state === herdrState) return Promise.resolve();
+  herdrState = state;
+  const method = state === 'release' ? 'pane.release_agent' : 'pane.report_agent';
+  // seq en nanosecondes depuis l'époque, comme les intégrations d'herdr (au-delà de 2^53 : écrit à la main).
+  const seq = `${BigInt(Date.now()) * 1000000n + BigInt(++herdrCount)}`;
+  const params = JSON.stringify({ pane_id: HERDR.pane, source: 'herdr:brimkern', agent: 'brimkern', ...(state === 'release' ? {} : { state }) });
+  const line = `{"id":"herdr:brimkern:${Date.now()}:${herdrCount}","method":"${method}","params":${params.slice(0, -1)},"seq":${seq}}}\n`;
+  return new Promise((done) => {
+    try {
+      const c = createConnection(HERDR.socket);
+      const end = () => { c.destroy(); done(); };
+      c.setTimeout(500, end);
+      c.on('error', end);
+      c.on('data', end);
+      c.on('close', done);
+      c.on('connect', () => c.write(line));
+      c.unref();
+    } catch { done(); }
+  });
 }
 
 // ── Palette ANSI "Le Kern" (rouge carmin, papier, encre) ─────────────────────────────
@@ -1853,6 +1906,8 @@ class BrimkernNativeDawnEngine {
 
     // Par URL file:// : un chemin absolu Windows (C:\\…) n'est pas un spécifieur d'import valide.
     const sdk = await import(pathToFileURL(sdkPath).href);
+    this.sdk = sdk;
+    this.targetUrl = targetUrl;
     if (typeof sdk.preload === 'function') {
       await withQuietSdkLogs(() => sdk.preload({
         model: targetUrl,
@@ -1875,7 +1930,7 @@ class BrimkernNativeDawnEngine {
     this.isReady = true;
   }
 
-  async ask(prompt, { onToken = null, signal = null, maxTokens } = {}) {
+  async ask(prompt, { onToken = null, signal = null, maxTokens, temperature } = {}) {
     if (!this.isReady) {
       await this.init();
     }
@@ -1886,6 +1941,7 @@ class BrimkernNativeDawnEngine {
       const text = await withQuietSdkLogs(() => this.session.ask(prompt, {
         signal,
         maxTokens,
+        temperature,
         onToken: (acc) => {
           if (!firstTokenMs && acc) firstTokenMs = performance.now() - t0;
           if (onToken) {
@@ -1935,14 +1991,22 @@ class BrimkernNativeDawnEngine {
     return withQuietSdkLogs(() => this.session.askBatch(prompts, { maxTokens }));
   }
 
+  // Ferme la session ET décharge le modèle : le SDK garde ses modèles par URL tant que le processus
+  // vit, et `serve` comme `/model` dans le REPL les empilaient en mémoire GPU à chaque changement.
   async close() {
     try {
       if (this.session) {
         this.session.destroy();
+        this.session = null;
+      }
+      if (this.targetUrl && typeof this.sdk?.unload === 'function') {
+        await withQuietSdkLogs(() => this.sdk.unload(this.targetUrl));
       }
       if (this.server) {
         this.server.close();
+        this.server = null;
       }
+      this.isReady = false;
     } catch {}
   }
 }
@@ -2134,7 +2198,7 @@ class BrimkernChromiumEngine {
     this.isReady = true;
   }
 
-  async ask(prompt, { onToken = null, onProgress = null, signal = null, maxTokens } = {}) {
+  async ask(prompt, { onToken = null, onProgress = null, signal = null, maxTokens, temperature } = {}) {
     if (!this.isReady) {
       await this.init({ onProgress });
     }
@@ -2155,7 +2219,7 @@ class BrimkernChromiumEngine {
       }, { once: true });
     }
 
-    const result = await this.page.evaluate(async ({ p, maxTokens }) => {
+    const result = await this.page.evaluate(async ({ p, maxTokens, temperature }) => {
       window._currentAbort = new AbortController();
       let lastLen = 0;
       // Chaque appel de pont est asynchrone : on attend qu'ils soient tous livrés avant de
@@ -2167,6 +2231,7 @@ class BrimkernChromiumEngine {
         const text = await window.session.ask(p, {
           signal: window._currentAbort.signal,
           maxTokens,
+          temperature,
           onToken: (acc) => {
             if (!firstTokenMs && acc) firstTokenMs = performance.now() - t0;
             // Queue « \uFFFD » retenue jusqu'à résolution (emoji sur plusieurs tokens).
@@ -2186,7 +2251,7 @@ class BrimkernChromiumEngine {
         }
         throw err;
       }
-    }, { p: prompt, maxTokens });
+    }, { p: prompt, maxTokens, temperature });
 
     // ?timing=1 : médiane par segment sur la réponse — la part CPU (enregistrement) contre l'attente
     // du GPU, ce qui sépare un GPU lent d'un surcoût autour des kernels.
@@ -2351,6 +2416,9 @@ function modelFit(key) {
 // ── Fabrique unifiée de moteur CLI ───────────────────────────────────────────────────
 async function createCliEngine(options = {}) {
   options = { ...options, model: resolveModelKey(options.model) };
+  if (!PRESET_CLI_MODELS[options.model] && !existsSync(options.model) && looksLikePath(options.model)) {
+    throw new Error(t(`File not found: ${options.model}`, `Fichier introuvable : ${options.model}`));
+  }
   if (!PRESET_CLI_MODELS[options.model] && !existsSync(options.model)) {
     const hub = await resolveHubModel(options.model);
     options.model = hub.url;
@@ -2661,7 +2729,7 @@ function printHelp() {
   const opt = (flag, desc) => `  ${C.yellow}${flag.padEnd(33)}${C.reset}${desc}`;
   const use = (cmd, note = '') => `  ${C.green}${cmd}${C.reset}${note ? ` ${C.gray}# ${note}${C.reset}` : ''}`;
   const cfg = loadCliConfig();
-  const defaultModel = resolveModelKey(cfg.lastModel || 'coder');
+  const defaultModel = resolveModelKey(repairSavedModel(cfg.lastModel) || 'coder');
   console.log(`
 ${C.boldRed}BRIMKERN CLI${C.reset} — ${t('Local AI inference on WebGPU (WGSL) from your terminal', 'Inférence IA locale en WebGPU (WGSL) depuis le terminal')}
 
@@ -2686,6 +2754,7 @@ ${opt('--think=<off|auto|deep>', t('Step-by-step reasoning level (default: auto)
 ${opt('--agent', t('Run the prompt as an agent task (files and commands), then exit', 'Exécute le prompt comme une tâche d’agent (fichiers et commandes), puis quitte'))}
 ${opt('-y, --yes', t('Agent: allow every change and command without asking', 'Agent : autorise chaque modification et commande sans demander'))}
 ${opt('--no-agent', t('Start the chat without agent mode', 'Démarre le chat sans le mode agent'))}
+${opt('--keep-alive=<5m|1h|0|-1>', t('serve/mcp: unload the model after this long without requests (default 5m, -1 = never)', 'serve/mcp : décharge le modèle après ce temps sans requête (défaut 5m, -1 = jamais)'))}
 ${opt('--lang=<en|fr>', t('Interface language (default: en; also BRIMKERN_LANG)', 'Langue de l’interface (défaut : en ; aussi BRIMKERN_LANG)'))}
 ${opt('--native', t('Forces the native Dawn engine (in-process)', "Force l'exécution native Dawn (in-process)"))}
 ${opt('--chromium, --headless', t('Forces headless Chromium (universal fallback)', "Force l'exécution via Chromium headless (repli universel)"))}
@@ -2863,9 +2932,13 @@ async function selectModelInteractive(currentModelKey) {
   let notice = '';
 
   if (!items.some((it) => it.key === currentModelKey) && currentModelKey) {
+    // La clé d'un modèle hors preset est un chemin ou une URL entière : affichée telle quelle, elle
+    // dépassait la largeur du terminal, la ligne se repliait, et chaque redessin remontait d'une
+    // ligne de moins qu'écrit (le titre du sélecteur s'empilait à chaque flèche).
     items.unshift({
       key: currentModelKey,
-      name: t('Active custom model', 'Modèle personnalisé actif'),
+      label: existsSync(currentModelKey) ? t('file', 'fichier') : 'url',
+      name: decodeURIComponent(String(currentModelKey).split(/[\\/]/).pop() || currentModelKey).slice(0, 30),
       size: 'Local',
       format: 'brik/gguf',
       runtime: 'WebGPU',
@@ -2913,7 +2986,8 @@ async function selectModelInteractive(currentModelKey) {
       const isActive = item.key === currentModelKey;
 
       const pointer = isSelected ? `${C.boldRed}❯${C.reset}` : ' ';
-      const keyFormatted = isSelected ? `${C.bold}${C.cyan}${item.key.padEnd(11)}${C.reset}` : `${C.cyan}${item.key.padEnd(11)}${C.reset}`;
+      const shown = (item.label || item.key).padEnd(11);
+      const keyFormatted = isSelected ? `${C.bold}${C.cyan}${shown}${C.reset}` : `${C.cyan}${shown}${C.reset}`;
       const nameFormatted = isSelected ? `${C.bold}${item.name.padEnd(30)}${C.reset}` : `${C.gray}${item.name.padEnd(30)}${C.reset}`;
       const sizeFormatted = `${C.yellow}${item.size.padStart(7)}${C.reset}`;
       const formatBadge = `${C.darkGray}[${C.reset}${C.sand}${item.format.padEnd(10)}${C.reset}${C.darkGray}]${C.reset}`;
@@ -2921,7 +2995,7 @@ async function selectModelInteractive(currentModelKey) {
 
       if (item.blocked) {
         // Grisé d'un bloc : la ligne entière dit « pas ici », la raison est dans la fiche.
-        lines.push(`  ${pointer} ${C.dim}${item.key.padEnd(11)} ${item.name.padEnd(30)} [${item.format.padEnd(10)}] ${item.size.padStart(7)}  ✗ ${t('too big here', 'trop gros ici')}${C.reset}`);
+        lines.push(`  ${pointer} ${C.dim}${(item.label || item.key).padEnd(11)} ${item.name.padEnd(30)} [${item.format.padEnd(10)}] ${item.size.padStart(7)}  ✗ ${t('too big here', 'trop gros ici')}${C.reset}`);
         return;
       }
       lines.push(`  ${pointer} ${keyFormatted} ${nameFormatted} ${formatBadge} ${sizeFormatted}${activeBadge}`);
@@ -2942,11 +3016,25 @@ async function selectModelInteractive(currentModelKey) {
       `${C.bold}${t('Format:', 'Format :')}${C.reset} ${C.sand}${cur.format}${C.reset}  ${C.dim}·${C.reset}  ${C.bold}${t('Engine:', 'Moteur :')}${C.reset} ${C.green}${cur.runtime}${C.reset}`,
       cur.blocked
         ? `${C.red}✗ ${t('Not on this machine:', 'Pas sur cette machine :')} ${cur.blocked}.${C.reset} ${C.dim}BRIMKERN_IGNORE_RAM=1 ${t('forces it.', 'pour forcer.')}${C.reset}`
-        : `${C.dim}${t('Command:', 'Commande :')} /model ${cur.key}${C.reset}`,
+        : `${C.dim}${t('Command:', 'Commande :')} /model ${cur.label ? '<path or URL>' : cur.key}${C.reset}`,
       ...(notice ? [`${C.yellow}${notice}${C.reset}`] : []),
     ], { indent: '  ', width: terminalCols }));
 
-    return lines.join('\n') + '\n';
+    // Aucune ligne plus large que le terminal : une ligne repliée fausse le compte du redessin.
+    const cols = Math.max(20, (process.stdout.columns || 80) - 1);
+    const cut = (l) => {
+      if (stripAnsi(l).length <= cols) return l;
+      let out = '';
+      let vis = 0;
+      for (let i = 0; i < l.length && vis < cols;) {
+        const esc = l.slice(i).match(/^\x1b\[[0-9;]*m/);
+        if (esc) { out += esc[0]; i += esc[0].length; continue; }
+        out += l[i++];
+        vis++;
+      }
+      return out + C.reset;
+    };
+    return lines.join('\n').split('\n').map(cut).join('\n') + '\n';
   }
 
   return new Promise((resolve) => {
@@ -3100,6 +3188,7 @@ function printAgentPreview(kind, info) {
 // Une touche : o/y oui · t/a toujours (pour cette session) · n non · Échap/Ctrl+C arrête l'agent.
 // Même prise de stdin que le sélecteur de modèles : readline ne doit pas recevoir ces touches.
 function askAgentKey(kind, { pauseAfter = false } = {}) {
+  void herdrReport('blocked');
   const what = kind === 'run' ? t('Run this command?', 'Lancer cette commande ?') : t('Apply this change?', 'Appliquer cette modification ?');
   process.stdout.write(`    ${C.bold}${what}${C.reset} ${C.dim}${t('[y] yes · [a] always (this session) · [n] no · [Esc] stop', '[o] oui · [t] toujours (cette session) · [n] non · [Échap] arrêter')}${C.reset} `);
   return new Promise((done) => {
@@ -3258,10 +3347,12 @@ async function runAgentOneShot(engine, task, { autoYes = false, maxSteps, json =
   const approve = makeAgentApprover({ allow: { write: false, run: false }, auto: autoYes, interactive, quiet: json, pauseAfter: true });
   const ac = new AbortController();
   process.once('SIGINT', () => ac.abort());
+  if (interactive) void herdrReport('working');
   const res = await runAgentTask({
     engine, task, cwd: process.cwd(), approve, ui: json ? {} : makeAgentUi(spinner, { opensThink: MODEL_OPENS_THINK }),
     signal: ac.signal, ...agentTurnOpts(engine), memory: { earlier: [] }, ...(maxSteps ? { maxSteps } : {}),
   });
+  await herdrReport('release');
   if (json) {
     const st = res.stats;
     console.log(JSON.stringify({ status: res.status, answer: res.answer ?? '', steps: st.steps, actions: st.calls, tokens: st.tokens, seconds: Math.round((Date.now() - st.started) / 100) / 10, genSeconds: Math.round(st.genMs / 100) / 10, model: engine.modelKey }));
@@ -3272,6 +3363,7 @@ async function runAgentOneShot(engine, task, { autoYes = false, maxSteps, json =
 }
 
 async function runInteractiveChat(initialEngine, chatOpts = {}) {
+  void herdrReport('idle');
   let engine = initialEngine;
   let currentMode = 'code';
   let thinkLevel = 'auto';
@@ -3428,6 +3520,7 @@ async function runInteractiveChat(initialEngine, chatOpts = {}) {
     rl.pause();
     const resumeAndPrompt = () => {
       turnInProgress = false;
+      void herdrReport('idle');
       updatePrompt();
       rl.resume();
       rl.prompt();
@@ -3438,6 +3531,7 @@ async function runInteractiveChat(initialEngine, chatOpts = {}) {
       resumeAndPrompt();
       return;
     }
+    void herdrReport('working');
 
     // 1. Commandes shell directes (!cmd ou /exec cmd)
     if (input.startsWith('!') || input.startsWith('/exec ')) {
@@ -3834,6 +3928,7 @@ ${C.bold}${t('Brimkern session stats:', 'Statistiques de session Brimkern :')}${
   });
 
   rl.on('close', async () => {
+    await herdrReport('release');
     await engine.close();
     process.exit(0);
   });
@@ -3894,12 +3989,54 @@ const MCP_TOOLS = [
   },
 ];
 
+// Durée de maintien en mémoire d'un modèle inactif, au format d'Ollama : nombre = secondes,
+// « 30s » / « 5m » / « 1h », 0 = décharger dès la réponse, négatif = jamais. null : illisible.
+function parseKeepAlive(v) {
+  if (v === undefined || v === null || v === '') return null;
+  if (typeof v === 'number') return v < 0 ? Infinity : v * 1000;
+  const m = String(v).trim().match(/^(-?\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (n < 0) return Infinity;
+  return n * { ms: 1, s: 1000, m: 60000, h: 3600000 }[(m[2] || 's').toLowerCase()];
+}
+// 5 min comme Ollama : un serveur (serve, mcp) qui ne sert plus personne rend la mémoire GPU, et
+// la requête suivante recharge depuis le cache disque (coder : ~4 s sur le M4).
+const DEFAULT_KEEP_ALIVE_MS = parseKeepAlive(process.env.BRIMKERN_KEEP_ALIVE) ?? 5 * 60000;
+
 async function runOpenAiServer(initialOptions = {}) {
   const host = initialOptions.host || '127.0.0.1';
   const requestedPort = Number.isInteger(initialOptions.port) ? initialOptions.port : 11435;
   let engine = null;
   let currentModelKey = resolveModelKey(initialOptions.model || 'coder');
   let queue = Promise.resolve();
+  const keepAliveDefault = parseKeepAlive(initialOptions.keepAlive) ?? DEFAULT_KEEP_ALIVE_MS;
+  let idleTimer = null;
+  let expiresAt = null; // échéance du modèle chargé ; null = aucune (en service, ou gardé sans fin)
+
+  async function unloadEngine(why) {
+    if (!engine) return;
+    const k = engine.requestedModel;
+    const eng = engine;
+    engine = null;
+    expiresAt = null;
+    try { await eng.close(); } catch {}
+    process.stderr.write(`[Brimkern serve] Model "${k}" unloaded (${why}).\n`);
+  }
+
+  // Après chaque requête : déchargement à l'échéance. L'échéance est relue au déclenchement — une
+  // requête arrivée entre-temps l'a repoussée, et le déchargement mis en file se retire.
+  function armIdle(ms) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+    expiresAt = null;
+    if (!engine || ms === Infinity) return;
+    expiresAt = Date.now() + ms;
+    idleTimer = setTimeout(() => {
+      queue = queue.then(() => (expiresAt !== null && Date.now() >= expiresAt ? unloadEngine('idle') : undefined));
+    }, ms);
+    idleTimer.unref?.();
+  }
 
   async function getEngine(modelKey) {
     const resolved = resolveModelKey(modelKey || currentModelKey);
@@ -3953,7 +4090,7 @@ async function runOpenAiServer(initialOptions = {}) {
 
   // Le tour lui-même, commun aux deux API. La réflexion part dans `onDelta({ thinking })`, jamais
   // dans la réponse (le flux envoyait le <think></think> vide de Qwen 3 tel quel).
-  async function runChat(eng, { system, history, prompt, think = 'auto' }, { limit, signal, onDelta }) {
+  async function runChat(eng, { system, history, prompt, think = 'auto', temperature }, { limit, signal, onDelta }) {
     const suffix = thinkSuffixFor(eng.modelKey, think);
     // La consigne du client remplace celle du preset, garde-fous compris : c'est la sienne.
     await eng.setSystem(system || eng.systemPrompt, { guardrails: !system });
@@ -3986,6 +4123,7 @@ async function runOpenAiServer(initialOptions = {}) {
     const out = await eng.ask(prompt + suffix, {
       signal,
       maxTokens: limit,
+      temperature,
       onToken: (delta) => { count++; filter.feed(delta); },
     });
     filter.flush();
@@ -4038,10 +4176,14 @@ async function runOpenAiServer(initialOptions = {}) {
 
   // Une requête à la fois (un seul moteur GPU). L'annulation suit la RÉPONSE : `req` émet « close »
   // dès son corps lu, ce qui annulait ou n'annulait rien selon l'ordre des événements.
-  function enqueue(res, work) {
+  function enqueue(res, work, keepAliveMs = keepAliveDefault) {
     const ac = new AbortController();
     res.on('close', () => { if (!res.writableFinished) ac.abort(); });
-    queue = queue.then(() => work(ac.signal)).catch((e) => {
+    queue = queue.then(async () => {
+      clearTimeout(idleTimer);
+      expiresAt = null;
+      try { await work(ac.signal); } finally { armIdle(keepAliveMs); }
+    }).catch((e) => {
       const msg = String(e?.message || e);
       const status = /Unknown model|Modèle inconnu|not found|introuvable/i.test(msg) ? 404 : 500;
       if (!res.headersSent) sendJson(res, status, { error: { message: msg, type: status === 404 ? 'not_found_error' : 'server_error' } });
@@ -4064,6 +4206,7 @@ async function runOpenAiServer(initialOptions = {}) {
     const id = `chatcmpl-bk-${Date.now().toString(36)}`;
     const created = Math.floor(Date.now() / 1000);
     const think = body.reasoning_effort ? thinkOf(body.reasoning_effort) : 'auto';
+    const temperature = Number.isFinite(body.temperature) ? body.temperature : undefined;
     enqueue(res, async (signal) => {
       const eng = await getEngine(reqModel);
       const model = eng.requestedModel || reqModel;
@@ -4077,7 +4220,7 @@ async function runOpenAiServer(initialOptions = {}) {
         });
         res.write(chunk({ role: 'assistant', content: '' }));
       }
-      const r = await runChat(eng, { ...chat, prompt: chat.last.content, think }, {
+      const r = await runChat(eng, { ...chat, prompt: chat.last.content, think, temperature }, {
         limit,
         signal,
         onDelta: stream ? (d) => {
@@ -4118,6 +4261,18 @@ async function runOpenAiServer(initialOptions = {}) {
     const stream = body.stream !== false;
     const limit = Math.min(Math.max(1, Number.parseInt(body.options?.num_predict, 10) || MCP_DEFAULT_MAX_TOKENS), MCP_MAX_TOKENS_CEILING);
     const think = thinkOf(body.think);
+    const temperature = Number.isFinite(body.options?.temperature) ? body.options.temperature : undefined;
+    const keepAliveMs = parseKeepAlive(body.keep_alive) ?? keepAliveDefault;
+    // `keep_alive: 0` sans message : la commande de déchargement d'Ollama (« ollama stop »).
+    if ((!chat.last || chat.last.role !== 'user') && keepAliveMs === 0) {
+      return enqueue(res, async () => {
+        if (engine && engine.requestedModel === resolveModelKey(reqModel)) await unloadEngine('keep_alive: 0');
+        const done = { model: `${resolveModelKey(reqModel)}:latest`, created_at: new Date().toISOString(), done: true, done_reason: 'unload' };
+        if (kind === 'chat') done.message = { role: 'assistant', content: '' };
+        else done.response = '';
+        sendJson(res, 200, done);
+      }, 0);
+    }
     enqueue(res, async (signal) => {
       const t0 = performance.now();
       const wasLoaded = !!engine && engine.requestedModel === resolveModelKey(reqModel);
@@ -4138,7 +4293,7 @@ async function runOpenAiServer(initialOptions = {}) {
       if (stream) {
         res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Access-Control-Allow-Origin': '*' });
       }
-      const r = await runChat(eng, { ...chat, prompt: chat.last.content, think }, {
+      const r = await runChat(eng, { ...chat, prompt: chat.last.content, think, temperature }, {
         limit,
         signal,
         onDelta: stream ? (d) => { if (!res.writableEnded) res.write(`${JSON.stringify(piece(d))}\n`); } : null,
@@ -4166,7 +4321,7 @@ async function runOpenAiServer(initialOptions = {}) {
         ? { model, created_at: at(), message: { role: 'assistant', content: r.answer, ...(r.thinking ? { thinking: r.thinking } : {}) }, ...stats }
         : { model, created_at: at(), response: r.answer, ...(r.thinking ? { thinking: r.thinking } : {}), ...stats };
       sendJson(res, 200, full);
-    });
+    }, keepAliveMs);
   }
 
   // Les presets qui tiennent sur cette machine (Ollama ne liste que ce qu'on peut lancer), plus le
@@ -4215,7 +4370,8 @@ async function runOpenAiServer(initialOptions = {}) {
     if (get && url.pathname === '/api/tags') return sendJson(res, 200, { models: ollamaTags() });
     if (get && url.pathname === '/api/ps') {
       const k = engine?.requestedModel;
-      return sendJson(res, 200, { models: k ? [{ name: `${k}:latest`, model: `${k}:latest`, size: sizeBytes(PRESET_CLI_MODELS[k]), digest: '', details: modelDetails(k), expires_at: '2318-01-01T00:00:00Z', size_vram: sizeBytes(PRESET_CLI_MODELS[k]) }] : [] });
+      const expires = expiresAt ? new Date(expiresAt).toISOString() : '2318-01-01T00:00:00Z';
+      return sendJson(res, 200, { models: k ? [{ name: `${k}:latest`, model: `${k}:latest`, size: sizeBytes(PRESET_CLI_MODELS[k]), digest: '', details: modelDetails(k), expires_at: expires, size_vram: sizeBytes(PRESET_CLI_MODELS[k]) }] : [] });
     }
     if (req.method === 'POST' && url.pathname === '/api/show') {
       return readBody(req, res, (body) => {
@@ -4392,9 +4548,15 @@ Provide concise, actionable findings and corrected code blocks where applicable.
     return outs.map((t) => ({ text: stripThink(t), truncated: false }));
   }
 
+  // Même maintien que `serve` : un serveur MCP vit aussi longtemps que la session de l'assistant
+  // qui l'a lancé (des heures), et gardait son modèle en mémoire GPU tout ce temps.
+  const keepAliveMs = parseKeepAlive(initialOptions.keepAlive) ?? DEFAULT_KEEP_ALIVE_MS;
+  let idleTimer = null;
   async function pump() {
     if (pumping) return;
     pumping = true;
+    clearTimeout(idleTimer);
+    idleTimer = null;
     try {
       while (pending.length) {
         const first = pending.shift();
@@ -4411,6 +4573,17 @@ Provide concise, actionable findings and corrected code blocks where applicable.
       }
     } finally {
       pumping = false;
+      if (engine && keepAliveMs !== Infinity) {
+        idleTimer = setTimeout(async () => {
+          if (pumping || pending.length || !engine) return;
+          const eng = engine;
+          const k = eng.requestedModel;
+          engine = null;
+          try { await eng.close(); } catch {}
+          process.stderr.write(`[Brimkern MCP] Model "${k}" unloaded (idle).\n`);
+        }, keepAliveMs);
+        idleTimer.unref?.();
+      }
     }
   }
 
@@ -4516,6 +4689,7 @@ Provide concise, actionable findings and corrected code blocks where applicable.
 
 // ── Point d'entrée principal ──────────────────────────────────────────────────────────
 async function main() {
+  process.title = 'brimkern'; // ps, top, herdr : « brimkern » plutôt que « node »
   // BRIMKERN_FLAGS='?validateall=1&gemv=0' : les commutateurs d'URL du moteur, que la CLI ne pouvait pas
   // passer (pas de barre d'adresse). Posé avant le chargement du SDK : certains sont lus à l'import.
   if (process.env.BRIMKERN_FLAGS) globalThis.__brimkernSearch = process.env.BRIMKERN_FLAGS;
@@ -4554,6 +4728,7 @@ async function main() {
   let maxSteps;
   let servePort = 11435;
   let serveHost = '127.0.0.1';
+  let keepAlive; // --keep-alive=5m : serve et mcp déchargent le modèle après ce temps sans requête
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -4621,6 +4796,14 @@ async function main() {
       serveHost = a.split('=').slice(1).join('=');
       continue;
     }
+    if (a.startsWith('--keep-alive=')) {
+      keepAlive = a.split('=').slice(1).join('=');
+      if (parseKeepAlive(keepAlive) === null) {
+        console.error(`${C.red}✗ ${t(`Unreadable --keep-alive « ${keepAlive} » (examples: 5m, 30s, 1h, 0, -1).`, `--keep-alive illisible « ${keepAlive} » (exemples : 5m, 30s, 1h, 0, -1).`)}${C.reset}`);
+        process.exit(1);
+      }
+      continue;
+    }
     if (a === '--json') {
       isJson = true;
       raw = true;
@@ -4681,11 +4864,11 @@ async function main() {
   }
 
   if (isMcp) {
-    await runMcpServer({ model, native, chromium });
+    await runMcpServer({ model, native, chromium, keepAlive });
     return;
   }
   if (isServe) {
-    await runOpenAiServer({ model, native, chromium, port: servePort, host: serveHost });
+    await runOpenAiServer({ model, native, chromium, port: servePort, host: serveHost, keepAlive });
     return;
   }
 

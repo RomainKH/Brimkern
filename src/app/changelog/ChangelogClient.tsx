@@ -22,8 +22,8 @@ const RELEASES: Release[] = [
   {
     date: { en: 'December 14, 2026', fr: '14 décembre 2026' },
     tagline: {
-      en: 'SDK 0.8.11 can unload a model, and the CLI stops stacking models in GPU memory when you switch.',
-      fr: 'Le SDK 0.8.11 sait décharger un modèle, et la CLI cesse d’empiler les modèles en mémoire GPU quand on en change.',
+      en: 'SDK 0.8.11 can unload a model, the CLI stops stacking models in GPU memory when you switch, and brimkern serve speaks the Ollama API.',
+      fr: 'Le SDK 0.8.11 sait décharger un modèle, la CLI cesse d’empiler les modèles en mémoire GPU quand on en change, et brimkern serve parle l’API Ollama.',
     },
     groups: [
       {
@@ -36,6 +36,27 @@ const RELEASES: Release[] = [
           {
             en: 'ask() takes a temperature for one answer, so a server that receives one per request can serve several clients from one session.',
             fr: 'ask() accepte une température pour une seule réponse : un serveur qui en reçoit une par requête peut servir plusieurs clients avec une seule session.',
+          },
+        ],
+      },
+      {
+        title: { en: 'CLI: a server that speaks Ollama, models that unload', fr: 'CLI : un serveur qui parle Ollama, des modèles qui se déchargent' },
+        items: [
+          {
+            en: 'brimkern serve flattened every request into one user message, with the client’s system prompt pasted in as text: on a two-turn test the system prompt was ignored and “What is my name?” got “My name is Brimkern”. The system prompt and the earlier turns now reach the model as such, a follow-up request reuses the cached prefix, and the empty reasoning block of Qwen 3 no longer leaks into the stream. The server also speaks the Ollama API (/api/chat, /api/generate, /api/tags, /api/show, /api/ps): the official ollama and openai JavaScript clients work against it unchanged.',
+            fr: 'brimkern serve aplatissait chaque requête en un seul message utilisateur, le prompt système du client collé dans le texte : sur un test à deux tours, le prompt système était ignoré et « Quel est mon nom ? » obtenait « Mon nom est Brimkern ». Le prompt système et les tours précédents arrivent désormais au modèle comme tels, une requête de suite reprend le préfixe en cache, et le bloc de réflexion vide de Qwen 3 ne fuit plus dans le flux. Le serveur parle aussi l’API Ollama (/api/chat, /api/generate, /api/tags, /api/show, /api/ps) : les clients JavaScript officiels ollama et openai fonctionnent dessus sans modification.',
+          },
+          {
+            en: 'Switching models in serve, in the MCP server or with /model now unloads the previous one (SDK 0.8.11). serve and mcp also unload after 5 minutes without requests, like Ollama: --keep-alive=10m, 1h or -1 for never, keep_alive in an Ollama request, 0 to unload at once. Switching back to a model used to crash the process (each load created a new GPU instance and the previous one was freed under the model still using it); fixed.',
+            fr: 'Changer de modèle dans serve, dans le serveur MCP ou avec /model décharge désormais le précédent (SDK 0.8.11). serve et mcp déchargent aussi après 5 minutes sans requête, comme Ollama : --keep-alive=10m, 1h ou -1 pour jamais, keep_alive dans une requête Ollama, 0 pour décharger tout de suite. Revenir à un modèle faisait planter le processus (chaque chargement créait une nouvelle instance GPU et la précédente était libérée sous le modèle qui l’utilisait encore) ; corrigé.',
+          },
+          {
+            en: 'In herdr, a brimkern tab now shows as an agent with its state: working while it answers, blocked while an agent action waits for your OK, idle at the prompt.',
+            fr: 'Dans herdr, un onglet brimkern apparaît désormais comme un agent avec son état : au travail pendant qu’il répond, bloqué quand une action de l’agent attend votre accord, au repos à l’invite.',
+          },
+          {
+            en: 'The /model selector stacked its title line at every arrow key when a model path was wider than the terminal; fixed. A local path that does not exist is now reported as missing: it used to be read as a Hugging Face repository and saved as the default model, and such a saved default is now repaired.',
+            fr: 'Le sélecteur /model empilait sa ligne de titre à chaque flèche quand le chemin d’un modèle dépassait la largeur du terminal ; corrigé. Un chemin local qui n’existe pas est désormais signalé comme introuvable : il était lu comme un dépôt Hugging Face et enregistré comme modèle par défaut, et un tel défaut enregistré est maintenant réparé.',
           },
         ],
       },
