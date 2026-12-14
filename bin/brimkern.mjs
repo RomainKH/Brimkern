@@ -25,7 +25,7 @@ import { createHash } from 'node:crypto';
 import { format } from 'node:util';
 import { chromium } from 'playwright-core';
 import { readSource, languageOf, verifyTests } from './mcp-tests.mjs';
-import { runAgentTask, agentSystemPrompt, toolFormatFor, streamView } from './agent.mjs';
+import { runAgentTask, agentSystemPrompt, toolFormatFor, echoFor, streamView } from './agent.mjs';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const ROOT = resolve(__dirname, '..');
@@ -3184,6 +3184,7 @@ function printAgentStats(res, engine) {
     stopped: `${C.yellow}${t('stopped', 'arrêté')}${C.reset}${C.gray} · `,
     'max-steps': `${C.yellow}${t('step limit reached', 'limite d’étapes atteinte')}${C.reset}${C.gray} · `,
     refused: `${C.yellow}${t('paused: tell the agent what to do instead', 'en pause : dites à l’agent quoi faire à la place')}${C.reset}${C.gray} · `,
+    stuck: `${C.yellow}${t('stopped: the model kept giving the same reply — rephrase the request or split it', 'arrêté : le modèle redonnait la même réponse — reformulez la demande ou découpez-la')}${C.reset}${C.gray} · `,
   }[res.status] ?? '';
   const steps = st.steps === 1 ? t('step', 'étape') : t('steps', 'étapes');
   const acts = st.calls === 1 ? 'action' : 'actions';
@@ -3195,6 +3196,13 @@ function printAgentStats(res, engine) {
 function agentThinkSuffix(modelKey) {
   const sfx = thinkSuffixFor(modelKey, 'auto');
   return /\/(no_)?think\s*$/.test(sfx) ? sfx : '';
+}
+
+// Suffixe + écho d'historique d'un pas (cf. echoFor) : le pas suivant rejoue le précédent token
+// pour token, et le SDK ne préremplit que la réponse d'outil nouvelle.
+function agentTurnOpts(engine) {
+  const suffix = agentThinkSuffix(engine.modelKey);
+  return { suffix, echo: echoFor(engine.modelKey, PRESET_CLI_MODELS[engine.modelKey], suffix) };
 }
 
 function agentSystemFor(engine) {
@@ -3227,7 +3235,7 @@ async function runAgentOneShot(engine, task, { autoYes = false, maxSteps, json =
   process.once('SIGINT', () => ac.abort());
   const res = await runAgentTask({
     engine, task, cwd: process.cwd(), approve, ui: json ? {} : makeAgentUi(spinner, { opensThink: MODEL_OPENS_THINK }),
-    signal: ac.signal, suffix: agentThinkSuffix(engine.modelKey), memory: { earlier: [] }, ...(maxSteps ? { maxSteps } : {}),
+    signal: ac.signal, ...agentTurnOpts(engine), memory: { earlier: [] }, ...(maxSteps ? { maxSteps } : {}),
   });
   if (json) {
     const st = res.stats;
@@ -3523,9 +3531,13 @@ async function runInteractiveChat(initialEngine, chatOpts = {}) {
           const firstLine = snippet.split('\n')[0] || '';
           console.log(`  ${C.cyan}#${idx + 1}${C.reset} (${snippet.split('\n').length} ${t('lines', 'lignes')}) — ${C.dim}${firstLine.slice(0, 50)}${C.reset}`);
         });
-        const copied = copyToClipboard(sessionState.lastResponse);
+        // Les blocs seuls, séparés d'une ligne vide : copier la réponse entière (prose comprise)
+        // obligeait à la nettoyer à la main avant de la coller.
+        const copied = copyToClipboard(matches.map((m) => m[1].replace(/\s+$/, '')).join('\n\n') + '\n');
         if (copied) {
-          console.log(`\n${C.green}✓ ${t('Code extracted and copied to the system clipboard.', 'Code extrait et copié dans le presse-papier système pour intégration.')}${C.reset}\n`);
+          console.log(`\n${C.green}✓ ${matches.length === 1 ? t('Code block copied to the system clipboard.', 'Bloc de code copié dans le presse-papier système.') : t(`${matches.length} code blocks copied to the system clipboard.`, `${matches.length} blocs de code copiés dans le presse-papier système.`)}${C.reset}\n`);
+        } else {
+          console.log(`${C.yellow}${t('Could not copy to the clipboard.', 'Impossible de copier dans le presse-papier.')}${C.reset}\n`);
         }
       }
       resumeAndPrompt();
@@ -3706,7 +3718,7 @@ ${C.bold}${t('Brimkern session stats:', 'Statistiques de session Brimkern :')}${
       try {
         const res = await runAgentTask({
           engine, task: finalPrompt, cwd: process.cwd(), approve, ui: makeAgentUi(spinner, { opensThink: MODEL_OPENS_THINK }),
-          signal: currentAbortController.signal, suffix: agentThinkSuffix(engine.modelKey), memory: agentMemory,
+          signal: currentAbortController.signal, ...agentTurnOpts(engine), memory: agentMemory,
         });
         if (res.status === 'done') sessionState.lastResponse = res.answer;
         sessionState.totalTokens += res.stats.tokens;

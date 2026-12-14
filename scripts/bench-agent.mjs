@@ -231,6 +231,9 @@ for (const task of tasks) {
   let r;
   const logFile = join(hidden, 'transcript.jsonl');
   try { r = await runAgent(dir, task.prompt, logFile); } finally { unlock(); }
+  // Copie AVANT le contrôle : il exécute le produit, qui peut réécrire ses fichiers (todo.json…).
+  const snapshot = LOGS ? mkdtempSync(join(tmpdir(), `bk-snap-${task.id}-`)) : null;
+  if (snapshot) cpSync(dir, snapshot, { recursive: true });
   const chk = spawnSync(PY, [checkFile], { cwd: dir, encoding: 'utf8', timeout: 120_000 });
   const pass = chk.status === 0;
   const row = {
@@ -240,14 +243,15 @@ for (const task of tasks) {
   results.push(row);
   console.log(`${pass ? '✓' : '✗'} ${task.id.padEnd(9)} ${String(row.status).padEnd(10)} ${String(row.steps ?? '-').padStart(3)} steps ${String(row.actions ?? '-').padStart(3)} actions ${String(row.tokens ?? '-').padStart(6)} tok ${String(row.seconds).padStart(6)} s  ${row.why}`);
   if (!r.json && r.stderrTail) console.log(`    stderr: ${r.stderrTail.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').split('\n').filter(Boolean).slice(-3).join(' | ')}`);
-  if (LOGS && (!pass || flag('keep'))) {
+  if (LOGS && (!pass || !r.json || flag('keep'))) {
     const dest = join(LOGS, `${MODEL.replace(/[^\w.-]+/g, '_')}-${task.id}`);
     rmSync(dest, { recursive: true, force: true });
     mkdirSync(dest, { recursive: true });
-    cpSync(dir, join(dest, 'project'), { recursive: true });
+    cpSync(snapshot, join(dest, 'project'), { recursive: true });
     if (existsSync(logFile)) cpSync(logFile, join(dest, 'transcript.jsonl'));
     console.log(`    → ${dest}`);
   }
+  if (snapshot) rmSync(snapshot, { recursive: true, force: true });
   if (!flag('keep')) { rmSync(dir, { recursive: true, force: true }); }
   else console.log(`    ${dir}`);
   rmSync(hidden, { recursive: true, force: true });

@@ -19,7 +19,11 @@ import { join, resolve, relative, dirname, isAbsolute } from 'node:path';
 import { spawn } from 'node:child_process';
 
 const IGNORED_DIRS = new Set(['node_modules', '.git', '__pycache__', '.venv', 'venv', '.env', 'dist', 'build', '.next', 'target', '.pytest_cache', '.mypy_cache', '.idea', '.vscode', 'coverage', '.cache']);
-export const KEEP_ROUNDS = 3;
+// Échanges gardés tels quels. Le cache KV n'est réutilisé que sur un préfixe IDENTIQUE au token près
+// (SDK, 64e9f28) : on ajoute sans réécrire, et on replie par paquets (au-delà de MAX_ROUNDS, il en
+// reste KEEP_ROUNDS) — un repli à chaque pas réécrivait le début du prompt et forçait un prefill complet.
+export const MAX_ROUNDS = 5;
+export const KEEP_ROUNDS = 2;
 export const MAX_STEPS = 40;
 export const STEP_MAX_TOKENS = 4096;
 const CMD_TIMEOUT_MS = 120_000;
@@ -76,7 +80,20 @@ const TOOL_NAMES = new Set(AGENT_TOOLS.map((f) => f.name));
 // Le format qu'un modèle a appris. Préréglage d'abord (champ toolFormat), sinon le nom : Qwen 3.5 et
 // suivants (et Bonsai, bâti sur Qwen 3.8) parlent XML ; tout le reste reçoit le JSON Hermes, le plus
 // répandu (Qwen 2.5, Qwen 3, la plupart des modèles affinés pour les outils).
+// Gabarit de la famille Qwen 3.5 (Qwen 3.5/3.6, Bonsai) : le « /no_think » final est RETIRÉ du
+// message et traduit en bloc de réflexion vide prérempli après « assistant\n » (chatFormat.ts) ;
+// Qwen 3 garde « /no_think » dans le texte et écrit lui-même « <think>\n\n</think>\n\n ».
+// Pour rejouer un pas à l'identique (cache KV), l'historique doit reproduire ce que le gabarit a
+// réellement tokenisé : c'est ce que décrit l'écho.
+export function echoFor(modelKey, preset, suffix) {
+  const q35 = preset?.toolFormat === 'xml' || /qwen[-_]?3\.[5-9]|qwen3[5-9](?!\d)|bonsai/i.test(`${modelKey} ${preset?.url || ''}`);
+  if (!q35) return { keepSuffix: true, assistantPrefix: '' };
+  return { keepSuffix: false, assistantPrefix: /\/no_think\s*$/.test(suffix) ? '<think>\n\n</think>\n\n' : '<think>\n' };
+}
+
 export function toolFormatFor(modelKey, preset) {
+  const forced = process.env.BRIMKERN_TOOL_FORMAT;
+  if (forced === 'xml' || forced === 'json') return forced;
   if (preset?.toolFormat) return preset.toolFormat;
   return /qwen[-_]?3\.[5-9]|qwen3[5-9](?!\d)|bonsai/i.test(String(modelKey)) ? 'xml' : 'json';
 }
@@ -174,13 +191,87 @@ function repairJson(s) {
   return out;
 }
 
+// Fautes de frappe vues au banc (coder, Qwen3 4B) : « "content:"def … » — guillemet fermant de la
+// clé oublié. Réparées seulement en position de clé (après « { » ou « , »), jamais dans une valeur.
+function repairKeys(s) {
+  return s.replace(/([{,]\s*)"([A-Za-z_]\w*):\s*"/g, '$1"$2": "');
+}
+
+// Ce qu'on peut encore lire d'un appel illisible, pour un message d'erreur qui dit QUOI a échoué.
+function describeBrokenCall(body) {
+  const name = body.match(/"name"\s*:\s*"([\w.-]+)"/)?.[1] || body.match(/<function=([\w.-]+)>/)?.[1];
+  const path = body.match(/"path"\s*:\s*"([^"\n]+)"/)?.[1] || body.match(/<parameter=path>\n?([^\n<]+)/)?.[1];
+  const what = name ? `${name}${path ? `(${path})` : ''}` : 'a function';
+  const effect = name === 'write_file' || name === 'edit_file' ? ` ${path || 'the file'} was NOT changed.` : name === 'run_command' ? ' The command was NOT run.' : '';
+  return { what, effect };
+}
+
+// Lecture TOLÉRANTE d'un appel JSON illisible, pour NOTRE schéma (arguments = chaînes aux noms
+// connus). Le 4B échappe mal les guillemets du code (« print(f'{task["text"]}') » dans une chaîne
+// JSON, banc 2026-12-14 : la tâche entière a échoué là-dessus). Une valeur se termine sur un « " »
+// suivi soit de « , "clé connue": », soit de la fermeture « } } » de l'appel : un « " » de code
+// suivi d'autre chose reste dans la valeur.
+const PARAM_NAMES = new Set(['path', 'content', 'old_text', 'new_text', 'command']);
+function decodeLoose(raw) {
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (c === '\\') {
+      const n = raw[i + 1];
+      if (n !== undefined && '"\\/bfnrt'.includes(n)) { out += c + n; i++; continue; }
+      if (n === 'u' && /^[0-9a-fA-F]{4}$/.test(raw.slice(i + 2, i + 6))) { out += raw.slice(i, i + 6); i += 5; continue; }
+      out += '\\\\'; continue; // « \d » de regex, etc. : antislash littéral
+    }
+    if (c === '"') { out += '\\"'; continue; }
+    if (c === '\n') { out += '\\n'; continue; }
+    if (c === '\r') { out += '\\r'; continue; }
+    if (c === '\t') { out += '\\t'; continue; }
+    out += c < ' ' ? '' : c;
+  }
+  return JSON.parse(`"${out}"`);
+}
+function parseLooseCall(src) {
+  const name = src.match(/^\s*\{\s*"name"\s*:\s*"([\w.-]+)"/)?.[1];
+  const a = src.match(/"arguments"\s*:\s*\{/);
+  if (!name || !a) return null;
+  let pos = a.index + a[0].length;
+  const args = {};
+  for (;;) {
+    const k = /^\s*"(\w+)"\s*:\s*"/.exec(src.slice(pos));
+    if (!k) break;
+    const start = pos + k[0].length;
+    let end = -1;
+    let next = null;
+    for (let i = start; i < src.length; i++) {
+      if (src[i] !== '"') continue;
+      let bs = 0;
+      for (let j = i - 1; j >= start && src[j] === '\\'; j--) bs++;
+      if (bs % 2) continue;
+      const rest = src.slice(i + 1);
+      // « "}}\n, "new_text": » : accolades fermées trop tôt puis l'argument suivant (banc, bugfix).
+      const more = /^\s*(?:\}\s*)*,\s*(?="(\w+)"\s*:)/.exec(rest);
+      if (more && PARAM_NAMES.has(more[1])) { end = i; next = i + 1 + more[0].length; break; }
+      if (/^\s*\}\s*\}\s*$/.test(rest)) { end = i; break; }
+    }
+    if (end === -1) return null;
+    try { args[k[1]] = decodeLoose(src.slice(start, end)); } catch { return null; }
+    if (next === null) break;
+    pos = next;
+  }
+  return Object.keys(args).length ? { name, arguments: args } : null;
+}
+
 function parseJsonCall(body) {
   const src = body.trim().replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '');
   let obj = null;
-  for (const attempt of [src, repairJson(src)]) {
+  for (const attempt of [src, repairJson(src), repairJson(repairKeys(src))]) {
     try { obj = JSON.parse(attempt); break; } catch { /* essai suivant */ }
   }
-  if (!obj || typeof obj !== 'object') return { error: 'the function call is not valid JSON' };
+  if (!obj || typeof obj !== 'object') obj = parseLooseCall(src);
+  if (!obj || typeof obj !== 'object') {
+    const { what, effect } = describeBrokenCall(src);
+    return { error: `your call to ${what} is not valid JSON, so it was not executed.${effect} Write it again as valid JSON (escape quotes and newlines inside strings).` };
+  }
   const name = obj.name || obj.function?.name;
   let args = obj.arguments ?? obj.parameters ?? obj.function?.arguments ?? {};
   if (typeof args === 'string') {
@@ -200,15 +291,18 @@ function parseXmlFunction(name, body) {
   return { call: { name, args } };
 }
 
-// → { prose, calls: [{ name, args }], errors: [string], truncated }
+// → { prose, items: [{ call } | { error }] dans l'ordre du texte, calls, errors, truncated }
 export function parseToolCalls(raw) {
   const text = stripThinking(raw);
   const start = firstMarker(text);
   const prose = (start === -1 ? text : text.slice(0, start)).trim();
-  const calls = [];
-  const errors = [];
+  const items = [];
+  const calls = { push: (c) => items.push({ call: c }) };
+  const errors = { push: (e) => items.push({ error: e }) };
   let truncated = false;
-  if (start === -1) return { prose, calls, errors, truncated };
+  let truncBody = '';
+  const result = () => ({ prose, items, calls: items.filter((i) => i.call).map((i) => i.call), errors: items.filter((i) => i.error).map((i) => i.error), truncated });
+  if (start === -1) return result();
   let rest = text.slice(start);
   while (rest.length) {
     const i = firstMarker(rest);
@@ -217,26 +311,27 @@ export function parseToolCalls(raw) {
     if (rest.startsWith('<tool_call>')) {
       const end = rest.indexOf('</tool_call>');
       const body = end === -1 ? rest.slice('<tool_call>'.length) : rest.slice('<tool_call>'.length, end);
-      if (end === -1) truncated = true;
+      if (end === -1) { truncated = true; truncBody = body; }
       const fn = body.match(/<function=([\w.-]+)>([\s\S]*?)(?:<\/function>|$)/);
       const r = fn ? parseXmlFunction(fn[1], fn[2]) : parseJsonCall(body);
-      if (fn && !/<\/function>/.test(body)) truncated = true;
+      if (fn && !/<\/function>/.test(body)) { truncated = true; truncBody = body; }
       if (r.call) calls.push(r.call); else if (!truncated) errors.push(r.error);
       rest = end === -1 ? '' : rest.slice(end + '</tool_call>'.length);
     } else {
       // <function=…> sans l'enveloppe <tool_call> : accepté tel quel.
       const m = rest.match(/^<function=([\w.-]+)>([\s\S]*?)(<\/function>|$)/);
       if (!m) break;
-      if (!m[3]) truncated = true;
+      if (!m[3]) { truncated = true; truncBody = m[0]; }
       const r = parseXmlFunction(m[1], m[2]);
       if (r.call && m[3]) calls.push(r.call); else if (!truncated) errors.push(r.error);
       rest = rest.slice(m[0].length);
     }
   }
   if (truncated) {
-    errors.push('your reply was cut off before the function call was complete (too long). Write long files in several steps: write_file with a first part, then edit_file to add the rest.');
+    const { what, effect } = describeBrokenCall(truncBody);
+    errors.push(`your reply was cut off before the call to ${what} was complete (too long), so it was not executed.${effect} Write long files in several steps: write_file with a first part, then edit_file to add the rest.`);
   }
-  return { prose, calls, errors, truncated };
+  return result();
 }
 
 // ── Exécution des outils ──────────────────────────────────────────────────────────────
@@ -450,6 +545,15 @@ function cutHallucination(text) {
   return cut === -1 ? null : text.slice(0, cut);
 }
 
+// « I'll update test_calc.py and run the tests again. » puis plus rien : le 4B annonce l'action
+// suivante et s'arrête sans l'appeler (banc, calc, 2026-12-14). Regardé sur la fin de la réponse
+// seulement : un résumé final qui dit « To run it: python3 wc.py » ne déclenche rien.
+const INTENT_RE = /\b(?:I'll|I will|I'm going to|I am going to|let me|let's|now,? i(?:'ll| will)|next,? i(?:'ll| will)|je vais|laissez-moi|corrigeons|lançons|mettons)\b[^.\n]{0,80}\b(?:update|fix|run|create|write|modify|change|add|edit|correct|rewrite|re-?run|test|try|install|make|implement|corriger|lancer|créer|écrire|modifier|ajouter|relancer|mettre)/i;
+export function announcesAction(answer) {
+  return INTENT_RE.test(String(answer || '').slice(-400));
+}
+const NUDGE_MAX = { code: 1, failed: 1, intent: 3, untested: 1 };
+
 // Sortie qui tourne en boucle (le même bloc de 8 à 160 caractères CINQ fois de suite en fin de
 // texte) : un petit modèle peut répéter une ligne jusqu'au plafond de tokens — des minutes perdues.
 // Cinq et pas trois : trois lignes identiques se voient dans du code légitime (séparateurs, asserts).
@@ -476,37 +580,54 @@ function logStep(entry) {
 /**
  * Une tâche, jusqu'à la réponse finale.
  * engine : { ask(prompt, { onToken, signal, maxTokens }), setHistory(msgs) }
- * ui : { stepStart(), stepToken(acc), stepEnd(parsed), toolStart(call), toolEnd(call, result), final(text), note(text) }
+ * ui : { stepStart(step), stepToken(acc), stepEnd(parsed), toolStart(call), toolEnd(call, result), note(text) }
  * approve(kind, info) → 'yes' | 'no' | 'stop'
  * memory : { earlier: [] } — gardé d'une tâche à l'autre dans la même session.
+ * echo : comment rejouer un tour à l'identique dans l'historique (réutilisation du cache KV) :
+ *   keepSuffix — le suffixe (/no_think) reste dans le message rejoué (Qwen 3 le garde dans le texte) ;
+ *   assistantPrefix — ce que le gabarit a mis AVANT la réponse générée (Qwen 3.5 : bloc de réflexion
+ *   vide prérempli), à remettre devant la réponse rejouée.
  */
-export async function runAgentTask({ engine, task, cwd = process.cwd(), approve, ui, signal, suffix = '', memory = { earlier: [] }, maxSteps = MAX_STEPS, maxTokens = STEP_MAX_TOKENS }) {
+export async function runAgentTask({ engine, task, cwd = process.cwd(), approve, ui, signal, suffix = '', memory = { earlier: [] }, maxSteps = MAX_STEPS, maxTokens = STEP_MAX_TOKENS, echo = { keepSuffix: true, assistantPrefix: '' } }) {
   const log = [];
   const rounds = [];
   const stats = { steps: 0, tokens: 0, genMs: 0, calls: 0, started: Date.now() };
+  const sent = (content) => content + (echo.keepSuffix ? suffix : '');
+  // Premier message FIGÉ pour la tâche (instantané des fichiers pris au départ) : il ne change qu'au
+  // repli des anciens échanges.
+  let first = taskMessage(task, cwd, memory.earlier, log);
   let lastSig = '';
   let sameCount = 0;
+  const nudged = new Map(); // relances déjà envoyées, par motif (plafond NUDGE_MAX)
+  let lastRunFailed = null;
+  let wrote = false;
+  let ran = false;
+  let lastText = '';
+  let sameText = 0;
 
   for (let step = 1; step <= maxSteps; step++) {
     if (signal?.aborted) return { status: 'aborted', stats };
     stats.steps = step;
-    const first = taskMessage(task, cwd, memory.earlier, log);
+    if (rounds.length > MAX_ROUNDS) {
+      while (rounds.length > KEEP_ROUNDS) log.push(...rounds.shift().summary);
+      first = taskMessage(task, cwd, memory.earlier, log);
+    }
     let history;
     let prompt;
     if (!rounds.length) {
       history = [];
       prompt = first;
     } else {
-      history = [{ role: 'user', content: first }];
+      history = [{ role: 'user', content: sent(first) }];
       rounds.forEach((r, i) => {
         history.push({ role: 'assistant', content: r.assistant });
-        if (i < rounds.length - 1) history.push({ role: 'user', content: r.user });
+        if (i < rounds.length - 1) history.push({ role: 'user', content: sent(r.user) });
       });
       prompt = rounds[rounds.length - 1].user;
     }
     await engine.setHistory(history);
 
-    // Génération du pas, avec arrêt anticipé sur une réponse d'outil inventée.
+    // Génération du pas, arrêtée net sur une réponse d'outil inventée ou une boucle.
     const stepCtl = new AbortController();
     const onAbort = () => stepCtl.abort();
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -538,12 +659,41 @@ export async function runAgentTask({ engine, task, cwd = process.cwd(), approve,
     if (signal?.aborted) return { status: 'aborted', stats };
     const text = cutText ?? (res?.text || acc);
     const parsed = parseToolCalls(text);
-    if (degenerate) parsed.errors.push('your reply started repeating the same text over and over, so it was stopped. Make one short step at a time.');
+    if (degenerate) parsed.items.push({ error: 'your reply started repeating the same text over and over, so it was stopped. Make one short step at a time.' });
     ui.stepEnd?.(parsed);
-    logStep({ step, promptChars: prompt.length + history.reduce((n, m) => n + m.content.length, 0), genMs: Date.now() - t0, firstTokenMs: res?.firstTokenMs ?? null, degenerate, text, calls: parsed.calls.map((c) => c.name), errors: parsed.errors });
+    logStep({ step, promptChars: prompt.length + history.reduce((n, m) => n + m.content.length, 0), genMs: Date.now() - t0, firstTokenMs: res?.firstTokenMs ?? null, degenerate, text, calls: parsed.calls.map((c) => c.name), errors: parsed.items.filter((x) => x.error).map((x) => x.error) });
+    const assistant = (echo.assistantPrefix || '') + text;
+    // Réponse identique à la précédente : en glouton, le même contexte redonne la même sortie —
+    // le banc a vu 27 fois le même appel illisible, jusqu'au délai. Une note à la 2e, arrêt à la 3e.
+    const norm = stripThinking(text).trim();
+    sameText = norm && norm === lastText ? sameText + 1 : 0;
+    lastText = norm;
+    if (sameText >= 2) {
+      ui.note?.('the model keeps repeating the same reply');
+      return { status: 'stuck', stats };
+    }
+    if (sameText === 1) parsed.items.push({ error: 'this reply is exactly the same as your previous one, which already failed. Do NOT repeat it: change your approach (for example write the file with write_file instead of edit_file, or split it in smaller parts).' });
 
-    if (!parsed.calls.length && !parsed.errors.length) {
+    if (!parsed.items.length) {
       const answer = parsed.prose || stripThinking(text).trim();
+      // Relances, chacune au plus une fois par tâche : une « réponse finale » qui montre du code sans
+      // rien appeler n'a rien écrit (vu au banc : le 4B recopiait son fichier dans le texte) ; une
+      // dernière commande en échec n'est pas un projet fini ; des fichiers jamais lancés non plus
+      // (vu au banc : wc.py comptait 0 caractère et le modèle a conclu sans l'avoir exécuté).
+      const shownCode = /```[\w-]*\n[\s\S]*?\n[\s\S]*?```/.test(answer) && !wrote;
+      const reasons = [
+        ['code', shownCode, 'Your reply shows code but calls no function, so nothing was written to disk. To create or change a file, call write_file or edit_file; to run it, call run_command. If the task is really complete, reply with a short summary without code.'],
+        ['failed', !!lastRunFailed, `The last command failed (${lastRunFailed}). Fix the problem and run it again before finishing, or explain why it cannot be fixed.`],
+        ['intent', announcesAction(answer), 'You said what you will do next but called no function, so nothing happened. Call the function now (write_file, edit_file or run_command). If the task is really complete, reply with a short summary instead.'],
+        ['untested', wrote && !ran, 'You wrote files but never ran anything. Run the program or its tests with run_command (with a small example input if it needs one) and check the output before finishing. If there is really nothing to run, reply with your summary again.'],
+      ];
+      const hit = step < maxSteps ? reasons.find(([id, cond]) => cond && (nudged.get(id) || 0) < (NUDGE_MAX[id] ?? 1)) : null;
+      if (hit) {
+        nudged.set(hit[0], (nudged.get(hit[0]) || 0) + 1);
+        ui.note?.(hit[2].split('.')[0]);
+        rounds.push({ assistant, user: `<tool_response>\nNote: ${hit[2]}\n</tool_response>`, summary: [`(reminder sent: ${hit[0]})`] });
+        continue;
+      }
       memory.earlier.push(`${task.trim().split('\n')[0].slice(0, 160)} → ${answer.split('\n').find((l) => l.trim())?.slice(0, 160) || 'done'}`);
       if (memory.earlier.length > 5) memory.earlier.shift();
       ui.final?.(answer);
@@ -552,12 +702,21 @@ export async function runAgentTask({ engine, task, cwd = process.cwd(), approve,
 
     const outputs = [];
     const summary = [];
-    for (const call of parsed.calls) {
+    for (const item of parsed.items) {
       if (signal?.aborted) return { status: 'aborted', stats };
+      if (item.error) {
+        outputs.push(`Error: ${item.error}`);
+        summary.push(`(invalid call: ${item.error.slice(0, 100)})`);
+        ui.note?.(item.error);
+        continue;
+      }
+      const call = item.call;
       stats.calls++;
       ui.toolStart?.(call);
       const r = await executeTool(call, { cwd, approve, signal });
       if (r.stop) return { status: 'stopped', stats };
+      if (call.name === 'run_command' && !r.output.startsWith('Blocked:')) { ran = true; lastRunFailed = r.display?.error ? (r.display.detail?.[0] || 'error') : null; }
+      if ((call.name === 'write_file' || call.name === 'edit_file') && !r.display?.error) wrote = true;
       // Même appel, même résultat, trois fois de suite : le modèle tourne en rond.
       const sig = `${call.name}:${JSON.stringify(call.args)}:${r.output.slice(0, 200)}`;
       sameCount = sig === lastSig ? sameCount + 1 : 0;
@@ -574,15 +733,9 @@ export async function runAgentTask({ engine, task, cwd = process.cwd(), approve,
         return { status: 'refused', stats };
       }
     }
-    for (const e of parsed.errors) {
-      outputs.push(`Error: ${e}`);
-      summary.push(`(invalid call: ${e.slice(0, 100)})`);
-      ui.note?.(e);
-    }
     const user = outputs.map((o) => `<tool_response>\n${o}\n</tool_response>`).join('\n');
     logStep({ step, results: outputs.map((o) => o.slice(0, 600)) });
-    rounds.push({ assistant: stripThinking(text).trim(), user, summary });
-    while (rounds.length > KEEP_ROUNDS) log.push(...rounds.shift().summary);
+    rounds.push({ assistant, user, summary });
   }
   ui.note?.(`stopped after ${maxSteps} steps`);
   return { status: 'max-steps', stats };
