@@ -845,9 +845,45 @@ async function getLiveModel(url: string, onProgress?: (s: string) => void): Prom
   return (await getModel(url, onProgress)).core;
 }
 
+// Les tours en cours, par modèle : unloadModel les laisse finir avant de détruire le device (un
+// device détruit sous une génération fait tomber Dawn natif en SIGSEGV, pas en erreur JS).
+const inflight = new Map<string, Set<Promise<unknown>>>();
+
 // Exécute une génération en encaissant UNE perte de device : on reconstruit le moteur et on rejoue
 // le tour (les poids reviennent du cache BRIK). Au-delà, l'erreur remonte à l'appelant.
-export async function withDeviceRetry<T>(url: string, fn: (core: PureModel) => Promise<T>): Promise<T> {
+export function withDeviceRetry<T>(url: string, fn: (core: PureModel) => Promise<T>): Promise<T> {
+  const p = runWithDeviceRetry(url, fn);
+  let set = inflight.get(url);
+  if (!set) inflight.set(url, (set = new Set()));
+  set.add(p);
+  const done = () => { set!.delete(p); };
+  p.then(done, done);
+  return p;
+}
+
+/**
+ * Décharge un modèle : poids, cache KV et device GPU libérés d'un coup (engine.destroy). Jusqu'ici
+ * un modèle chargé restait en mémoire jusqu'à la fin du processus ou de l'onglet : une CLI ou un
+ * serveur qui passait d'un modèle à l'autre les EMPILAIT en mémoire GPU. Attend la fin des tours
+ * en cours ; la prochaine demande sur ce modèle le recharge (depuis le cache disque). false : il
+ * n'était pas chargé.
+ */
+export async function unloadModel(url: string): Promise<boolean> {
+  const entry = models.get(url);
+  if (!entry) return false;
+  models.delete(url);
+  const running = inflight.get(url);
+  if (running?.size) await Promise.allSettled([...running]);
+  const loaded = await entry.promise.catch(() => null);
+  if (!loaded) return false;
+  loaded.engine.onLost = null; // une destruction voulue n'est pas une perte de device
+  try { loaded.core.unload(); } catch { /* déjà libéré */ }
+  try { loaded.engine.destroy(); } catch { /* déjà perdu */ }
+  console.info(`[brimkern] modèle déchargé : ${url.split('/').pop()}`);
+  return true;
+}
+
+async function runWithDeviceRetry<T>(url: string, fn: (core: PureModel) => Promise<T>): Promise<T> {
   const core = await getLiveModel(url);
   try {
     return await fn(core);

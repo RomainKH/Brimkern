@@ -27,6 +27,7 @@ type FromWorker =
 	| { type: 'progress'; id: number; status: string; progress?: LoadProgress }
 	| { type: 'token'; id: number; text: string }
 	| { type: 'state'; id: number; state?: ModelState }
+	| { type: 'unloaded'; id: number; ok: boolean }
 	| { type: 'done'; id: number; text?: string }
 	| { type: 'error'; id: number; message: string };
 
@@ -81,6 +82,7 @@ export class WorkerBackend implements EngineBackend {
 			this.pending.delete(m.id);
 			if (m.type === 'error') p.reject(new Error(m.message));
 			else if (m.type === 'state') p.resolve(m.state);
+			else if (m.type === 'unloaded') p.resolve(m.ok);
 			else p.resolve(m.text ?? '');
 		};
 	}
@@ -128,6 +130,13 @@ export class WorkerBackend implements EngineBackend {
 		} finally {
 			signal?.removeEventListener('abort', relay);
 		}
+	}
+
+	async unload(url: string): Promise<boolean> {
+		await this.hello;
+		const ok = await this.send<boolean>({ type: 'unload', url }).done;
+		this.states.delete(url);
+		return ok;
 	}
 
 	dispose(): void {

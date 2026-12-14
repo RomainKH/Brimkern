@@ -6,7 +6,7 @@
 // pourquoi il ne marche pas. C'est aussi ce que fait tourner le worker LUI-MÊME, de l'autre côté
 // de la frontière (cf. engineWorker.ts) : une seule implémentation d'inférence, jamais deux.
 
-import { getModel, models, withDeviceRetry, runTurn, runTurnBatch, ensureSpeculative, type LoadProgress } from './engineCore';
+import { getModel, models, withDeviceRetry, unloadModel, runTurn, runTurnBatch, ensureSpeculative, type LoadProgress } from './engineCore';
 import type { EngineBackend, ModelState, PreloadOptions, TurnRequest } from './backend';
 
 export class LocalBackend implements EngineBackend {
@@ -29,6 +29,10 @@ export class LocalBackend implements EngineBackend {
 	turnBatch(reqs: TurnRequest[]): Promise<string[]> {
 		const r0 = reqs[0];
 		return withDeviceRetry(r0.url, (core) => runTurnBatch(core, reqs, r0.maxTokens, r0.temperature, r0.repeatPenalty, r0.reasoning));
+	}
+
+	unload(url: string): Promise<boolean> {
+		return unloadModel(url);
 	}
 
 	dispose(): void { /* singleton de page : rien à libérer ici (cf. engineCore.models) */ }

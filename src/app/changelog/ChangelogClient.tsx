@@ -20,6 +20,28 @@ interface Release {
 
 const RELEASES: Release[] = [
   {
+    date: { en: 'December 14, 2026', fr: '14 décembre 2026' },
+    tagline: {
+      en: 'SDK 0.8.11 can unload a model, and the CLI stops stacking models in GPU memory when you switch.',
+      fr: 'Le SDK 0.8.11 sait décharger un modèle, et la CLI cesse d’empiler les modèles en mémoire GPU quand on en change.',
+    },
+    groups: [
+      {
+        title: { en: 'SDK 0.8.11: unload() and a temperature per question', fr: 'SDK 0.8.11 : unload() et une température par question' },
+        items: [
+          {
+            en: 'A loaded model used to stay in memory until the tab or the process ended, so an application that switched models kept every one of them. unload(model) frees its weights, its cache and its GPU device at once, after any answer in progress; the next question on that model reloads it from the disk cache. Measured with brimkern serve on a Mac M4 (native engine), alternating Qwen 3 4B and Qwen 3.5 4B: before, the process held 12 GB with both loaded; now the previous model is unloaded at each switch, the GPU driver keeps about 2 MB after an unload, and the peak stays at 9.2–9.4 GB over four cycles. Up to about 4 GB of system memory can remain attached to the process after an unload: freed memory that the macOS allocator keeps and reuses at the next load.',
+            fr: 'Un modèle chargé restait en mémoire jusqu’à la fin de l’onglet ou du processus : une application qui changeait de modèle les gardait tous. unload(model) libère d’un coup ses poids, son cache et son device GPU, après une éventuelle réponse en cours ; la prochaine question sur ce modèle le recharge depuis le cache disque. Mesuré avec brimkern serve sur un Mac M4 (moteur natif), en alternant Qwen 3 4B et Qwen 3.5 4B : avant, le processus occupait 12 Go avec les deux chargés ; désormais le modèle précédent est déchargé à chaque changement, le pilote GPU garde environ 2 Mo après un déchargement, et le pic reste à 9,2–9,4 Go sur quatre cycles. Jusqu’à environ 4 Go de mémoire système peuvent rester attachés au processus après un déchargement : de la mémoire libérée que l’allocateur de macOS garde et réutilise au chargement suivant.',
+          },
+          {
+            en: 'ask() takes a temperature for one answer, so a server that receives one per request can serve several clients from one session.',
+            fr: 'ask() accepte une température pour une seule réponse : un serveur qui en reçoit une par requête peut servir plusieurs clients avec une seule session.',
+          },
+        ],
+      },
+    ],
+  },
+  {
     date: { en: 'December 13, 2026', fr: '13 décembre 2026' },
     tagline: {
       en: 'The CLI installs on Windows (beta) and answers on a real NVIDIA card, the site shows the install command for your system, SDK 0.8.7 and 0.8.9 fix what that card revealed, SDK 0.8.8 makes Bonsai 2.5 27B decode faster with its MTP layer, and SDK 0.8.9 rewrites its main kernel and makes decoding 2.8× faster on that NVIDIA card.',

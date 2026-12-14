@@ -41,7 +41,7 @@ export default function SdkDocClient() {
     { id: 'knowledge', label: t('Knowledge documents', 'Documents de connaissance') },
     { id: 'tools', label: t('Tools', 'Outils') },
     { id: 'sources', label: t('Sources of an answer', "Sources d'une réponse") },
-    { id: 'preload', label: 'preload(), status() & runtime()' },
+    { id: 'preload', label: 'preload(), status(), unload() & runtime()' },
     { id: 'engine', label: t('One engine per page', 'Un seul moteur par page') },
     { id: 'pinning', label: t('Versions & CDNs', 'Versions & CDN') },
     { id: 'server', label: t('Servers, licence, links', 'Serveur, licence, liens') },
@@ -227,6 +227,7 @@ const reply = await session.ask("A wine for oysters?", {
   onToken: (text) => output.textContent += text,  // streaming
   signal: controller.signal,                       // cancellable
   maxTokens: 2048,                                 // ${t('this answer only', 'pour cette réponse seulement')}
+  temperature: 0,                                  // ${t('this answer only', 'pour cette réponse seulement')}
 });
 
 session.history       // the Msg[] so far
@@ -366,7 +367,7 @@ widget.on('message', ({ sources }) => trace(sources));  // ${t('or without displ
         </P>
       </Section>
 
-      <Section id="preload" title="preload(), status() & runtime()">
+      <Section id="preload" title="preload(), status(), unload() & runtime()">
         <P>
           {t('preload() downloads the engine and the model ahead of the first question: call it on a hover, or on the pricing page before support opens. onProgress receives the phase and, during download, the bytes: enough for a real progress bar.',
              "preload() télécharge le moteur et le modèle avant la première question : appelez-le sur un survol, ou sur la page tarifs avant l'ouverture du support. onProgress reçoit la phase et, pendant le téléchargement, les octets : de quoi afficher une vraie barre de progression.")}
@@ -380,10 +381,16 @@ widget.on('message', ({ sources }) => trace(sources));  // ${t('or without displ
 status()  // 'unavailable' (${t('no WebGPU', 'pas de WebGPU')}) | 'idle' | 'loading' | 'ready' | 'error'
 
 // ${t('with speculative decoding: the drafter downloads with the model', 'avec le décodage spéculatif : le drafter se télécharge avec le modèle')}
-await preload({ model: 'lfm2.5-1.2b', speculative: true });`}</Code>
+await preload({ model: 'lfm2.5-1.2b', speculative: true });
+
+await unload('lfm2.5-1.2b')  // ${t('weights and GPU device freed; the next question reloads', 'poids et device GPU libérés ; la prochaine question recharge')}`}</Code>
         <P>
           {t('status() answers synchronously: use it to decide whether to show the widget at all on browsers without WebGPU. runtime() reports where inference actually runs — "worker", "main", or "pending" before anything has started — which is what you check when you passed worker: true and want to know whether the fallback kicked in (a host CSP that forbids blob: makes it fall back to the main thread, silently and on purpose: a widget must never stop working over an execution choice).',
              "status() répond de façon synchrone : utile pour décider d'afficher ou non le widget sur les navigateurs sans WebGPU. runtime() dit où l'inférence tourne réellement — « worker », « main », ou « pending » tant que rien n'a démarré — c'est ce qu'on vérifie après avoir passé worker: true pour savoir si le repli s'est déclenché (une CSP d'hôte qui interdit blob: fait retomber sur le thread principal, en silence et volontairement : un widget ne doit jamais cesser de fonctionner à cause d'un choix d'exécution).")}
+        </P>
+        <P>
+          {t('A loaded model stays in memory until the tab or the process ends. unload() frees its weights, its cache and its GPU device at once, after any answer in progress; an application that switches models calls it on the one it leaves, otherwise both stay in GPU memory. Sessions on that model keep working: their next question reloads it from the disk cache, without downloading again. It returns false when the model was not loaded.',
+             "Un modèle chargé reste en mémoire jusqu'à la fin de l'onglet ou du processus. unload() libère d'un coup ses poids, son cache et son device GPU, après une éventuelle réponse en cours ; une application qui change de modèle l'appelle sur celui qu'elle quitte, sinon les deux restent en mémoire GPU. Les sessions sur ce modèle restent utilisables : leur prochaine question le recharge depuis le cache disque, sans nouveau téléchargement. Elle rend false quand le modèle n'était pas chargé.")}
         </P>
       </Section>
 
@@ -399,11 +406,11 @@ await preload({ model: 'lfm2.5-1.2b', speculative: true });`}</Code>
           {t('Pin a version if you would rather the widget did not change under your feet:',
              'Épinglez une version si vous préférez que le widget ne change pas sous vos pieds :')}
         </P>
-        <Code lang="url">{`${SITE_URL}/sdk-0.8.10.js   ${t('instead of', 'au lieu de')}   ${SITE_URL}/sdk.js
+        <Code lang="url">{`${SITE_URL}/sdk-0.8.11.js   ${t('instead of', 'au lieu de')}   ${SITE_URL}/sdk.js
 
 <!-- ${t('or from the npm CDNs', 'ou depuis les CDN npm')} -->
-https://unpkg.com/brimkern@0.8.10/dist/brimkern.iife.js
-https://cdn.jsdelivr.net/npm/brimkern@0.8.10/dist/brimkern.iife.js`}</Code>
+https://unpkg.com/brimkern@0.8.11/dist/brimkern.iife.js
+https://cdn.jsdelivr.net/npm/brimkern@0.8.11/dist/brimkern.iife.js`}</Code>
       </Section>
 
       <Section id="server" title={t('Servers, licence, links', 'Serveur, licence, liens')}>

@@ -218,6 +218,9 @@ export interface AskOptions {
   // Plafond de tokens pour CE tour (défaut : celui de la session). Un agent écrit parfois un fichier
   // entier dans une réponse, une question simple n'a pas à réserver autant.
   maxTokens?: number;
+  // Température pour CE tour (défaut : celle de la session). Un serveur compatible OpenAI / Ollama
+  // reçoit la sienne à chaque requête et sert plusieurs clients sur une seule session.
+  temperature?: number;
 }
 
 // ── TRAÇABILITÉ ─────────────────────────────────────────────────────────────────────────────────
@@ -484,7 +487,7 @@ function createSession(cfg: SessionConfig = {}): BrimkernSession {
         // premier ask() téléchargeait 149 Mo sans qu'aucun callback ne puisse le dire.
         await b.preload(url, (phase, pr) => bus.emit('progress', phase, pr), { speculative: cfg.speculative });
         if (!annonce) { annonce = true; bus.emit('ready'); }
-        const req: TurnRequest = { url, history: envoye, system: promptOf.system(text), maxTokens: opts.maxTokens || maxTokens, temperature: temperature(), pinned: promptOf.pinned, repeatPenalty: cfg.repeatPenalty, reasoning: cfg.reasoning, speculative: cfg.speculative };
+        const req: TurnRequest = { url, history: envoye, system: promptOf.system(text), maxTokens: opts.maxTokens || maxTokens, temperature: opts.temperature ?? temperature(), pinned: promptOf.pinned, repeatPenalty: cfg.repeatPenalty, reasoning: cfg.reasoning, speculative: cfg.speculative };
         let acc = await b.turn(req, opts.onToken, opts.signal);
         if (opts.signal?.aborted) { history.pop(); return ''; } // tour annulé : l'historique reste propre
         // LE FILET. Sur un tour conversationnel, la consigne envoyée disait qu'aucune fiche n'était
@@ -1010,6 +1013,17 @@ export const status = (model?: string): 'unavailable' | 'idle' | 'loading' | 're
   return backendNow?.state(url) ?? 'idle';
 };
 
+/**
+ * Décharge un modèle : poids, cache et device GPU libérés. Un modèle chargé restait en mémoire
+ * jusqu'à la fermeture de l'onglet ou du processus ; une application qui passe d'un modèle à
+ * l'autre les empilait. Les sessions sur ce modèle restent utilisables : leur prochaine question
+ * le recharge (depuis le cache disque, sans retéléchargement). false : il n'était pas chargé.
+ */
+export const unload = async (model?: string): Promise<boolean> => {
+  if (!backendNow) return false;
+  return backendNow.unload(resolveModelUrl(model));
+};
+
 // La surface globale de la balise <script>. Conditionnée : importer le paquet côté serveur ne doit
 // RIEN faire, pas planter.
 if (typeof window !== 'undefined') {
@@ -1022,6 +1036,7 @@ if (typeof window !== 'undefined') {
     createLanguageModel,
     preload,
     status,
+    unload,
     runtime,
   };
 }

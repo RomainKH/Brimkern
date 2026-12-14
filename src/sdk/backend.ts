@@ -54,6 +54,8 @@ export interface EngineBackend {
 	/** Tours indépendants servis ENSEMBLE (même modèle, même maxTokens/température). Optionnel :
 	 *  absent (worker), la session les enchaîne avec turn(). */
 	turnBatch?(reqs: TurnRequest[]): Promise<string[]>;
+	/** Décharge un modèle (poids + device GPU) ; la prochaine demande le recharge. false : pas chargé. */
+	unload(url: string): Promise<boolean>;
 	/** Libère le worker s'il y en a un. Le backend local n'a rien à libérer (singleton de page). */
 	dispose(): void;
 	/** Pour le diagnostic et les bancs : où l'inférence tourne réellement. */

@@ -17,6 +17,7 @@ import type { TurnRequest } from './backend';
 type ToWorker =
 	| { type: 'preload'; id: number; url: string; speculative?: boolean }
 	| { type: 'state'; id: number; url: string }
+	| { type: 'unload'; id: number; url: string }
 	| { type: 'turn'; id: number; req: TurnRequest }
 	| { type: 'stop'; id: number };
 
@@ -36,6 +37,10 @@ self.onmessage = async (e: MessageEvent<ToWorker>) => {
 			// et une phase muette pendant ~150 Mo était le point de rebond n°1 du widget.
 			await backend.preload(m.url, (status, p) => post({ type: 'progress', id: m.id, status, progress: p }), { speculative: m.speculative });
 			post({ type: 'done', id: m.id });
+			return;
+		}
+		if (m.type === 'unload') {
+			post({ type: 'unloaded', id: m.id, ok: await backend.unload(m.url) });
 			return;
 		}
 		if (m.type === 'turn') {
