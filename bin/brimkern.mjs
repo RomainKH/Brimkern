@@ -1674,6 +1674,16 @@ function dawnBackendLabel() {
   return process.platform === 'darwin' ? 'Metal' : process.platform === 'win32' ? 'D3D12' : 'Vulkan';
 }
 
+// UNE instance Dawn par processus. Chaque init() en créait une et remplaçait navigator.gpu :
+// l'instance du modèle précédent, plus référencée, partait au ramasse-miettes avec ses devices
+// encore utilisés par le SDK (qui garde ses modèles en cache par URL). `brimkern serve`, passé de
+// coder à super-coder puis revenu à coder, mourait en SIGSEGV à la première génération.
+let dawnGpu = null;
+function sharedDawnGpu(create) {
+  if (!dawnGpu) dawnGpu = createDawnGpu(create);
+  return dawnGpu;
+}
+
 function createDawnGpu(create) {
   const gpu = create(dawnFlags());
   if (!gpu) return null;
@@ -1819,7 +1829,7 @@ class BrimkernNativeDawnEngine {
 
     const { create, globals } = await import('webgpu');
     Object.assign(globalThis, globals);
-    const gpu = createDawnGpu(create);
+    const gpu = sharedDawnGpu(create);
     try {
       Object.defineProperty(globalThis.navigator, 'gpu', { value: gpu, configurable: true, writable: true });
     } catch {
@@ -2659,7 +2669,7 @@ ${C.bold}${t('USAGE', 'UTILISATION')}${C.reset}
 ${use('brimkern [options] [prompt]')}
 ${use('brimkern chat                   ', t('Interactive REPL', 'Mode REPL interactif'))}
 ${use('brimkern mcp                    ', t('Model Context Protocol (MCP) stdio server for AI agents', 'Serveur stdio MCP (Model Context Protocol) pour agents IA'))}
-${use('brimkern serve [--port=11435]   ', t('Local OpenAI-compatible HTTP server (/v1/chat/completions)', 'Serveur HTTP local compatible OpenAI (/v1/chat/completions)'))}
+${use('brimkern serve [--port=11435]   ', t('Local HTTP server, OpenAI and Ollama APIs (/v1/chat/completions, /api/chat)', 'Serveur HTTP local, API OpenAI et Ollama (/v1/chat/completions, /api/chat)'))}
 ${use('brimkern models                 ', t('Lists the preset models', 'Liste les modèles pré-configurés'))}
 ${use('brimkern cache [clean [model]]  ', t('Inspects or cleans the on-disk model cache', 'Inspecte ou purge le cache disque des modèles'))}
 ${use('brimkern update                 ', t('Updates the CLI to the latest version', 'Met à jour la CLI vers la dernière version'))}
@@ -3894,18 +3904,23 @@ async function runOpenAiServer(initialOptions = {}) {
   async function getEngine(modelKey) {
     const resolved = resolveModelKey(modelKey || currentModelKey);
     if (engine && engine.requestedModel === resolved) return engine;
+    // Le moteur est construit AVANT de fermer l'ancien : un nom inconnu (« llama3.2 » d'un client
+    // Ollama) lève ici, et le modèle chargé continue de servir au lieu d'être déchargé pour rien.
+    const eng = await createCliEngine({
+      model: resolved,
+      maxTokens: MCP_MAX_TOKENS_CEILING,
+      // Sans `system`, createCliEngine ajoute le contexte du dossier courant (git, fichiers) : celui
+      // du SERVEUR, glissé dans la consigne de chaque client. Une API sert la consigne du preset seule.
+      system: PRESET_CLI_MODELS[resolved]?.defaultSystem || PRESET_CLI_MODELS.coder.defaultSystem,
+      raw: true,
+      native: initialOptions.native,
+      chromium: initialOptions.chromium,
+    });
     if (engine) {
       try { await engine.close(); } catch {}
       engine = null;
     }
     process.stderr.write(`[Brimkern serve] Loading model "${resolved}" on WebGPU...\n`);
-    const eng = await createCliEngine({
-      model: resolved,
-      maxTokens: MCP_MAX_TOKENS_CEILING,
-      raw: true,
-      native: initialOptions.native,
-      chromium: initialOptions.chromium,
-    });
     await eng.init();
     eng.requestedModel = resolved;
     engine = eng;
@@ -3914,21 +3929,84 @@ async function runOpenAiServer(initialOptions = {}) {
     return eng;
   }
 
-  function formatOpenAiMessages(messages) {
-    const parts = [];
+  // Une conversation de client (OpenAI ou Ollama) → consigne, historique, dernier message. Avant
+  // (jusqu'au 2026-12-14), tout était aplati en UN message utilisateur, la consigne du client en
+  // « [System] » dans le texte : le modèle ne la lisait pas comme une consigne, et chaque requête
+  // repartait de zéro (aucun préfixe commun avec le cache).
+  function splitChat(messages) {
+    const textOf = (c) => (typeof c === 'string'
+      ? c
+      : Array.isArray(c) ? c.map((p) => (p?.type === 'text' ? p.text || '' : '')).join('') : '');
+    const system = [];
+    const turns = [];
     for (const m of messages) {
-      const text = typeof m?.content === 'string'
-        ? m.content
-        : Array.isArray(m?.content)
-          ? m.content.map((p) => (p?.type === 'text' ? p.text || '' : '')).join('')
-          : '';
-      if (!text.trim()) continue;
-      if (m.role === 'system') parts.push(`[System]\n${text.trim()}`);
-      else if (m.role === 'assistant') parts.push(`[Assistant]\n${text.trim()}`);
-      else parts.push(text.trim());
+      const text = textOf(m?.content).trim();
+      if (!text) continue;
+      if (m.role === 'system' || m.role === 'developer') system.push(text);
+      else if (m.role === 'assistant') turns.push({ role: 'assistant', content: text });
+      else if (m.role === 'tool') turns.push({ role: 'user', content: `Tool result:\n${text}` });
+      else turns.push({ role: 'user', content: text });
     }
-    return parts.join('\n\n');
+    const last = turns.pop();
+    return { system: system.join('\n\n'), history: turns, last };
   }
+
+  // Le tour lui-même, commun aux deux API. La réflexion part dans `onDelta({ thinking })`, jamais
+  // dans la réponse (le flux envoyait le <think></think> vide de Qwen 3 tel quel).
+  async function runChat(eng, { system, history, prompt, think = 'auto' }, { limit, signal, onDelta }) {
+    const suffix = thinkSuffixFor(eng.modelKey, think);
+    // La consigne du client remplace celle du preset, garde-fous compris : c'est la sienne.
+    await eng.setSystem(system || eng.systemPrompt, { guardrails: !system });
+    // Le suffixe sur CHAQUE tour utilisateur, comme la CLI les a envoyés : le prompt rendu est alors
+    // le prolongement exact du précédent et le cache KV le reprend.
+    await eng.setHistory(history.map((m) => (m.role === 'user' ? { ...m, content: m.content + suffix } : m)));
+    let answer = '';
+    let thinking = '';
+    let count = 0;
+    let started = false;
+    let thinkSent = false;
+    const filter = new ThinkStreamFilter({
+      onToken: (tok, isThink) => {
+        // Le bloc VIDE de Qwen 3 en /no_think (« \n\n ») n'est pas une réflexion : rien n'en part.
+        if (isThink) {
+          thinking += tok;
+          if (onDelta && thinking.trim()) { onDelta({ thinking: thinkSent ? tok : thinking.replace(/^\s+/, '') }); thinkSent = true; }
+          return;
+        }
+        if (!started) {
+          tok = tok.replace(/^\s+/, '');
+          if (!tok) return;
+          started = true;
+        }
+        answer += tok;
+        if (onDelta) onDelta({ content: tok });
+      },
+    });
+    const t0 = performance.now();
+    const out = await eng.ask(prompt + suffix, {
+      signal,
+      maxTokens: limit,
+      onToken: (delta) => { count++; filter.feed(delta); },
+    });
+    filter.flush();
+    return {
+      answer: answer.trimEnd(),
+      thinking: thinking.trim(),
+      count,
+      reason: count >= limit ? 'length' : 'stop',
+      elapsedMs: performance.now() - t0,
+      firstTokenMs: out.firstTokenMs || 0,
+    };
+  }
+
+  // « coder:latest » (les clients Ollama ajoutent l'étiquette) → « coder ».
+  const modelOf = (name) => String(name || '').replace(/:latest$/, '') || currentModelKey;
+  const thinkOf = (v) => (v === true || v === 'high' || v === 'medium' ? 'deep' : v === false ? 'off' : 'auto');
+  const sizeBytes = (m) => Math.round(Number.parseFloat(String(m?.size || '0').replace(',', '.')) * 1e9) || 0;
+  const modelDetails = (key) => {
+    const m = PRESET_CLI_MODELS[key];
+    return { format: m?.format || (String(key).endsWith('.gguf') ? 'gguf' : 'brik'), family: '', families: null, parameter_size: '', quantization_level: m?.formatLabel || '' };
+  };
 
   function sendJson(res, status, body) {
     const payload = JSON.stringify(body);
@@ -3939,6 +4017,165 @@ async function runOpenAiServer(initialOptions = {}) {
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     });
     res.end(payload);
+  }
+
+  function readBody(req, res, onBody) {
+    let rawBody = '';
+    let tooBig = false;
+    req.on('data', (chunk) => {
+      rawBody += chunk;
+      if (rawBody.length > 4 * 1024 * 1024) tooBig = true;
+    });
+    req.on('end', () => {
+      if (tooBig) return sendJson(res, 413, { error: { message: 'Request body too large', type: 'invalid_request_error' } });
+      let body;
+      try { body = JSON.parse(rawBody || '{}'); } catch {
+        return sendJson(res, 400, { error: { message: 'Invalid JSON body', type: 'invalid_request_error' } });
+      }
+      onBody(body);
+    });
+  }
+
+  // Une requête à la fois (un seul moteur GPU). L'annulation suit la RÉPONSE : `req` émet « close »
+  // dès son corps lu, ce qui annulait ou n'annulait rien selon l'ordre des événements.
+  function enqueue(res, work) {
+    const ac = new AbortController();
+    res.on('close', () => { if (!res.writableFinished) ac.abort(); });
+    queue = queue.then(() => work(ac.signal)).catch((e) => {
+      const msg = String(e?.message || e);
+      const status = /Unknown model|Modèle inconnu|not found|introuvable/i.test(msg) ? 404 : 500;
+      if (!res.headersSent) sendJson(res, status, { error: { message: msg, type: status === 404 ? 'not_found_error' : 'server_error' } });
+      else if (!res.writableEnded) res.end();
+    });
+  }
+
+  // ── OpenAI : /v1/chat/completions ──
+  function openAiChat(req, res, body) {
+    if (!Array.isArray(body.messages) || body.messages.length === 0) {
+      return sendJson(res, 400, { error: { message: 'Missing non-empty "messages" array', type: 'invalid_request_error' } });
+    }
+    const chat = splitChat(body.messages);
+    if (!chat.last || chat.last.role !== 'user') {
+      return sendJson(res, 400, { error: { message: 'The last message must be a user message with text content', type: 'invalid_request_error' } });
+    }
+    const reqModel = modelOf(body.model);
+    const limit = Math.min(Math.max(1, Number.parseInt(body.max_completion_tokens ?? body.max_tokens, 10) || MCP_DEFAULT_MAX_TOKENS), MCP_MAX_TOKENS_CEILING);
+    const stream = !!body.stream;
+    const id = `chatcmpl-bk-${Date.now().toString(36)}`;
+    const created = Math.floor(Date.now() / 1000);
+    const think = body.reasoning_effort ? thinkOf(body.reasoning_effort) : 'auto';
+    enqueue(res, async (signal) => {
+      const eng = await getEngine(reqModel);
+      const model = eng.requestedModel || reqModel;
+      const chunk = (delta, finish = null) => `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+      if (stream) {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          'Connection': 'keep-alive',
+          'Access-Control-Allow-Origin': '*',
+        });
+        res.write(chunk({ role: 'assistant', content: '' }));
+      }
+      const r = await runChat(eng, { ...chat, prompt: chat.last.content, think }, {
+        limit,
+        signal,
+        onDelta: stream ? (d) => {
+          if (res.writableEnded) return;
+          res.write(chunk(d.thinking ? { reasoning_content: d.thinking } : { content: d.content }));
+        } : null,
+      });
+      const promptTokens = approxTokens(JSON.stringify(body.messages).length);
+      const usage = { prompt_tokens: promptTokens, completion_tokens: r.count, total_tokens: promptTokens + r.count };
+      if (stream) {
+        if (!res.writableEnded) {
+          res.write(chunk({}, r.reason));
+          res.write('data: [DONE]\n\n');
+          res.end();
+        }
+        return;
+      }
+      const message = { role: 'assistant', content: r.answer };
+      if (r.thinking) message.reasoning_content = r.thinking;
+      sendJson(res, 200, { id, object: 'chat.completion', created, model, choices: [{ index: 0, message, finish_reason: r.reason }], usage });
+    });
+  }
+
+  // ── Ollama : /api/chat et /api/generate ──
+  // Même forme que l'API d'Ollama (flux NDJSON par défaut, `stream: false` pour une seule réponse) :
+  // un client écrit pour Ollama (Open WebUI, Continue, Zed, la bibliothèque `ollama`) parle à
+  // Brimkern en changeant le port. Durées en nanosecondes, comme Ollama.
+  function ollamaTurn(req, res, body, kind) {
+    let chat;
+    if (kind === 'chat') {
+      if (!Array.isArray(body.messages)) return sendJson(res, 400, { error: 'missing "messages"' });
+      chat = splitChat(body.messages);
+    } else {
+      const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+      chat = { system: typeof body.system === 'string' ? body.system.trim() : '', history: [], last: prompt ? { role: 'user', content: prompt } : undefined };
+    }
+    const reqModel = modelOf(body.model);
+    const stream = body.stream !== false;
+    const limit = Math.min(Math.max(1, Number.parseInt(body.options?.num_predict, 10) || MCP_DEFAULT_MAX_TOKENS), MCP_MAX_TOKENS_CEILING);
+    const think = thinkOf(body.think);
+    enqueue(res, async (signal) => {
+      const t0 = performance.now();
+      const wasLoaded = !!engine && engine.requestedModel === resolveModelKey(reqModel);
+      const eng = await getEngine(reqModel);
+      const loadNs = wasLoaded ? 0 : Math.round((performance.now() - t0) * 1e6);
+      const model = `${eng.requestedModel || reqModel}:latest`;
+      const at = () => new Date().toISOString();
+      // Requête sans message : Ollama charge le modèle et rend la main (préchargement des clients).
+      if (!chat.last || chat.last.role !== 'user') {
+        const done = { model, created_at: at(), done: true, done_reason: 'load' };
+        if (kind === 'chat') done.message = { role: 'assistant', content: '' };
+        else done.response = '';
+        return sendJson(res, 200, done);
+      }
+      const piece = (d) => (kind === 'chat'
+        ? { model, created_at: at(), message: { role: 'assistant', content: d.content || '', ...(d.thinking ? { thinking: d.thinking } : {}) }, done: false }
+        : { model, created_at: at(), response: d.content || '', ...(d.thinking ? { thinking: d.thinking } : {}), done: false });
+      if (stream) {
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Access-Control-Allow-Origin': '*' });
+      }
+      const r = await runChat(eng, { ...chat, prompt: chat.last.content, think }, {
+        limit,
+        signal,
+        onDelta: stream ? (d) => { if (!res.writableEnded) res.write(`${JSON.stringify(piece(d))}\n`); } : null,
+      });
+      const evalNs = Math.round(Math.max(0, r.elapsedMs - r.firstTokenMs) * 1e6);
+      const stats = {
+        done: true,
+        done_reason: r.reason,
+        total_duration: Math.round((performance.now() - t0) * 1e6),
+        load_duration: loadNs,
+        prompt_eval_count: approxTokens(JSON.stringify(kind === 'chat' ? body.messages : [chat.system, chat.last.content]).length),
+        prompt_eval_duration: Math.round(r.firstTokenMs * 1e6),
+        eval_count: r.count,
+        eval_duration: evalNs,
+      };
+      if (stream) {
+        if (!res.writableEnded) {
+          const end = kind === 'chat' ? { model, created_at: at(), message: { role: 'assistant', content: '' }, ...stats } : { model, created_at: at(), response: '', ...stats };
+          res.write(`${JSON.stringify(end)}\n`);
+          res.end();
+        }
+        return;
+      }
+      const full = kind === 'chat'
+        ? { model, created_at: at(), message: { role: 'assistant', content: r.answer, ...(r.thinking ? { thinking: r.thinking } : {}) }, ...stats }
+        : { model, created_at: at(), response: r.answer, ...(r.thinking ? { thinking: r.thinking } : {}), ...stats };
+      sendJson(res, 200, full);
+    });
+  }
+
+  // Les presets qui tiennent sur cette machine (Ollama ne liste que ce qu'on peut lancer), plus le
+  // modèle chargé s'il vient d'ailleurs (Hub, fichier).
+  function ollamaTags() {
+    const keys = Object.keys(PRESET_CLI_MODELS).filter((k) => !modelFit(k));
+    if (engine && !keys.includes(engine.requestedModel)) keys.push(engine.requestedModel);
+    const modified = new Date().toISOString();
+    return keys.map((k) => ({ name: `${k}:latest`, model: `${k}:latest`, modified_at: modified, size: sizeBytes(PRESET_CLI_MODELS[k]), digest: '', details: modelDetails(k) }));
   }
 
   const server = createServer((req, res) => {
@@ -3952,7 +4189,8 @@ async function runOpenAiServer(initialOptions = {}) {
       res.end();
       return;
     }
-    if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/')) {
+    const get = req.method === 'GET' || req.method === 'HEAD';
+    if (get && (url.pathname === '/health' || url.pathname === '/')) {
       return sendJson(res, 200, {
         ok: true,
         service: 'brimkern',
@@ -3962,7 +4200,7 @@ async function runOpenAiServer(initialOptions = {}) {
         backend: engine ? (engine.gpuBackend || 'WebGPU') : null,
       });
     }
-    if (req.method === 'GET' && url.pathname === '/v1/models') {
+    if (get && url.pathname === '/v1/models') {
       const now = Math.floor(Date.now() / 1000);
       const data = Object.entries(PRESET_CLI_MODELS).map(([id, m]) => ({
         id,
@@ -3973,104 +4211,30 @@ async function runOpenAiServer(initialOptions = {}) {
       }));
       return sendJson(res, 200, { object: 'list', data });
     }
-    if (req.method === 'POST' && url.pathname === '/v1/chat/completions') {
-      let rawBody = '';
-      let tooBig = false;
-      req.on('data', (chunk) => {
-        rawBody += chunk;
-        if (rawBody.length > 4 * 1024 * 1024) tooBig = true;
-      });
-      req.on('end', () => {
-        if (tooBig) return sendJson(res, 413, { error: { message: 'Request body too large', type: 'invalid_request_error' } });
-        let body;
-        try { body = JSON.parse(rawBody || '{}'); } catch {
-          return sendJson(res, 400, { error: { message: 'Invalid JSON body', type: 'invalid_request_error' } });
-        }
-        if (!Array.isArray(body.messages) || body.messages.length === 0) {
-          return sendJson(res, 400, { error: { message: 'Missing non-empty "messages" array', type: 'invalid_request_error' } });
-        }
-        const prompt = formatOpenAiMessages(body.messages);
-        if (!prompt) {
-          return sendJson(res, 400, { error: { message: 'Messages contain no text content', type: 'invalid_request_error' } });
-        }
-        const reqModel = body.model || currentModelKey;
-        const limit = Math.min(Math.max(1, Number.parseInt(body.max_tokens, 10) || MCP_DEFAULT_MAX_TOKENS), MCP_MAX_TOKENS_CEILING);
-        const stream = !!body.stream;
-        const id = `chatcmpl-bk-${Date.now().toString(36)}`;
-        const created = Math.floor(Date.now() / 1000);
-
-        queue = queue.then(async () => {
-          const eng = await getEngine(reqModel);
-          await eng.reset();
-          const ac = new AbortController();
-          req.on('close', () => { if (!res.writableEnded) ac.abort(); });
-          const composed = prompt + thinkSuffixFor(eng.modelKey, 'auto');
-          let acc = '';
-          let tokens = 0;
-
-          if (stream) {
-            res.writeHead(200, {
-              'Content-Type': 'text/event-stream; charset=utf-8',
-              'Cache-Control': 'no-cache',
-              'Connection': 'keep-alive',
-              'Access-Control-Allow-Origin': '*',
-            });
-            let sentRole = false;
-            await eng.ask(composed, {
-              signal: ac.signal,
-              onToken: (delta) => {
-                acc += delta;
-                tokens++;
-                const chunk = {
-                  id,
-                  object: 'chat.completion.chunk',
-                  created,
-                  model: eng.requestedModel || reqModel,
-                  choices: [{ index: 0, delta: sentRole ? { content: delta } : { role: 'assistant', content: delta }, finish_reason: null }],
-                };
-                sentRole = true;
-                if (!res.writableEnded) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-                if (tokens >= limit && !ac.signal.aborted) ac.abort();
-              },
-            });
-            if (!res.writableEnded) {
-              const endChunk = {
-                id,
-                object: 'chat.completion.chunk',
-                created,
-                model: eng.requestedModel || reqModel,
-                choices: [{ index: 0, delta: {}, finish_reason: tokens >= limit ? 'length' : 'stop' }],
-              };
-              res.write(`data: ${JSON.stringify(endChunk)}\n\n`);
-              res.write('data: [DONE]\n\n');
-              res.end();
-            }
-          } else {
-            const out = await eng.ask(composed, {
-              signal: ac.signal,
-              onToken: (delta) => {
-                acc += delta;
-                tokens++;
-                if (tokens >= limit && !ac.signal.aborted) ac.abort();
-              },
-            });
-            const text = stripThink(out.text || acc);
-            sendJson(res, 200, {
-              id,
-              object: 'chat.completion',
-              created,
-              model: eng.requestedModel || reqModel,
-              choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: tokens >= limit ? 'length' : 'stop' }],
-              usage: { prompt_tokens: Math.ceil(composed.length / 4), completion_tokens: tokens, total_tokens: Math.ceil(composed.length / 4) + tokens },
-            });
-          }
-        }).catch((e) => {
-          if (!res.headersSent) sendJson(res, 500, { error: { message: String(e?.message || e), type: 'server_error' } });
-          else if (!res.writableEnded) res.end();
+    if (get && url.pathname === '/api/version') return sendJson(res, 200, { version: CLI_VERSION });
+    if (get && url.pathname === '/api/tags') return sendJson(res, 200, { models: ollamaTags() });
+    if (get && url.pathname === '/api/ps') {
+      const k = engine?.requestedModel;
+      return sendJson(res, 200, { models: k ? [{ name: `${k}:latest`, model: `${k}:latest`, size: sizeBytes(PRESET_CLI_MODELS[k]), digest: '', details: modelDetails(k), expires_at: '2318-01-01T00:00:00Z', size_vram: sizeBytes(PRESET_CLI_MODELS[k]) }] : [] });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/show') {
+      return readBody(req, res, (body) => {
+        const k = resolveModelKey(modelOf(body.model || body.name));
+        const m = PRESET_CLI_MODELS[k];
+        if (!m && engine?.requestedModel !== k) return sendJson(res, 404, { error: `model "${k}" not found` });
+        sendJson(res, 200, {
+          modelfile: '',
+          parameters: '',
+          template: '',
+          details: modelDetails(k),
+          model_info: {},
+          capabilities: m?.opensThink || m?.qwen3Think ? ['completion', 'thinking'] : ['completion'],
         });
       });
-      return;
     }
+    if (req.method === 'POST' && url.pathname === '/v1/chat/completions') return readBody(req, res, (body) => openAiChat(req, res, body));
+    if (req.method === 'POST' && url.pathname === '/api/chat') return readBody(req, res, (body) => ollamaTurn(req, res, body, 'chat'));
+    if (req.method === 'POST' && url.pathname === '/api/generate') return readBody(req, res, (body) => ollamaTurn(req, res, body, 'generate'));
     sendJson(res, 404, { error: { message: `Unknown route: ${req.method} ${url.pathname}`, type: 'invalid_request_error' } });
   });
 
@@ -4080,7 +4244,7 @@ async function runOpenAiServer(initialOptions = {}) {
   });
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : requestedPort;
-  process.stdout.write(`Brimkern OpenAI-compatible server listening on http://${host}:${actualPort}/v1 (model: ${currentModelKey})\n`);
+  process.stdout.write(`Brimkern server listening on http://${host}:${actualPort} — OpenAI /v1/chat/completions, Ollama /api/chat (model: ${currentModelKey})\n`);
 
   const shutdown = async () => {
     server.close();
