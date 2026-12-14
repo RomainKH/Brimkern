@@ -113,7 +113,15 @@ export class TransformerWebModel {
         return { sid: prev.sid, pastLen: L, fed };
       }
     }
-    console.info(`[kv] prefill complet (${promptTokens.length} tokens)${KV_REUSE_ON ? '' : ' [?kvreuse=0]'}`);
+    // Un tour qui aurait dû reprendre le cache dit où son prompt s'écarte de ce qui a été lu.
+    let why = '';
+    if (KV_REUSE_ON && prev?.fed.length) {
+      let L = 0;
+      while (L < prev.fed.length && L < promptTokens.length && prev.fed[L] === promptTokens[L]) L++;
+      const around = (t: number[]) => JSON.stringify(this.tok.decode(t.slice(Math.max(0, L - 6), L + 10)));
+      why = ` — préfixe commun ${L}/${prev.fed.length}, lu ${around(prev.fed)} ≠ nouveau ${around(promptTokens)}`;
+    }
+    console.info(`[kv] prefill complet (${promptTokens.length} tokens)${KV_REUSE_ON ? '' : ' [?kvreuse=0]'}${why}`);
     this.model.reset();
     const sid = `sdk-gen-${++kvSessionSeq}`;
     const fed: number[] = [];

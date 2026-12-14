@@ -67,6 +67,12 @@ export function stripReasoning(s: string): string {
 const ARCHS_A_REFLEXION = new Set<string>(['qwen3', 'qwen35', 'spark', 'k2h', 'minicpm', 'lfm3']);
 export function sansReflexion<M extends { role: string; content: string }>(msgs: M[], arch: string): M[] {
   if (!ARCHS_A_REFLEXION.has(arch)) return msgs;
+  // Qwen 3.5 / MiniCPM5 : formatPrompt retire le suffixe de CHAQUE message et rend la réponse qui suit
+  // avec le bloc vide préremplie à sa génération — marquer tous les tours rend l'historique tel qu'il a
+  // été lu, donc réutilisable par l'état récurrent (le texte utilisateur rendu, lui, ne change pas).
+  if (arch === 'qwen35' || arch === 'minicpm') {
+    return msgs.map((m) => m.role === 'user' && !/\/no_think\s*$/.test(m.content) ? { ...m, content: `${m.content} /no_think` } : m);
+  }
   const i = msgs.length - 1;
   if (i < 0 || msgs[i].role !== 'user' || /\/no_think\s*$/.test(msgs[i].content)) return msgs;
   return [...msgs.slice(0, i), { ...msgs[i], content: `${msgs[i].content} /no_think` }];
@@ -196,6 +202,21 @@ export function formatPrompt(chatMsgs: { role: string; content: string }[], arch
     if ((archType === 'qwen35' || archType === 'minicpm') && chatMsgs.length && chatMsgs[chatMsgs.length - 1].role === 'user' && /\s*\/no_think\s*$/.test(chatMsgs[chatMsgs.length - 1].content)) {
       q35Think = false;
       chatMsgs = [...chatMsgs.slice(0, -1), { ...chatMsgs[chatMsgs.length - 1], content: chatMsgs[chatMsgs.length - 1].content.replace(/\s*\/no_think\s*$/, '') }];
+    }
+    // Tours PASSÉS rendus comme ils ont été générés (2026-12-14) : leur « /no_think » final avait été
+    // retiré ci-dessus et traduit en bloc vide prérempli, que la réponse stockée ne contient pas. Rendus
+    // tels quels, le prompt suivant divergeait dès le 1er message utilisateur et l'état récurrent de
+    // Qwen 3.5 ne se reprenait jamais : chaque tour du chat relisait toute la conversation.
+    if (archType === 'qwen35' || archType === 'minicpm') {
+      let emptyThink = false;
+      chatMsgs = chatMsgs.map((m) => {
+        if (m.role === 'user') {
+          emptyThink = /\s*\/no_think\s*$/.test(m.content);
+          return emptyThink ? { ...m, content: m.content.replace(/\s*\/no_think\s*$/, '') } : m;
+        }
+        if (m.role === 'assistant' && emptyThink && !m.content.startsWith('<think>')) return { ...m, content: `<think>\n\n</think>\n\n${m.content}` };
+        return m;
+      });
     }
     // MiniCPM5 : son gabarit écrit « <s> » en tête et son GGUF ne l'ajoute PAS à l'encodage
     // (add_bos absent) — sans lui, llama.cpp comme nous produisent « You have a **** size… ».
