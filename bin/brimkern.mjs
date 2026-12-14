@@ -1825,7 +1825,9 @@ class BrimkernNativeDawnEngine {
     } catch {
       globalThis.navigator = { gpu };
     }
-    globalThis.location = globalThis.location || { search: '' };
+    // BRIMKERN_FLAGS ('?mtp=0&kvreuse=0') : les commutateurs d'URL du moteur, comme le moteur navigateur
+    // (lus par urlFlag ; le SDK est importé APRÈS, ses lectures au chargement les voient).
+    globalThis.location = globalThis.location || { search: process.env.BRIMKERN_FLAGS || '' };
 
     let targetUrl = this.modelUrl;
     if (this.localBrikFile) {

@@ -568,6 +568,17 @@ export class Qwen35Model extends GraphModel<null> {
 		return [r0, r1];
 	}
 
+	// Fin de génération : hLast ← ligne `row` de la dernière vérification (0 = y, 1 = d), l'état
+	// caché du dernier token passé au tronc. Un prefill qui reprend à la position suivante (cache KV
+	// réutilisé, engineCore.generateSpeculative) donne alors au MTP la bonne entrée ; sans ce recalage
+	// il garderait celle de la fin du prompt précédent (brouillons faux, texte juste mais plus lent).
+	specSettle(row: number): void {
+		const d = this.manifest.config.d;
+		const enc = this.engine.device.createCommandEncoder();
+		enc.copyBufferToBuffer(this.hVerify, row * d * 4, this.hLast, 0, d * 4);
+		this.engine.device.queue.submit([enc.finish()]);
+	}
+
 	// Proposition refusée : les couches récurrentes repartent de l'état d'après y.
 	specRollback(): void {
 		const enc = this.engine.device.createCommandEncoder();

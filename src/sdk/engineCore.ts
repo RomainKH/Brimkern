@@ -399,17 +399,24 @@ export class TransformerWebModel {
     stop: (() => boolean) | undefined,
     o: { sid: string; penalty: number; temp: number; topK: number; sample: boolean; window: number },
   ): Promise<string> {
-    this.model.reset();
     const promptTokens = this.tok.encode(prompt);
     if (!promptTokens.length) return '';
+    // Réutilisation du cache KV, comme generateResident (2026-12-14) : sans elle, chaque étape de
+    // l'agent sur Bonsai 27B repréremplissait tout l'historique (premier token de l'étape 2 : 229 s
+    // pour 7,5 k caractères). Le tronc est récurrent : planKvReuse n'accepte que la continuation
+    // exacte de `fed`, d'où le suivi des tokens réellement passés dans le tronc ci-dessous (y et d
+    // à chaque vérification, d annulé par specRollback quand il est refusé), et specSettle à la fin
+    // (hLast = l'état caché du dernier d'entre eux, l'entrée du MTP quand le prefill reprendra).
+    const { sid, pastLen, fed } = this.planKvReuse(promptTokens);
     const draw = (r: { ids: Uint32Array; vals: Float32Array }) => sampleFromTopK(r.ids, r.vals, { temperature: o.sample ? o.temp : 0, topK: o.topK });
     const PREFILL_CHUNK = 256;
     let pre: { ids: Uint32Array; vals: Float32Array } | null = null;
-    for (let i = 0; i < promptTokens.length; i += PREFILL_CHUNK) {
+    for (let i = pastLen; i < promptTokens.length; i += PREFILL_CHUNK) {
       if (stop?.()) return '';
       const chunk = promptTokens.slice(i, i + PREFILL_CHUNK);
       const isLast = i + PREFILL_CHUNK >= promptTokens.length;
-      pre = await m.specPrefill(chunk, i, o.sid, isLast ? promptTokens.slice(-o.window) : [], isLast ? o.penalty : 1.0);
+      pre = await m.specPrefill(chunk, i, sid, isLast ? promptTokens.slice(-o.window) : [], isLast ? o.penalty : 1.0);
+      for (const id of chunk) fed.push(id);
     }
     let y = draw(pre!);
     if (!Number.isInteger(y) || y < 0 || this.stops.has(y)) return '';
@@ -427,15 +434,21 @@ export class TransformerWebModel {
     let P = promptTokens.length;
     let d = await m.specDraft([y], P, 'last');
     const stats = { drafts: 0, accepted: 0 };
+    let settle = -1; // ligne de la dernière vérification qui porte l'état du dernier token passé au tronc
     while (out.length < maxTokens && !stop?.()) {
       const recent0 = [...counts.keys()];
       const recent1 = counts.has(d) ? recent0 : [...recent0, d];
-      const [r0, r1] = await m.specVerify(y, d, P, o.sid, recent0, recent1, o.penalty);
+      const [r0, r1] = await m.specVerify(y, d, P, sid, recent0, recent1, o.penalty);
       stats.drafts++;
       const z1 = draw(r0);
-      if (!Number.isInteger(z1) || z1 < 0 || this.stops.has(z1)) break;
+      if (!Number.isInteger(z1) || z1 < 0 || this.stops.has(z1)) {
+        // Fin dès la 1re position : d n'est pas gardé, le tronc repart de l'état d'après y.
+        m.specRollback(); fed.push(y); settle = 0;
+        break;
+      }
       if (z1 === d) {
         stats.accepted++;
+        fed.push(y, d); settle = 1;
         push(d);
         if (out.length >= maxTokens || stop?.()) break;
         const z2 = draw(r1);
@@ -444,12 +457,13 @@ export class TransformerWebModel {
         d = await m.specDraft([z1, z2], P + 1, 'verify');
         y = z2; P += 2;
       } else {
-        m.specRollback();
+        m.specRollback(); fed.push(y); settle = 0;
         push(z1);
         d = await m.specDraft([z1], P + 1, 'verify0');
         y = z1; P += 1;
       }
     }
+    if (settle >= 0) m.specSettle(settle);
     this.lastSpecStats = stats;
     return this.tok.decode(out);
   }
@@ -465,6 +479,7 @@ interface SpeculativeModel {
   specDraft(tokens: number[], pos0: number, from: 'last' | 'verify0' | 'verify'): Promise<number>;
   specVerify(y: number, draft: number, P: number, sid: string, recent0: number[], recent1: number[], penalty: number): Promise<[{ ids: Uint32Array; vals: Float32Array }, { ids: Uint32Array; vals: Float32Array }]>;
   specRollback(): void;
+  specSettle(row: number): void;
 }
 
 // Les classes pures partagent le même contrat (load/residentAvailable/generate/generateResident).
