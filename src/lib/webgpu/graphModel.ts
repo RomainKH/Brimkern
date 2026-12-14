@@ -213,6 +213,9 @@ export abstract class GraphModel<Extra> extends CustomWebModel {
 		super.reset();
 	}
 
+	// Ces graphes tiennent leur propre cache KV (et leur état récurrent) : c'est SA session qui compte.
+	override kvLiveSession(): string { return this.visionSegments.length ? '' : this.kvSession; }
+
 	// Les couches + la norme finale ; rend la dernière ligne normée ([d], sur le GPU).
 	protected abstract recordForward(enc: Gpu, trash: Gpu[], embeds: Float32Array, extra: Extra, T: number, pastLen: number): Gpu;
 	protected abstract prepareInputs(tokens: number[]): Promise<Extra>;

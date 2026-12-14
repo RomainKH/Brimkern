@@ -7,6 +7,7 @@
 // worker) — le moteur était donc DÉJÀ compatible worker, ce qui manquait n'était qu'une frontière.
 
 import { WebGpuEngine } from '../lib/webgpu/kernels';
+import { urlFlag } from '../lib/webgpu/urlFlags';
 import { formatProfile } from '../lib/webgpu/gpuProfile';
 import { Lfm2Model } from '../lib/webgpu/lfm2Model';
 import { RwkvModel } from '../lib/webgpu/rwkvModel';
@@ -61,6 +62,10 @@ function inferArchType(manifest: { arch?: string; metadata?: Record<string, unkn
   return 'qwen';
 }
 
+// Réutilisation du préfixe KV entre générations (cf. TransformerWebModel.planKvReuse).
+const KV_REUSE_ON = urlFlag('kvreuse') !== '0';
+let kvSessionSeq = 0;
+
 // ── Modèle Transformer WebGPU (Qwen 2.5, Qwen Coder, Llama, Gemma, etc.) ─────────
 export class TransformerWebModel {
   readonly arch: ArchType;
@@ -82,6 +87,39 @@ export class TransformerWebModel {
 
   private dsparkLoad: Promise<DsparkSpec | null> | null = null;
   dspark: DsparkSpec | null = null;
+
+  // ── Réutilisation du cache KV entre deux générations (2026-12-13) ──────────────────────────
+  // Même règle que le chat du site (src/app/chatTurn.ts, planKvReuse) : au tour N, le prompt =
+  // tours précédents (déjà en cache) + nouveau tour, et seul ce qui suit le PRÉFIXE COMMUN est
+  // prérempli. Sans elle, chaque tour repartait de zéro : la CLI payait 49 s puis 219 s de prefill
+  // au 2e et au 3e message d'une session à fichiers (Qwen3 4B, M4). `fed` = les tokens écrits dans
+  // le cache, dans l'ordre (prompt puis tokens décodés) ; ≥ 1 token reste à préremplir pour les
+  // logits. État récurrent (Qwen 3.5) : il a absorbé TOUT `fed` et ne se rembobine pas — seule une
+  // continuation exacte se reprend. `?kvreuse=0` coupe (le bras témoin), comme sur le site.
+  private kvFed: { sid: string; fed: number[] } | null = null;
+
+  private planKvReuse(promptTokens: number[]): { sid: string; pastLen: number; fed: number[] } {
+    const prev = this.kvFed;
+    this.kvFed = null;
+    if (KV_REUSE_ON && prev && prev.fed.length > 0 && this.model.kvLiveSession() === prev.sid) {
+      const nMax = Math.min(prev.fed.length, promptTokens.length - 1);
+      let L = 0;
+      while (L < nMax && prev.fed[L] === promptTokens[L]) L++;
+      const rewindable = !(this.model as unknown as { recurrentState?: boolean }).recurrentState;
+      if (L > 0 && (rewindable || L === prev.fed.length)) {
+        const fed = prev.fed.slice(0, L);
+        this.kvFed = { sid: prev.sid, fed };
+        console.info(`[kv] préfixe réutilisé : ${L}/${promptTokens.length} tokens déjà en cache`);
+        return { sid: prev.sid, pastLen: L, fed };
+      }
+    }
+    console.info(`[kv] prefill complet (${promptTokens.length} tokens)${KV_REUSE_ON ? '' : ' [?kvreuse=0]'}`);
+    this.model.reset();
+    const sid = `sdk-gen-${++kvSessionSeq}`;
+    const fed: number[] = [];
+    this.kvFed = { sid, fed };
+    return { sid, pastLen: 0, fed };
+  }
 
   /** Monte le drafter DSpark (une seule fois par modèle chargé). null : ce modèle n'en a pas, le GPU
    *  l'a refusé (selfValidate, `?dspark=0`) ou le chargement a échoué — le décodage reste alors
@@ -151,26 +189,28 @@ export class TransformerWebModel {
       return this.generateSpeculative(spec, prompt, maxTokens, onToken, stop, { sid, penalty, temp, topK, sample: opts?.sample !== false, window: REPEAT_WINDOW });
     }
 
-    this.model.reset();
     const promptTokens = this.tok.encode(prompt);
     if (!promptTokens.length) return '';
+    // Préfixe déjà en cache KV (tour précédent) : seuls les tokens qui suivent sont préremplis.
+    const { sid: kvSid, pastLen, fed } = this.planKvReuse(promptTokens);
 
     // 1. Prefill par tranches bornées (256 tokens max par batch)
     const PREFILL_CHUNK = 256;
-    let feedPos = 0;
+    let feedPos = pastLen;
     let currentToken = 0;
 
-    for (let i = 0; i < promptTokens.length; i += PREFILL_CHUNK) {
+    for (let i = pastLen; i < promptTokens.length; i += PREFILL_CHUNK) {
       if (stop?.()) return '';
       const chunk = promptTokens.slice(i, i + PREFILL_CHUNK);
       const isLast = i + PREFILL_CHUNK >= promptTokens.length;
       if (isLast) {
-        const pre = await this.model.topKKV(chunk, feedPos, sid, promptTokens.slice(-REPEAT_WINDOW), penalty);
+        const pre = await this.model.topKKV(chunk, feedPos, kvSid, promptTokens.slice(-REPEAT_WINDOW), penalty);
         currentToken = sampleFromTopK(pre.ids, pre.vals, { temperature: opts?.sample === false ? 0 : temp, topK });
       } else {
-        await this.model.topKKV(chunk, feedPos, sid, [], 1.0);
+        await this.model.topKKV(chunk, feedPos, kvSid, [], 1.0);
       }
       feedPos += chunk.length;
+      for (const id of chunk) fed.push(id);
     }
 
     if (!Number.isInteger(currentToken) || currentToken < 0) {
@@ -203,7 +243,8 @@ export class TransformerWebModel {
       if (stop?.()) break;
 
       const pos = promptTokens.length + step - 1;
-      const stepOut = await this.model.topKKV([currentToken], pos, sid, [...penaltyCounts.keys()], penalty);
+      const stepOut = await this.model.topKKV([currentToken], pos, kvSid, [...penaltyCounts.keys()], penalty);
+      fed.push(currentToken); // écrit dans le cache KV à `pos`, réutilisable au tour suivant
       if (!stepOut.ids || !stepOut.ids.length) break;
       const nextToken = sampleFromTopK(stepOut.ids, stepOut.vals, { temperature: opts?.sample === false ? 0 : temp, topK });
       if (!Number.isInteger(nextToken) || nextToken < 0) break;
