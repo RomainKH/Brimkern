@@ -111,6 +111,7 @@ export default function CliDocsClient() {
     { id: 'session', label: t('A real session', 'Une vraie session') },
     { id: 'install', label: t('Install', 'Installation') },
     { id: 'repl', label: t('The REPL', 'Le REPL') },
+    { id: 'agent', label: t('Agent mode', 'Mode agent') },
     { id: 'context', label: t('Files, git & shell', 'Fichiers, git & shell') },
     { id: 'pipes', label: t('Pipes & scripts', 'Pipes & scripts') },
     { id: 'models', label: t('Models', 'Modèles') },
@@ -120,6 +121,7 @@ export default function CliDocsClient() {
 
   const commands: [string, string][] = [
     ['@path/file:10-40', t('Injects a file (or a line range) into the prompt. Tab completes paths.', 'Injecte un fichier (ou une plage de lignes) dans le prompt. Tab complète les chemins.')],
+    ['/agent on|off', t('Agent mode (the default): the model creates and edits files and runs commands, each after your OK.', 'Mode agent (le défaut) : le modèle crée et modifie des fichiers et lance des commandes, chacun après votre accord.')],
     ['/model', t('Interactive picker (↑/↓, Enter) to hot-swap the model.', 'Sélecteur interactif (↑/↓, Entrée) pour changer de modèle à chaud.')],
     ['/mode code|plan|review|auto', t('Changes how the assistant intervenes.', 'Change la manière dont l’assistant intervient.')],
     ['/think off|auto|deep', t('Step-by-step reasoning, shown in its own block.', 'Raisonnement pas à pas, affiché dans son propre bloc.')],
@@ -240,8 +242,24 @@ export default function CliDocsClient() {
         )}
       </P>
 
+      {/* ── MODE AGENT ────────────────────────────────────────────────────────────────────── */}
+      <H2 id="agent" n="04">{t('Agent mode', 'Mode agent')}</H2>
+      <P>
+        {t(
+          'In the REPL, Brimkern works as a coding agent: describe what to build and the model writes the files in the current folder, edits them, runs the program or its tests, reads the output and fixes what fails, until the task is done. Every file change and every command waits for your OK: y (yes), a (always, for this session), n (no), Esc (stop).',
+          'Dans le REPL, Brimkern travaille en agent de code : décrivez ce qu’il faut construire, et le modèle écrit les fichiers dans le dossier courant, les modifie, lance le programme ou ses tests, lit la sortie et corrige ce qui échoue, jusqu’au bout de la tâche. Chaque modification de fichier et chaque commande attend votre accord : o (oui), t (toujours, pour cette session), n (non), Échap (arrêter).'
+        )}
+      </P>
+      <Code lang="sh">{'mkdir roman && cd roman\nbrimkern\nkern › create roman.py, which converts integers to roman numerals and back, with unit tests'}</Code>
+      <P>
+        {t(
+          'It never writes outside the folder it was started in, and a few commands are refused even when everything is allowed (sudo, git push, deleting outside the project…). brimkern --agent "…" runs one task and exits; add --yes to allow every action without asking, for scripts. /agent off switches back to plain chat, and --no-agent starts without it.',
+          'Il n’écrit jamais hors du dossier où il a été lancé, et quelques commandes sont refusées même quand tout est autorisé (sudo, git push, suppression hors du projet…). brimkern --agent "…" exécute une tâche puis quitte ; ajoutez --yes pour tout autoriser sans question, dans un script. /agent off revient au chat simple, et --no-agent démarre sans.'
+        )}
+      </P>
+
       {/* ── FICHIERS, GIT & SHELL ─────────────────────────────────────────────────────────── */}
-      <H2 id="context" n="04">{t('Files, git & shell', 'Fichiers, git & shell')}</H2>
+      <H2 id="context" n="05">{t('Files, git & shell', 'Fichiers, git & shell')}</H2>
       <h3 className={s.h3}>@file</h3>
       <P>{t('Mention a file, optionally with a line range: it is read from disk and inserted in the prompt.', 'Mentionnez un fichier, éventuellement avec une plage de lignes : il est lu sur le disque et inséré dans le prompt.')}</P>
       <Code lang="sh">{'kern › explain the state handling in @src/app/Composer.tsx:10-60'}</Code>
@@ -250,7 +268,7 @@ export default function CliDocsClient() {
       <Code lang="sh">{'kern › /diff\nkern › /commit\nkern › /review src/lib/storage.ts'}</Code>
 
       {/* ── PIPES & SCRIPTS ───────────────────────────────────────────────────────────────── */}
-      <H2 id="pipes" n="05">{t('Pipes & scripts', 'Pipes & scripts')}</H2>
+      <H2 id="pipes" n="06">{t('Pipes & scripts', 'Pipes & scripts')}</H2>
       <P>
         {t(
           'Standard input is read automatically, so Brimkern chains with the usual tools. --raw keeps only the model’s text on stdout (no header, no timing, no colours), ready to redirect.',
@@ -260,7 +278,7 @@ export default function CliDocsClient() {
       <Code lang="sh">{'git diff | brimkern "Write a conventional commit title"\ncat crash.log | brimkern "Find the root cause"\nbrimkern --raw "Write a .gitignore for a Next.js app" > .gitignore'}</Code>
 
       {/* ── MODÈLES ───────────────────────────────────────────────────────────────────────── */}
-      <H2 id="models" n="06">{t('Models', 'Modèles')}</H2>
+      <H2 id="models" n="07">{t('Models', 'Modèles')}</H2>
       <P>
         {t(
           'Three presets, ranked on our code benchmark: five suites, 202 problems, greedy decoding, every answer executed against tests. coder-max is within 2 problems of Claude Sonnet 5, but needs a machine with 20 GB of memory or more. A fourth preset, bonsai (Ternary Bonsai 2.5 27B, 7.5 GB), is measured on HumanEval only so far: 38/41 without reasoning, against 35/41 for coder. The model selector greys out the presets that will not fit in your GPU memory.',
@@ -326,7 +344,7 @@ export default function CliDocsClient() {
       <Code lang="sh">{'brimkern --model=./models/custom.brik "Explain this code"'}</Code>
 
       {/* ── OPTIONS ───────────────────────────────────────────────────────────────────────── */}
-      <H2 id="options" n="07">{t('Options', 'Options')}</H2>
+      <H2 id="options" n="08">{t('Options', 'Options')}</H2>
       <Param name="-m, --model=<coder|super-coder|bonsai|coder-max|url|path>" type="string">{t('Model to run. Default: coder (Qwen 3 4B).', 'Modèle à exécuter. Défaut : coder (Qwen 3 4B).')}</Param>
       <Param name="--mode=<code|plan|review|auto>" type="string">{t('How the assistant intervenes. Default: code.', 'Manière d’intervenir de l’assistant. Défaut : code.')}</Param>
       <Param name="--think=<off|auto|deep>" type="string">{t('Step-by-step reasoning. Default: auto (direct answers; deep turns reasoning on).', 'Raisonnement pas à pas. Défaut : auto (réponses directes ; deep l’active).')}</Param>
@@ -337,6 +355,9 @@ export default function CliDocsClient() {
       <Param name="-q, --quiet" type="flag">{t('Quiet mode: emits raw output only, suppressing ASCII banners and stats.', 'Mode silencieux : émet uniquement le texte brut, sans bannières ni statistiques.')}</Param>
       <Param name="--json" type="flag">{t('Structured JSON output with token counts, tok/s speed, duration and model name. Ideal for sub-agents and scripts.', 'Sortie JSON structurée avec nombre de tokens, vitesse en tok/s, durée et nom du modèle. Idéal pour sous-agents et scripts.')}</Param>
       <Param name="mcp" type="command">{t('Starts the stdio Model Context Protocol (MCP) server for Claude Desktop, Cursor, Windsurf, or Antigravity.', 'Démarre le serveur stdio Model Context Protocol (MCP) pour Claude Desktop, Cursor, Windsurf ou Antigravity.')}</Param>
+      <Param name="--agent" type="flag">{t('Runs the prompt as one agent task (files and commands), then exits.', 'Exécute le prompt comme une tâche d’agent (fichiers et commandes), puis quitte.')}</Param>
+      <Param name="-y, --yes" type="flag">{t('Agent: allows every file change and command without asking.', 'Agent : autorise chaque modification de fichier et commande sans demander.')}</Param>
+      <Param name="--no-agent" type="flag">{t('Starts the REPL as a plain chat, without agent mode.', 'Démarre le REPL en chat simple, sans le mode agent.')}</Param>
       <Param name="--raw" type="flag">{t('Model text only on stdout: no header, timing or colours.', 'Seulement le texte du modèle sur stdout : ni en-tête, ni temps, ni couleurs.')}</Param>
       <Param name="--native · --chromium" type="flag">{t('Forces the in-process Dawn engine, or the headless Chromium one (used automatically for GGUF).', 'Force le moteur Dawn in-process, ou Chromium headless (utilisé automatiquement pour les GGUF).')}</Param>
       <Param name="chat" type="command">{t('Starts the multi-turn REPL.', 'Lance le REPL multi-tours.')}</Param>
@@ -344,7 +365,7 @@ export default function CliDocsClient() {
       <Param name="BRIMKERN_GPU_BACKEND · BRIMKERN_GPU_ADAPTER" type="env">{t('The engine asks for the most powerful GPU, so a desktop’s graphics card wins over the processor’s integrated one. These force a Dawn backend (vulkan, d3d12, metal) or an adapter whose name contains the given text (for example Radeon).', 'Le moteur demande le GPU le plus puissant : la carte graphique d’un PC de bureau passe devant celle intégrée au processeur. Ces variables forcent un backend Dawn (vulkan, d3d12, metal) ou un adaptateur dont le nom contient le texte donné (par exemple Radeon).')}</Param>
 
       {/* ── SOUS LE CAPOT ─────────────────────────────────────────────────────────────────── */}
-      <H2 id="engine" n="08">{t('Under the hood', 'Sous le capot')}</H2>
+      <H2 id="engine" n="09">{t('Under the hood', 'Sous le capot')}</H2>
       <div className={s.points}>
         <div className={s.point}>
           <p className={s.pointTitle}>{t('Hand-written WGSL', 'WGSL écrit à la main')}</p>
