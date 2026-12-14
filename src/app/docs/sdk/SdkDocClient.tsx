@@ -226,18 +226,28 @@ widget.on('tool',     ({ name, result }) => {});  // ${t('a tool produced a resu
 const reply = await session.ask("A wine for oysters?", {
   onToken: (text) => output.textContent += text,  // streaming
   signal: controller.signal,                       // cancellable
+  maxTokens: 2048,                                 // ${t('this answer only', 'pour cette réponse seulement')}
 });
 
 session.history       // the Msg[] so far
 session.lastSources   // ${t('the cards behind the last answer', 'les fiches derrière la dernière réponse')}
 session.setHistory(saved)      // ${t('resume a conversation', 'reprend une conversation')}
 session.setKnowledge(newDocs)  // ${t('swap the cards, keep the conversation', 'change les fiches, garde la conversation')}
+session.setSystem(prompt, { guardrails: false })  // ${t('new instructions, same engine', 'nouvelles consignes, même moteur')}
 session.on('message', log)     // ${t('same events as the widget', 'mêmes événements que le widget')}
 session.reset()  // same config, blank history
 session.destroy()`}</Code>
         <P>
           {t('setHistory() and setKnowledge() throw if a generation is running: finish or cancel the turn first. Both keep the engine and the weights untouched — swapping a catalogue does not cost a download, and no longer costs the conversation either. ask() also throws if a turn is already running on that session: one conversation, one turn at a time.',
              "setHistory() et setKnowledge() lèvent pendant une génération : terminez ou annulez le tour d'abord. Les deux laissent le moteur et les poids intacts — changer de catalogue ne coûte pas un téléchargement, et ne coûte plus la conversation non plus. ask() lève également si un tour est déjà en cours sur cette session : une conversation, un tour à la fois.")}
+        </P>
+        <P>
+          {t('Each session adds a few rules to your system prompt, among them “you have no tools and no internet access: never emit tool calls” (or, when you declare tools, how to use them). guardrails: false, in the config or in setSystem(), leaves your prompt as you wrote it: for an agent loop that defines its own functions, as the CLI agent does. setSystem() also throws during a generation.',
+             "Chaque session ajoute quelques règles à votre prompt système, dont « tu n'as ni outils ni accès à internet : n'émets jamais d'appel d'outil » (ou, si vous déclarez des outils, comment s'en servir). guardrails: false, dans la config ou dans setSystem(), laisse votre prompt tel que vous l'avez écrit : pour une boucle d'agent qui définit ses propres fonctions, comme l'agent de la CLI. setSystem() lève aussi pendant une génération.")}
+        </P>
+        <P>
+          {t('From one ask() to the next, the engine keeps what it has already read: when the new prompt starts with the same tokens as the previous one (same system prompt, same history, the previous answer included), only what follows is processed. Change an early message and everything after it is read again. Measured on the third turn of a CLI session with two files attached (Qwen 3 4B, 11,353-token prompt, 5,085 of them reused): first token 1.5× sooner. Hybrid models with a recurrent state (Qwen 3.5, LFM) reuse it only when the new prompt continues the previous one exactly.',
+             "D'un ask() au suivant, le moteur garde ce qu'il a déjà lu : quand le nouveau prompt commence par les mêmes tokens que le précédent (même prompt système, même historique, réponse précédente comprise), seule la suite est traitée. Modifiez un message ancien et tout ce qui le suit est relu. Mesuré au troisième tour d'une session CLI avec deux fichiers joints (Qwen 3 4B, prompt de 11 353 tokens dont 5 085 réutilisés) : premier token 1,5× plus tôt. Les modèles hybrides à état récurrent (Qwen 3.5, LFM) ne le réutilisent que si le nouveau prompt prolonge exactement le précédent.")}
         </P>
         <P>
           {t('temperature defaults to 0.25 when you pass knowledge, and 0.55 otherwise — the same rule as the widget, and a measured one: at 0.55, reading one row out of a table went to the wrong column once in three. An assistant copying a figure out of a note has nothing to gain from sampling wide. Declaring temperature yourself still wins.',

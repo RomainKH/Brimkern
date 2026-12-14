@@ -36,11 +36,19 @@ const RELEASES: Release[] = [
         ],
       },
       {
-        title: { en: 'SDK 0.8.10: loading overlaps the startup checks', fr: 'SDK 0.8.10 : le chargement chevauche les contrôles de démarrage' },
+        title: { en: 'SDK 0.8.10: loading overlaps the startup checks, sessions reuse what they have read', fr: 'SDK 0.8.10 : le chargement chevauche les contrôles de démarrage, les sessions réutilisent ce qu’elles ont lu' },
         items: [
           {
             en: 'The startup self-checks now run while the engine probes the file, reads the manifest, builds the tokenizer and uploads the layers whose upload depends on no check: BRIK int4, int8 and 3-bit matrices loaded as they are. Every other layer still waits for the checks. Qwen 3 4B on a Mac M4, alternated arms, identical text: 4.2–4.4 → 4.0–4.1 s in the browser engine, unchanged in the native one (3.2–3.4 s). The gain stays small because both share the GPU queue and the JavaScript thread: the checks slow down by about what the upload saves. Kill-switch ?loadahead=0.',
             fr: 'Les contrôles de démarrage tournent désormais pendant que le moteur sonde le fichier, lit le manifeste, construit le tokenizer et envoie les couches dont l’envoi ne dépend d’aucun contrôle : matrices BRIK int4, int8 et 3 bits chargées telles quelles. Toute autre couche attend toujours les contrôles. Qwen 3 4B sur un Mac M4, bras alternés, texte identique : 4,2–4,4 → 4,0–4,1 s dans le moteur navigateur, inchangé dans le moteur natif (3,2–3,4 s). Le gain reste modeste parce que les deux partagent la file GPU et le fil JavaScript : les contrôles ralentissent à peu près de ce que l’envoi fait gagner. Kill-switch ?loadahead=0.',
+          },
+          {
+            en: 'A session no longer re-reads the whole conversation at every turn: when the new prompt starts like the previous one, only what follows is processed. Third turn of a CLI session with two files attached (Qwen 3 4B, native engine, Mac M4, 11,353-token prompt of which 5,085 reused, two alternated pairs): first token about 1.5× sooner, identical answers. Hybrid models with a recurrent state reuse it only on an exact continuation; Bonsai’s MTP path does not reuse yet. Kill-switch ?kvreuse=0.',
+            fr: 'Une session ne relit plus toute la conversation à chaque tour : quand le nouveau prompt commence comme le précédent, seule la suite est traitée. Troisième tour d’une session CLI avec deux fichiers joints (Qwen 3 4B, moteur natif, Mac M4, prompt de 11 353 tokens dont 5 085 réutilisés, deux paires alternées) : premier token environ 1,5× plus tôt, réponses identiques. Les modèles hybrides à état récurrent ne le réutilisent que sur une continuation exacte ; la voie MTP de Bonsai ne le réutilise pas encore. Kill-switch ?kvreuse=0.',
+          },
+          {
+            en: 'Sessions get setSystem(prompt, { guardrails }) to change instructions without reloading, guardrails: false to leave a system prompt untouched (the default rules say the model has no tools), and a maxTokens option on ask() for one answer.',
+            fr: 'Les sessions gagnent setSystem(prompt, { guardrails }) pour changer de consignes sans recharger, guardrails: false pour laisser un prompt système intact (les règles par défaut disent au modèle qu’il n’a pas d’outils), et une option maxTokens sur ask() pour une seule réponse.',
           },
         ],
       },
