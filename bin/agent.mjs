@@ -219,6 +219,7 @@ function decodeLoose(raw) {
     if (c === '\\') {
       const n = raw[i + 1];
       if (n !== undefined && '"\\/bfnrt'.includes(n)) { out += c + n; i++; continue; }
+      if (n === "'") { out += "'"; i++; continue; } // « \' » : apostrophe sur-échappée (banc, passgen : « return \'\'.join »)
       if (n === 'u' && /^[0-9a-fA-F]{4}$/.test(raw.slice(i + 2, i + 6))) { out += raw.slice(i, i + 6); i += 5; continue; }
       out += '\\\\'; continue; // « \d » de regex, etc. : antislash littéral
     }
@@ -237,7 +238,7 @@ function parseLooseCall(src) {
   let pos = a.index + a[0].length;
   const args = {};
   for (;;) {
-    const k = /^\s*"(\w+)"\s*:\s*"/.exec(src.slice(pos));
+    const k = /^\s*"?(\w+)"\s*:\s*"/.exec(src.slice(pos));
     if (!k) break;
     const start = pos + k[0].length;
     let end = -1;
@@ -249,7 +250,8 @@ function parseLooseCall(src) {
       if (bs % 2) continue;
       const rest = src.slice(i + 1);
       // « "}}\n, "new_text": » : accolades fermées trop tôt puis l'argument suivant (banc, bugfix).
-      const more = /^\s*(?:\}\s*)*,\s*(?="(\w+)"\s*:)/.exec(rest);
+      // … ou sans virgule ni guillemet ouvrant : « "}}\n new_text": » (banc, calc).
+      const more = /^\s*(?:\}\s*)*,?\s*(?="?(\w+)"\s*:\s*")/.exec(rest);
       if (more && PARAM_NAMES.has(more[1])) { end = i; next = i + 1 + more[0].length; break; }
       if (/^\s*\}\s*\}\s*$/.test(rest)) { end = i; break; }
     }
@@ -427,6 +429,27 @@ export function runShell(command, cwd, signal) {
 const str = (v) => (v === undefined || v === null ? '' : typeof v === 'string' ? v : JSON.stringify(v, null, 2));
 
 // → { output (pour le modèle), log (ligne de journal), display (pour l'écran : { title, detail[] }) }
+// Fenêtre de lignes du fichier égale à old_text quand on ignore les espaces de bord de chaque ligne
+// et les lignes vides aux extrémités ; rend le texte exact du fichier, ou null (aucune ou plusieurs).
+function looseLineMatch(fileText, oldText) {
+  const want = oldText.split(/\r?\n/).map((l) => l.trim());
+  while (want.length && !want[0]) want.shift();
+  while (want.length && !want[want.length - 1]) want.pop();
+  if (!want.length || want.join('').length < 8) return null;
+  const lines = fileText.split('\n');
+  const norm = lines.map((l) => l.trim());
+  const hits = [];
+  for (let i = 0; i + want.length <= lines.length; i++) {
+    let ok = true;
+    for (let k = 0; k < want.length && ok; k++) ok = norm[i + k] === want[k];
+    if (ok) hits.push(i);
+    if (hits.length > 1) return null;
+  }
+  if (hits.length !== 1) return null;
+  const exact = lines.slice(hits[0], hits[0] + want.length).join('\n');
+  return fileText.split(exact).length === 2 ? exact : null;
+}
+
 export async function executeTool(call, ctx) {
   const { cwd, approve, signal } = ctx;
   const a = call.args || {};
@@ -483,6 +506,7 @@ export async function executeTool(call, ctx) {
     const oldText = str(a.old_text);
     const newText = str(a.new_text);
     if (!oldText) return fail('old_text is empty.', `Edit(${a.path})`);
+    if (oldText === newText) return fail('new_text is identical to old_text, so this edit would change nothing. Decide what must actually change (read the last error output again), or move on.', `Edit(${a.path})`);
     let count = before.split(oldText).length - 1;
     let target = oldText;
     // Fin de ligne CRLF dans le fichier, LF dans l'appel : même texte.
@@ -490,7 +514,18 @@ export async function executeTool(call, ctx) {
       target = oldText.replace(/\r?\n/g, '\r\n');
       count = before.split(target).length - 1;
     }
-    if (count === 0) return fail(`old_text was not found in ${a.path}. Read the file again and copy the exact text.`, `Edit(${a.path})`);
+    // Même lignes aux espaces de bord près (indentation, espaces finaux, lignes vides au bord) :
+    // un seul emplacement possible → c'est lui.
+    if (count === 0) {
+      const loose = looseLineMatch(before, oldText);
+      if (loose) { target = loose; count = 1; }
+    }
+    // Introuvable : le contenu actuel du fichier (s'il est court) part avec l'erreur — le 4B ne
+    // relisait pas le fichier de lui-même et renvoyait le même old_text (banc, calc).
+    if (count === 0) {
+      const show = before.length <= 6000 ? ` Its current content is:\n${before}\n(end of ${a.path}) Copy the exact lines to replace from it, or rewrite the whole file with write_file.` : ' Read the file again with read_file and copy the exact text, or rewrite the whole file with write_file.';
+      return fail(`old_text was not found in ${a.path}.${show}`, `Edit(${a.path})`);
+    }
     if (count > 1) return fail(`old_text appears ${count} times in ${a.path}: include more surrounding lines so it is unique.`, `Edit(${a.path})`);
     const after = before.replace(target, () => newText);
     const verdict = await approve('edit', { path: a.path, oldText, newText });
@@ -553,6 +588,17 @@ export function announcesAction(answer) {
   return INTENT_RE.test(String(answer || '').slice(-400));
 }
 const NUDGE_MAX = { code: 1, failed: 1, intent: 3, untested: 1 };
+
+// Un appel d'exemple, au format du modèle, pour les relances : dire « appelle write_file » ne
+// suffisait pas au 4B qui avait commencé en prose (banc, csv : 5 réponses sans un seul appel).
+export function callExample(format, name, args) {
+  if (format === 'xml') {
+    const params = Object.entries(args).map(([k, v]) => `<parameter=${k}>\n${v}\n</parameter>`).join('\n');
+    return `<tool_call>\n<function=${name}>\n${params}\n</function>\n</tool_call>`;
+  }
+  return `<tool_call>\n${JSON.stringify({ name, arguments: args })}\n</tool_call>`;
+}
+const FILE_RE = /[`'"]?([\w./-]+\.(?:py|js|mjs|ts|html|css|json|md|txt|sh|csv))\b/;
 
 // Sortie qui tourne en boucle : un petit modèle peut répéter une ligne jusqu'au plafond de tokens
 // — des minutes perdues. Même bloc de 8 à 160 caractères répété en fin de texte (au moins 5 fois et
@@ -624,7 +670,8 @@ function logStep(entry) {
  *   assistantPrefix — ce que le gabarit a mis AVANT la réponse générée (Qwen 3.5 : bloc de réflexion
  *   vide prérempli), à remettre devant la réponse rejouée.
  */
-export async function runAgentTask({ engine, task, cwd = process.cwd(), approve, ui, signal, suffix = '', memory = { earlier: [] }, maxSteps = MAX_STEPS, maxTokens = STEP_MAX_TOKENS, echo = { keepSuffix: true, assistantPrefix: '' } }) {
+export async function runAgentTask({ engine, task, cwd = process.cwd(), approve, ui, signal, suffix = '', memory = { earlier: [] }, maxSteps = MAX_STEPS, maxTokens = STEP_MAX_TOKENS, echo = { keepSuffix: true, assistantPrefix: '' }, format = 'json' }) {
+  const python = process.platform === 'win32' ? 'python' : 'python3';
   const log = [];
   const rounds = [];
   const stats = { steps: 0, tokens: 0, genMs: 0, calls: 0, started: Date.now() };
@@ -641,6 +688,7 @@ export async function runAgentTask({ engine, task, cwd = process.cwd(), approve,
   let lastText = '';
   let sameText = 0;
   let degenerateSteps = 0;
+  const changesSeen = new Map(); // réponse qui écrit un fichier → nombre de fois dans la tâche
 
   for (let step = 1; step <= maxSteps; step++) {
     if (signal?.aborted) return { status: 'aborted', stats };
@@ -716,6 +764,18 @@ export async function runAgentTask({ engine, task, cwd = process.cwd(), approve,
       return { status: 'stuck', stats };
     }
     if (sameText === 1) parsed.items.push({ error: 'this reply is exactly the same as your previous one, which already failed. Do NOT repeat it: change your approach (for example write the file with write_file instead of edit_file, or split it in smaller parts).' });
+    // Cycle à deux temps : la MÊME modification, puis le même test en échec, puis la même
+    // modification… (banc, roman et slugify jusqu'au délai de 12 min). Les relances « run » se
+    // répètent légitimement ; une écriture identique, elle, ne change rien la troisième fois.
+    if (norm && parsed.calls.some((c) => c.name === 'write_file' || c.name === 'edit_file')) {
+      const n = (changesSeen.get(norm) || 0) + 1;
+      changesSeen.set(norm, n);
+      if (n >= 3) {
+        ui.note?.('the model keeps making the same change');
+        return { status: 'stuck', stats };
+      }
+      if (n === 2) parsed.items.push({ error: 'you already made exactly this change earlier in this task, and it did not fix the problem. Read the error output again and try a different change.' });
+    }
 
     if (!parsed.items.length) {
       const answer = parsed.prose || stripThinking(text).trim();
@@ -725,9 +785,9 @@ export async function runAgentTask({ engine, task, cwd = process.cwd(), approve,
       // (vu au banc : wc.py comptait 0 caractère et le modèle a conclu sans l'avoir exécuté).
       const shownCode = /```[\w-]*\n[\s\S]*?\n[\s\S]*?```/.test(answer) && !wrote;
       const reasons = [
-        ['code', shownCode, 'Your reply shows code but calls no function, so nothing was written to disk. To create or change a file, call write_file or edit_file; to run it, call run_command. If the task is really complete, reply with a short summary without code.'],
+        ['code', shownCode, `Your reply shows code but calls no function, so nothing was written to disk. To create a file, reply with a call like this one (complete content, nothing else around it):\n${callExample(format, 'write_file', { path: answer.match(FILE_RE)?.[1] || 'main.py', content: '...the complete file...' })}\nIf the task is really complete, reply with a short summary without code.`],
         ['failed', !!lastRunFailed, `The last command failed (${lastRunFailed}). Fix the problem and run it again before finishing, or explain why it cannot be fixed.`],
-        ['intent', announcesAction(answer), 'You said what you will do next but called no function, so nothing happened. Call the function now (write_file, edit_file or run_command). If the task is really complete, reply with a short summary instead.'],
+        ['intent', announcesAction(answer), `You said what you will do next but called no function, so nothing happened. Call the function now, in this exact format, for example:\n${/\b(run|test|execute|lancer|relancer)\b/i.test(answer.slice(-400)) ? callExample(format, 'run_command', { command: `${python} ${answer.match(FILE_RE)?.[1] || 'main.py'}` }) : callExample(format, 'write_file', { path: answer.match(FILE_RE)?.[1] || 'main.py', content: '...the complete file...' })}\nIf the task is really complete, reply with a short summary instead.`],
         ['untested', wrote && !ran, 'You wrote files but never ran anything. Run the program or its tests with run_command (with a small example input if it needs one) and check the output before finishing. If there is really nothing to run, reply with your summary again.'],
       ];
       const hit = step < maxSteps ? reasons.find(([id, cond]) => cond && (nudged.get(id) || 0) < (NUDGE_MAX[id] ?? 1)) : null;

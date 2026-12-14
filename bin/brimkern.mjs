@@ -3202,7 +3202,8 @@ function agentThinkSuffix(modelKey) {
 // pour token, et le SDK ne préremplit que la réponse d'outil nouvelle.
 function agentTurnOpts(engine) {
   const suffix = agentThinkSuffix(engine.modelKey);
-  return { suffix, echo: echoFor(engine.modelKey, PRESET_CLI_MODELS[engine.modelKey], suffix) };
+  const preset = PRESET_CLI_MODELS[engine.modelKey];
+  return { suffix, echo: echoFor(engine.modelKey, preset, suffix), format: toolFormatFor(engine.modelKey, preset) };
 }
 
 function agentSystemFor(engine) {
