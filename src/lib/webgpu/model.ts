@@ -901,6 +901,14 @@ export class CustomWebModel {
 	get kvQuant(): boolean { return this.engine.kvQuant === true; }
 	public setKvQuant(q8: boolean) { this.engine.setKvQuant(q8); }
 
+	// Session dont le cache KV est EN PLACE, ou '' : la réutilisation du préfixe entre tours
+	// (TransformerWebModel.generateResident) n'en reprend un que s'il est bien celui de SA session —
+	// un appel groupé (contexte KV de lot), un changement de format KV ou un reset l'ont effacé.
+	// Images dans la séquence : jamais (les plongements injectés ne se lisent pas dans les tokens).
+	kvLiveSession(): string {
+		return this.engine.kvCtxId === '' && !this.visionSegments.length ? this.engine.kvSession : '';
+	}
+
 	// Reset between generations: clear ONLY the KV cache (each message re-prefills the full
 	// history). The dequantized weights stay resident on the GPU — uploaded once, reused.
 	public reset() {
