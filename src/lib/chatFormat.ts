@@ -45,11 +45,17 @@ export const THINK_BUDGETS: Record<ReflectionLevel, number> = { off: 0, low: 200
 // préfixe KV, et un bloc resté OUVERT (génération coupée en pleine réflexion) injecterait un
 // <think> nu au milieu de l'historique — le modèle en déduit qu'il est encore en train de penser.
 export function stripReasoning(s: string): string {
+  const orig = s;
   // K2-Horizon balise sa réflexion <ifm|think>…</ifm|think> (et _fast/_faster) : ramenée à <think>.
   s = s.replace(/<(\/?)ifm\|think(?:_fast|_faster)?>/g, '<$1think>');
   const i = s.indexOf('<think>');
   if (i === -1) return s;
   const j = s.indexOf('</think>', i);
+  // Bloc VIDE (réponse directe : Qwen 3 écrit « <think>\n\n</think>\n\n » après /no_think) : gardé
+  // tel quel, texte d'origine compris. Il ne coûte que 4 tokens, et c'est exactement ce que le modèle
+  // a généré : le retirer faisait diverger le prompt suivant dès le 1er token de la réponse, qui était
+  // donc relue à chaque tour (agent de la CLI : seul le prompt du pas 1 réutilisé, 829/907 tokens).
+  if (j !== -1 && !s.slice(i + 7, j).trim()) return orig;
   return (j === -1 ? s.slice(0, i) : s.slice(0, i) + s.slice(j + 8)).trim();
 }
 
